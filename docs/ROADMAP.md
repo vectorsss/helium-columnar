@@ -131,7 +131,7 @@ Remaining:
 - **Benchmarks.** Neither binding has throughput/latency numbers. The DuckDB
   numbers are only meaningful *after* pushdown lands, so sequence it that way.
 - **CI depth.** CI loads the DuckDB extension and compares query results on Linux
-  with DuckDB 1.4.5 and 2.0.1; the other platforms are not tested yet
+  with DuckDB 2.0.1; the other platforms are not tested yet
   (`duckdb/ci/extension-matrix.yml`). The pyhelium wheel-build matrix now exists
   (`pyhelium-wheels.yml`, opt-in on demand / on a `pyhelium-v*` tag).
 

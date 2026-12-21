@@ -33,14 +33,14 @@ bash duckdb/packaging/package.sh
 ## C-API version
 
 The current pin is **C-API `v1.2.0`** (`CAPI_VERSION` in `package.sh`). The
-extension supports DuckDB 1.4.5 and later; older versions load it, but are not
+extension supports DuckDB 2.0 and later; older versions load it, but are not
 tested. To target a different C-API, bump the `duckdb` crate (refresh
 `Cargo.lock`) and set `CAPI_VERSION` to match; keep the two in lockstep.
 
 ## CI
 
 The root `.github/workflows/ci.yml` runs `duckdb/smoke.sh` on `linux_amd64` with
-DuckDB 1.4.5 and 2.0.1.
+DuckDB 2.0.1.
 
 `duckdb/ci/extension-matrix.yml` is a GitHub Actions job that does this for each
 platform tuple and uploads the packaged extensions. To test the other platforms

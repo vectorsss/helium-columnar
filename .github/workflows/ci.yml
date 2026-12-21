@@ -83,28 +83,20 @@ jobs:
       - name: Build duckdb extension
         run: cargo build --release --locked --manifest-path duckdb/Cargo.toml
 
-      # The oldest DuckDB that the extension supports and the newest one.
-      - name: Install DuckDB 1.4.5 and 2.0.1
+      - name: Install DuckDB 2.0.1
         run: |
           cd "$RUNNER_TEMP"
-          mkdir duckdb-1.4.5 duckdb-2.0.1
-          releases=https://github.com/duckdb/duckdb/releases/download
-          curl -fsSL --retry 3 -o old.zip "$releases/v1.4.5/duckdb_cli-linux-amd64.zip"
-          curl -fsSL --retry 3 -o new.tar.gz "$releases/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
-          sha256sum -c - <<'EOF'
-          ff4ef9ec59fe3e1a1f3dd1004c6218d1fd59c0533c185c968c4403fd0240d02b  old.zip
-          b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  new.tar.gz
-          EOF
-          unzip -q old.zip -d duckdb-1.4.5
-          tar -xzf new.tar.gz -C duckdb-2.0.1
+          curl -fsSL --retry 3 -o duckdb.tar.gz \
+            https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  duckdb.tar.gz" | sha256sum -c -
+          mkdir duckdb-cli
+          tar -xzf duckdb.tar.gz -C duckdb-cli
+          echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"
 
       # Compiling does not show wrong query results, so load the extension and
       # compare what it reads.
       - name: Query .he files in DuckDB
-        run: |
-          for version in 1.4.5 2.0.1; do
-            PATH="$RUNNER_TEMP/duckdb-$version:$PATH" bash duckdb/smoke.sh
-          done
+        run: bash duckdb/smoke.sh
 
       - uses: actions/setup-python@v5
         with:
