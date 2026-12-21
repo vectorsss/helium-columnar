@@ -131,7 +131,7 @@ impl fmt::Display for I256 {
         let mut limbs = [0u32; 8];
         for (limb, bytes) in limbs
             .iter_mut()
-            .zip(magnitude.to_be_bytes().chunks_exact(4))
+            .zip(magnitude.to_be_bytes().as_chunks::<4>().0)
         {
             *limb = bytes.iter().fold(0, |n, &b| (n << 8) | u32::from(b));
         }
