@@ -219,13 +219,11 @@ fi
 echo ""
 echo "--- Query 5: nullable column across stripe/chunk boundaries ---"
 FIX_BIN="${DUCKDB_DIR}/target/release/examples/make_fixtures"
-if [ ! -x "${FIX_BIN}" ] || [ "${DYLIB}" -nt "${FIX_BIN}" ]; then
-    echo "--- Building fixture generator..."
-    (cd "${DUCKDB_DIR}" && cargo build --release --example make_fixtures)
-fi
+(cd "${DUCKDB_DIR}" && cargo build --release --example make_fixtures)
 MAP_HE="${TMPDIR_SMOKE}/map.he"
 NULL_HE="${TMPDIR_SMOKE}/nullable.he"
-"${FIX_BIN}" "${MAP_HE}" "${NULL_HE}"
+TYPES_HE="${TMPDIR_SMOKE}/types.he"
+"${FIX_BIN}" "${MAP_HE}" "${NULL_HE}" "${TYPES_HE}"
 
 # v = id*2 for non-null rows; null exactly when id % 3 == 0, over 15000 rows in
 # 3 stripes of 5000. Expected: total 15000, nulls 5000, sum(v)=150000000.
@@ -269,6 +267,42 @@ if echo "${M_OUT}" | grep -q " 0 "; then
     echo "    [PASS] Map column projected and indexable ('k0' = 0)"
 else
     echo "    [FAIL] Map column did not project correctly"
+    exit 1
+fi
+
+# Nested columns, decimals and times in stripes of several DuckDB chunks. Every value
+# follows from `id`, see make_fixtures.rs.
+echo "--- Query 6b: nested types, decimals and times over several chunks ---"
+T_OUT="$(duckdb -unsigned -csv -noheader :memory: << SQL
+LOAD '${EXT}';
+WITH t AS (SELECT * FROM read_he('${TYPES_HE}'))
+SELECT 'rows', abs(count(*) - 10000) FROM t
+UNION ALL SELECT 'list', count(*) FROM t WHERE "list" IS DISTINCT FROM
+    [CASE WHEN (id + j) % 3 <> 0 THEN id + j END FOR j IN range(id % 4)]
+UNION ALL SELECT 'lists', count(*) FROM t WHERE "lists" IS DISTINCT FROM
+    [['row ' || id || ', item ' || k FOR k IN range(j + 1)] FOR j IN range(id % 4)]
+UNION ALL SELECT 'map', count(*) FROM t WHERE "map" IS DISTINCT FROM
+    map(['k' || j FOR j IN range(id % 4)],
+        [((id + j) / 100)::DECIMAL(5, 2) FOR j IN range(id % 4)])
+UNION ALL SELECT 'struct', count(*) FROM t WHERE "struct" IS DISTINCT FROM
+    CASE WHEN id % 5 <> 0 THEN {'a': id, 'l': [id FOR k IN range(id % 3)]} END
+UNION ALL SELECT 'dec4', count(*) FROM t WHERE dec4 IS DISTINCT FROM 1000 - id
+UNION ALL SELECT 'dec9', count(*) FROM t WHERE dec9 * 100 IS DISTINCT FROM 1000 - id
+UNION ALL SELECT 'dec18', count(*) FROM t WHERE dec18 * 1000000 IS DISTINCT FROM
+    CASE WHEN id % 5 <> 0 THEN 1000 - id END
+UNION ALL SELECT 'dec38', count(*) FROM t WHERE dec38::DECIMAL(28, 10) * 10000000000
+    IS DISTINCT FROM 1000 - id
+UNION ALL SELECT 'ts_ms', count(*) FROM t WHERE epoch_ms(ts_ms::TIMESTAMP) IS DISTINCT FROM
+    CASE WHEN id % 5 <> 0 THEN id END
+UNION ALL SELECT 'tz_s', count(*) FROM t WHERE epoch_us(tz_s) <> id * 1000000
+UNION ALL SELECT 'tz_ms', count(*) FROM t WHERE epoch_us(tz_ms) <> id * 1000
+UNION ALL SELECT 'tz_ns', count(*) FROM t WHERE epoch_us(tz_ns) <> id;
+SQL
+)" || true
+if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 13 ]; then
+    echo "    [PASS] all values are right in 10000 rows of 12 columns"
+else
+    echo "    [FAIL] number of wrong rows per column: ${T_OUT}"
     exit 1
 fi
 

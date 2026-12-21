@@ -44,12 +44,11 @@ use duckdb::{Connection, Result as DuckResult, duckdb_entrypoint_c_api};
 use helium::catalog::Catalog;
 use helium::{CoderRegistry, DateUnit, HeliumReader, LogicalColumn, LogicalType, TimeUnit};
 
-mod nested;
 mod prune;
 mod writer;
 
 pub use prune::stripe_matches_range;
-use writer::write_column_window;
+use writer::{PresentCounts, write_column};
 
 // ---------------------------------------------------------------------------
 // Bind phase — open file, read schema, emit DuckDB column types
@@ -61,14 +60,14 @@ pub struct HeBindData {
     path: String,
     /// Optional catalog directory for catalog-mode files. `None` for self-contained files.
     catalog_dir: Option<String>,
-    /// Column names, in schema order.
-    col_names: Vec<String>,
+    /// Column names and types, in schema order.
+    columns: Vec<(String, LogicalType)>,
     /// Total number of stripes in the file.
     stripe_count: usize,
 }
 
-// SAFETY: HeBindData fields are all Send + Sync (String / Vec<String> /
-// primitive); it is constructed once and then only read during the scan.
+// SAFETY: HeBindData fields are all Send + Sync; it is constructed once and then
+// only read during the scan.
 unsafe impl Send for HeBindData {}
 unsafe impl Sync for HeBindData {}
 
@@ -91,15 +90,17 @@ struct HeInitDataInner {
     /// The reader, opened once and held open for the whole scan (instead of
     /// re-opening the file per stripe). `None` only if open failed at first use.
     reader: Option<HeliumReader<File>>,
-    /// Logical column names to decode, in **output** order. This is the
+    /// Names and types of the columns to decode, in **output** order. This is the
     /// projection: for `SELECT a, c` over a file with columns `[a, b, c]`,
     /// `projected` is `["a", "c"]` and output column 0 ← a, 1 ← c.
-    projected: Vec<String>,
+    projected: Vec<(String, LogicalType)>,
     /// Next stripe index to load (0-based).
     next_stripe: usize,
     /// Columns decoded for the current stripe — one entry per projected column,
     /// in output order.
     current_columns: Vec<LogicalColumn>,
+    /// Belongs to `current_columns`; reset together with them.
+    present_counts: PresentCounts,
     /// Row offset within the current stripe (i.e. next unread row).
     row_in_stripe: usize,
     /// Total rows in the current stripe.
@@ -161,17 +162,17 @@ impl VTab for HeVTab {
         let schema = reader.schema().clone();
         let stripe_count = reader.stripe_count();
 
-        let mut col_names = Vec::with_capacity(schema.columns.len());
+        let mut columns = Vec::with_capacity(schema.columns.len());
         for col_spec in &schema.columns {
             let ltype = logical_type_to_duckdb(&col_spec.logical_type)?;
             bind.add_result_column(col_spec.name.as_str(), ltype);
-            col_names.push(col_spec.name.clone());
+            columns.push((col_spec.name.clone(), col_spec.logical_type.clone()));
         }
 
         Ok(HeBindData {
             path,
             catalog_dir,
-            col_names,
+            columns,
             stripe_count,
         })
     }
@@ -189,11 +190,11 @@ impl VTab for HeVTab {
         // result columns, i.e. schema order) of just the columns it needs, in
         // the order it wants them back.
         let indices = init.get_column_indices();
-        let projected: Vec<String> = indices
+        let projected: Vec<(String, LogicalType)> = indices
             .iter()
             .map(|&i| {
                 bind_data
-                    .col_names
+                    .columns
                     .get(i as usize)
                     .cloned()
                     .ok_or_else(|| format!("read_he: projected column index {i} out of range"))
@@ -214,6 +215,7 @@ impl VTab for HeVTab {
                 projected,
                 next_stripe: 0,
                 current_columns: Vec::new(),
+                present_counts: PresentCounts::default(),
                 row_in_stripe: 0,
                 stripe_rows: 0,
                 done: false,
@@ -253,7 +255,7 @@ impl VTab for HeVTab {
 
             let mut loaded = Vec::with_capacity(state.projected.len());
             let mut stripe_rows = 0usize;
-            for name in &state.projected {
+            for (name, _) in &state.projected {
                 let column = reader
                     .read_column_at_stripe(name.as_str(), stripe_idx)
                     .map_err(|e| format!("read_he: stripe {stripe_idx} col '{name}': {e}"))?;
@@ -271,6 +273,7 @@ impl VTab for HeVTab {
             }
 
             state.current_columns = loaded;
+            state.present_counts = PresentCounts::default();
             state.row_in_stripe = 0;
             state.stripe_rows = stripe_rows;
 
@@ -284,8 +287,11 @@ impl VTab for HeVTab {
         let chunk_size = (state.stripe_rows - state.row_in_stripe).min(2048);
         let row_start = state.row_in_stripe;
 
-        for (out_idx, column) in state.current_columns.iter().enumerate() {
-            write_column_window(output, out_idx, column, row_start, chunk_size)?;
+        let rows: Vec<Option<usize>> = (row_start..row_start + chunk_size).map(Some).collect();
+        let columns = state.projected.iter().zip(&state.current_columns);
+        for (out_idx, ((_, logical_type), column)) in columns.enumerate() {
+            let counts = &mut state.present_counts;
+            write_column(output, out_idx, logical_type, column, &rows, counts)?;
         }
 
         output.set_len(chunk_size);
@@ -422,7 +428,7 @@ impl VariantName for LogicalColumn {
     }
 }
 
-/// Shared boxed-error alias used across the writer / nested / prune modules.
+/// Shared boxed-error alias.
 pub(crate) type BoxErr = Box<dyn std::error::Error>;
 
 // ---------------------------------------------------------------------------

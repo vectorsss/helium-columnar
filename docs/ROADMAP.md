@@ -75,7 +75,9 @@ of that gap is now closed; what landed and what remains:
 - **Correctness — done.** `smoke.sh` covers nullable + multi-stripe: a
   `Nullable<I64>` column whose nulls straddle stripe (5000) and chunk (2048)
   boundaries, verified by both aggregate sums and boundary spot-checks. This
-  exercises the absolute-row indexing of the compacted inner values.
+  exercises the absolute-row indexing of the compacted inner values. A second
+  file has nested columns, decimals and times over several chunks per stripe;
+  every value is compared with a formula in SQL.
 - **Predicate pushdown + stripe pruning — partial (ABI-blocked).** The
   stripe-pruning logic for scalar comparisons is implemented and unit-tested
   (`duckdb/src/prune.rs`), but the DuckDB *loadable* extension C-API exposes
