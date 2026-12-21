@@ -339,6 +339,20 @@ fn optimize_type_inner(
         }
 
         // ----------------------------------------------------------------
+        // Bool → single U8 leaf (1 = true).
+        // ----------------------------------------------------------------
+        (LogicalType::Bool, LogicalColumn::Bool(values)) => {
+            let enc = pick_best_leaf(
+                "bool",
+                ColumnData::U8(present_to_bytes(&values)),
+                terminal,
+                registry,
+                context,
+            )?;
+            Ok((LogicalType::Bool, vec![enc]))
+        }
+
+        // ----------------------------------------------------------------
         // Decimal128 → two I64 leaves (high = (v >> 64) as i64, low = v as i64)
         // This split exactly mirrors the writer's decompose path in schema.rs.
         // ----------------------------------------------------------------

@@ -176,15 +176,9 @@ def write_vortex(profile):
     return lambda table, path: options().write(table, path)
 
 
-def without_booleans(table):
-    """Helium has no boolean type and stores 0 and 1."""
-    fields = [f.with_type(pa.uint8()) if pa.types.is_boolean(f.type) else f for f in table.schema]
-    return table.cast(pa.schema(fields))
-
-
 def write_helium(optimize, **options):
     return lambda table, path: pyhelium.write_table(
-        path, without_booleans(table), optimize=optimize, stripe_rows=STRIPE_ROWS, **options)
+        path, table, optimize=optimize, stripe_rows=STRIPE_ROWS, **options)
 
 
 def read_vortex(path):
@@ -384,7 +378,7 @@ def speed_of_table(root, rows, name):
         table = measurement_reports(root, rows // 2)
     else:
         table = read_csv(os.path.join(root, f"{name}_data.csv"), rows).combine_chunks()
-    schema = pyhelium.optimize_schema(without_booleans(table))
+    schema = pyhelium.optimize_schema(table)
     with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
         out = os.path.join(work, "file")
         for threads in [1, 8]:

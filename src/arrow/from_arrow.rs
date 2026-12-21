@@ -15,9 +15,9 @@
 //! its place, usually 0 or an empty string, must never end up in a file.
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array, UnionArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
 };
 use arrow::datatypes::{DataType as ArrowDataType, UInt32Type, UnionMode};
 
@@ -213,6 +213,14 @@ fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColum
         // ------------------------------------------------------------------ //
         // Semantic types                                                       //
         // ------------------------------------------------------------------ //
+        (ArrowDataType::Boolean, LogicalType::Bool) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| type_err("Boolean"))?;
+            Ok(LogicalColumn::Bool(arr.values().iter().collect()))
+        }
+
         (ArrowDataType::Decimal128(_, _), LogicalType::Decimal128 { .. }) => {
             use arrow::array::Decimal128Array;
             let arr = array

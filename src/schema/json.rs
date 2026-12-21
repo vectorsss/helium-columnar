@@ -23,7 +23,7 @@
 //! |---|---|
 //! | Integer numbers only | `Primitive(I64)` |
 //! | Float numbers only | `Primitive(F64)` |
-//! | Boolean values only | `Primitive(U8)` (0 / 1) |
+//! | Boolean values only | `Bool` |
 //! | Integer + Boolean | `Primitive(I64)` (bool promotes to int) |
 //! | Integer + Float | `Primitive(F64)` (int promotes to float) |
 //! | Strings only | `Utf8` |
@@ -339,9 +339,7 @@ impl FieldAcc {
                         }
                     }
                 } else if self.seen_bool && !self.seen_int {
-                    LogicalType::Primitive {
-                        data_type: DataType::U8,
-                    }
+                    LogicalType::Bool
                 } else {
                     LogicalType::Primitive {
                         data_type: DataType::I64,
@@ -383,9 +381,7 @@ fn single_scalar_type(
             data_type: DataType::I64,
         }
     } else if seen_bool {
-        LogicalType::Primitive {
-            data_type: DataType::U8,
-        }
+        LogicalType::Bool
     } else {
         LogicalType::Utf8
     }
@@ -411,12 +407,7 @@ fn obj_acc_to_struct(acc: &ObjAcc, max_union_variants: usize) -> LogicalType {
 fn build_union(acc: &FieldAcc, max_union_variants: usize) -> LogicalType {
     let mut variants: Vec<(String, LogicalType)> = Vec::new();
     if acc.seen_bool {
-        variants.push((
-            "bool".into(),
-            LogicalType::Primitive {
-                data_type: DataType::U8,
-            },
-        ));
+        variants.push(("bool".into(), LogicalType::Bool));
     }
     if acc.seen_int {
         variants.push((
@@ -615,6 +606,7 @@ fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<se
             let idx = *indices.get(row)? as usize;
             logical_column_row_to_json_value(&view.children[0], idx)
         }
+        LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
         // Semantic types — render as JSON strings using the shared CSV formatter.
         LogicalColumn::Decimal128 { values } => values
             .get(row)

@@ -9,8 +9,9 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, DictionaryArray, Int8Array, Int32Array, Int64Array, Int64Builder, ListArray,
-    MapArray, MapBuilder, StringArray, StringBuilder, StructArray, UInt32Array, UnionArray,
+    Array, ArrayRef, BooleanArray, DictionaryArray, Int8Array, Int32Array, Int64Array,
+    Int64Builder, ListArray, MapArray, MapBuilder, StringArray, StringBuilder, StructArray,
+    UInt32Array, UnionArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields};
@@ -591,7 +592,23 @@ fn arrays_with_inner_nulls() -> Vec<(&'static str, ArrayRef)> {
         ],
         None,
     );
+    let booleans: ArrayRef = Arc::new(BooleanArray::from(vec![
+        Some(true),
+        None,
+        Some(false),
+        Some(true),
+    ]));
     vec![
+        ("booleans", booleans.clone()),
+        ("list of booleans", list_of(booleans.clone(), true, &rows)),
+        (
+            "struct with booleans",
+            Arc::new(StructArray::new(
+                Fields::from(vec![Field::new("b", DataType::Boolean, true)]),
+                vec![booleans],
+                Some(NullBuffer::from(vec![true, true, true, false])),
+            )),
+        ),
         ("list of integers", int_lists.clone()),
         (
             "list of strings",

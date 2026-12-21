@@ -1444,7 +1444,7 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
         let mut candidates = data_candidates(&sample, &terminal);
         let roles: &[&str] = match data_type {
             DataType::U32 => &["offsets", "indices"],
-            DataType::U8 => &["present", "tag"],
+            DataType::U8 => &["present", "tag", "bool"],
             DataType::Bytes => &["data"],
             _ => &[],
         };

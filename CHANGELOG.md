@@ -8,6 +8,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- **Avro export changed `U8` columns to booleans**, so that 5 became `true`. They are
+  now exported as `int`.
+- In JSON columns that mix booleans, numbers and strings, numbers were stored as if they
+  were booleans, and importing numbers above 255 failed.
 - **Nulls inside lists were changed to 0, "" or an empty value** when data came from
   Arrow, which includes everything pyhelium writes: `[1, null, 3]` was stored as
   `[1, 0, 3]`. Nulls in union variants, and dictionary values that are null, were
@@ -69,6 +73,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- A boolean type, `LogicalType::Bool`. pyhelium can write boolean columns, which were an
+  error. Arrow, SQL, DuckDB, JSON, Avro and Parquet keep the type in both directions.
+  Older builds cannot read files that use it.
 - `HeliumWriter::write_columns` encodes the columns of a stripe on several threads.
   `helium convert` and pyhelium use it. `with_threads` limits the threads, also for
   `Optimizer`, which now works on several columns at the same time.
@@ -99,6 +106,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- Booleans imported from JSON, Avro and Parquet have the new type instead of `U8`, so
+  they are exported as `true` and `false` instead of 1 and 0. Files written earlier keep
+  their integer columns.
 - pyhelium `write_table` chooses encodings on 100,000 rows spread over the table
   instead of all rows (`sample_rows=0` restores that), and no longer blocks other
   Python threads while it works. Together with a faster hash function and fewer

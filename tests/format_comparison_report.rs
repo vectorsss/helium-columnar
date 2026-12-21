@@ -1213,6 +1213,7 @@ fn lc_variant_name(lc: &LogicalColumn) -> &'static str {
         LogicalColumn::Map { .. } => "Map",
         LogicalColumn::Nullable { .. } => "Nullable",
         LogicalColumn::Union { .. } => "Union",
+        LogicalColumn::Bool(_) => "Bool",
         LogicalColumn::Decimal128 { .. } => "Decimal128",
         LogicalColumn::Date32 { .. } => "Date32",
         LogicalColumn::Date64 { .. } => "Date64",

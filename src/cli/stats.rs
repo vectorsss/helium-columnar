@@ -159,6 +159,8 @@ enum StatValue {
     /// f64 for uniformity. Integers that round-trip without loss are serialized
     /// as JSON integers by [`stat_to_json`].
     Number(f64),
+    /// A boolean value.
+    Bool(bool),
     /// A string value (Utf8 column).
     Str(String),
     /// A binary value — display as `<N bytes>`.
@@ -403,6 +405,7 @@ fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
         Some(MinMaxValue::U16(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::U32(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::U64(x)) => StatValue::Number(x as f64),
+        Some(MinMaxValue::Bool(x)) => StatValue::Bool(x),
         Some(MinMaxValue::F32(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::F64(x)) => StatValue::Number(x),
         Some(MinMaxValue::Utf8(s)) => StatValue::Str(s),
@@ -467,6 +470,15 @@ fn stats_from_logical_column(col: &LogicalColumn) -> (StatValue, StatValue, u64)
         LogicalColumn::Primitive(data) => {
             let (min, max) = min_max_column_data(data);
             (min, max, data.len() as u64)
+        }
+        LogicalColumn::Bool(values) => {
+            let stat =
+                |v: Option<&bool>| v.map_or(StatValue::NotAvailable, |&b| StatValue::Bool(b));
+            (
+                stat(values.iter().min()),
+                stat(values.iter().max()),
+                values.len() as u64,
+            )
         }
         LogicalColumn::Utf8(strings) => {
             if strings.is_empty() {
@@ -752,6 +764,7 @@ fn stat_display(v: &StatValue) -> String {
     match v {
         StatValue::Skipped | StatValue::NotAvailable => "\u{2014}".to_string(), // "—"
         StatValue::Number(n) => fmt_number_f64(*n),
+        StatValue::Bool(b) => b.to_string(),
         StatValue::Str(s) => {
             if s.len() > 64 {
                 format!("{}...", &s[..64])
@@ -776,6 +789,7 @@ fn stat_to_json(v: &StatValue) -> serde_json::Value {
                 serde_json::json!(*n)
             }
         }
+        StatValue::Bool(b) => serde_json::Value::Bool(*b),
         StatValue::Str(s) => serde_json::Value::String(s.clone()),
         StatValue::Bytes(n) => serde_json::json!({ "bytes": n }),
     }
@@ -835,6 +849,7 @@ fn fmt_number_f64(n: f64) -> String {
 fn fmt_logical_type(lt: &LogicalType) -> String {
     match lt {
         LogicalType::Primitive { data_type } => format!("{data_type:?}"),
+        LogicalType::Bool => "Bool".to_string(),
         LogicalType::Utf8 => "Utf8".to_string(),
         LogicalType::Binary => "Binary".to_string(),
         LogicalType::Dictionary { inner } => format!("Dictionary<{}>", fmt_logical_type(inner)),

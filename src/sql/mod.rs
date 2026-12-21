@@ -476,10 +476,10 @@ fn build_column_statistics(
     // This is `LeafSelection::leaf_indices` in `pruning.rs` without dictionaries:
     // they may hold values that no row uses, so their bounds are not exact.
     let (data_leaf_idx, null_count_leaf_idx): (usize, Option<usize>) = match logical_type {
-        LogicalType::Primitive { .. } => (0, None),
+        LogicalType::Primitive { .. } | LogicalType::Bool => (0, None),
         LogicalType::Utf8 | LogicalType::Binary => (1, None),
         LogicalType::Nullable { inner } => match inner.as_ref() {
-            LogicalType::Primitive { .. } => (1, Some(0)),
+            LogicalType::Primitive { .. } | LogicalType::Bool => (1, Some(0)),
             LogicalType::Utf8 | LogicalType::Binary => (2, Some(0)),
             LogicalType::Date { .. } | LogicalType::Datetime { .. } => (1, Some(0)),
             LogicalType::Decimal128 { .. } => (1, Some(0)),

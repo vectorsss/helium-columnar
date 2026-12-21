@@ -16,7 +16,7 @@
 //!
 //! | Parquet physical type | Logical / converted type | Helium `LogicalType` |
 //! |---|---|---|
-//! | `BOOLEAN` | — | `Primitive(U8)` (0 = false, 1 = true) |
+//! | `BOOLEAN` | — | `Bool` |
 //! | `INT32` | — | `Primitive(I32)` |
 //! | `INT32` | `DATE` | `Date { Days }` |
 //! | `INT32` | `TIME` | `Primitive(I32)` (time-of-day out of scope) |
@@ -186,9 +186,7 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
     let converted = info.converted_type();
 
     let lt = match phys {
-        PqPhysical::BOOLEAN => LogicalType::Primitive {
-            data_type: DataType::U8,
-        },
+        PqPhysical::BOOLEAN => LogicalType::Bool,
         PqPhysical::INT32 => translate_int32(logical, converted),
         PqPhysical::INT64 => translate_int64(logical, converted),
         // INT96 is a legacy 96-bit timestamp used by Impala/Hive.
@@ -516,7 +514,7 @@ fn translate_plain_group(group: &PqType, depth: usize) -> Result<LogicalType> {
 
 /// Write a Helium schema + columns to a Parquet file.
 ///
-/// Only flat schemas are supported: `Primitive`, `Utf8`, `Binary`, dictionaries of
+/// Only flat schemas are supported: `Primitive`, `Bool`, `Utf8`, `Binary`, dictionaries of
 /// these, and their `Nullable<>` wrappers. Dictionaries are written as plain columns,
 /// for which Parquet builds its own dictionaries. Nested types (Struct, List, Map, Union) return
 /// [`HeliumError::Schema`] with a message noting the limitation.
@@ -665,6 +663,7 @@ fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
         LogicalColumn::Primitive(numbers) => LogicalColumn::Primitive(take_numbers!(
             numbers, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64
         )),
+        LogicalColumn::Bool(values) => LogicalColumn::Bool(take(values, indices)?),
         LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
         LogicalColumn::Binary(blobs) => LogicalColumn::Binary(take(blobs, indices)?),
         // The caller reports the type as unsupported.
@@ -687,6 +686,8 @@ fn write_parquet_column(
         (LogicalType::Primitive { .. }, LogicalColumn::Primitive(cd)) => {
             write_column_data(col, cd, None, col_name)
         }
+        // ── Bool (required) ───────────────────────────────────────────────
+        (LogicalType::Bool, LogicalColumn::Bool(values)) => write_bools(col, values, None),
         // ── Utf8 (required) ───────────────────────────────────────────────
         (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
             let data: Vec<ByteArray> = strings
@@ -721,6 +722,9 @@ fn write_parquet_column(
                 (LogicalType::Primitive { .. }, LogicalColumn::Primitive(cd)) => {
                     write_column_data(col, cd, Some(&def_levels), col_name)
                 }
+                (LogicalType::Bool, LogicalColumn::Bool(values)) => {
+                    write_bools(col, values, Some(&def_levels))
+                }
                 (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
                     let data: Vec<ByteArray> = strings
                         .iter()
@@ -751,7 +755,7 @@ fn write_parquet_column(
                     column: col_name.to_string(),
                     reason: format!(
                         "parquet writer does not yet support Nullable<{:?}> types \
-                         (only Primitive / Utf8 / Binary inner)",
+                         (only Primitive / Bool / Utf8 / Binary inner)",
                         other_inner
                     ),
                 }),
@@ -763,6 +767,17 @@ fn write_parquet_column(
             reason: format!("parquet writer does not yet support {:?} types", lt),
         }),
     }
+}
+
+fn write_bools(
+    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    values: &[bool],
+    def_levels: Option<&[i16]>,
+) -> Result<()> {
+    col.typed::<parquet::data_type::BoolType>()
+        .write_batch(values, def_levels, None)
+        .map(|_| ())
+        .map_err(|e| HeliumError::Format(format!("Parquet Bool write error: {e}")))
 }
 
 /// Write [`ColumnData`] to a Parquet column writer.
@@ -890,6 +905,10 @@ fn helium_logical_type_to_parquet_field(
                 })?;
             Ok(Arc::new(field))
         }
+        LogicalType::Bool => parquet_bool_field(name, Repetition::REQUIRED),
+        LogicalType::Nullable { inner } if matches!(inner.as_ref(), LogicalType::Bool) => {
+            parquet_bool_field(name, Repetition::OPTIONAL)
+        }
         // Nullable<Primitive>.
         LogicalType::Nullable { inner }
             if matches!(inner.as_ref(), LogicalType::Primitive { .. }) =>
@@ -943,6 +962,17 @@ fn helium_logical_type_to_parquet_field(
             reason: format!("parquet writer does not yet support {:?} types", other),
         }),
     }
+}
+
+fn parquet_bool_field(
+    name: &str,
+    repetition: parquet::basic::Repetition,
+) -> Result<std::sync::Arc<PqType>> {
+    PqType::primitive_type_builder(name, PqPhysical::BOOLEAN)
+        .with_repetition(repetition)
+        .build()
+        .map(std::sync::Arc::new)
+        .map_err(|e| HeliumError::Format(format!("Parquet Bool field build error: {e}")))
 }
 
 /// Map a Helium [`DataType`] to a Parquet physical type + converted type.

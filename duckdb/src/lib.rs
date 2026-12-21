@@ -363,6 +363,7 @@ pub(crate) fn logical_type_to_duckdb(
         Union { .. } => Err("read_he: Union columns not yet supported".into()),
 
         // Semantic types
+        Bool => Ok(LogicalTypeHandle::from(LogicalTypeId::Boolean)),
         Decimal128 { precision, scale } => Ok(LogicalTypeHandle::decimal(*precision, *scale)),
 
         Date { unit: DateUnit::Days } => Ok(LogicalTypeHandle::from(LogicalTypeId::Date)),
@@ -420,6 +421,7 @@ impl VariantName for LogicalColumn {
             LogicalColumn::Map { .. } => "Map",
             LogicalColumn::Nullable { .. } => "Nullable",
             LogicalColumn::Union { .. } => "Union",
+            LogicalColumn::Bool(_) => "Bool",
             LogicalColumn::Decimal128 { .. } => "Decimal128",
             LogicalColumn::Date32 { .. } => "Date32",
             LogicalColumn::Date64 { .. } => "Date64",

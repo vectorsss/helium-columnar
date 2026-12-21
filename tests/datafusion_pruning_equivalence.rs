@@ -69,6 +69,7 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 /// `s`: strings, some longer than the footer keeps. `d`: dictionary strings.
 /// `k`: nullable dictionary integers. `h`: mostly distinct integers, with a Bloom
 /// filter. `x`: floats with many digits. `e`: the same, as a nullable dictionary.
+/// `b`: nullable booleans. `c`: booleans.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -102,6 +103,8 @@ fn schema() -> Schema {
             vec![zstd(), ints.clone(), zstd()],
         ),
         ColumnSpec::new("h", prim(DataType::I64), vec![ints]),
+        ColumnSpec::new("b", nullable(LogicalType::Bool), vec![zstd(), zstd()]),
+        ColumnSpec::new("c", LogicalType::Bool, vec![zstd()]),
     ])
 }
 
@@ -161,7 +164,26 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
             _ => average(base + rng.range(0, 6)),
         })
         .collect();
+    // Stripes with only false, only true, only nulls, and both.
+    let b_present: Vec<bool> = (0..rows).map(|_| stripe != 2 && rng.percent(80)).collect();
+    let mut booleans = |count: usize| {
+        LogicalColumn::Bool(
+            (0..count)
+                .map(|_| stripe == 1 || (stripe > 1 && rng.percent(50)))
+                .collect(),
+        )
+    };
+    let b = booleans(b_present.iter().filter(|&&p| p).count());
+    let c = booleans(rows);
     vec![
+        (
+            "b",
+            LogicalColumn::Nullable {
+                present: b_present,
+                value: Box::new(b),
+            },
+        ),
+        ("c", c),
         (
             "e",
             LogicalColumn::Nullable {
@@ -217,7 +239,9 @@ fn predicate(rng: &mut Rng) -> String {
     let v = rng.range(-1, 24);
     let w = rng.range(-1, 24);
     let not = rng.pick(&["", "NOT "]);
-    match rng.range(0, 21) {
+    let truth = rng.pick(&["TRUE", "FALSE"]);
+    let flag = rng.pick(&["b", "c"]);
+    match rng.range(0, 25) {
         0 => format!("f {op} {v}.0"),
         1 => format!(
             "f {op} CAST('{}' AS DOUBLE)",
@@ -241,6 +265,10 @@ fn predicate(rng: &mut Rng) -> String {
         17 => format!("e {op} {:?}", average(v)),
         18 => format!("e {not}IN ({:?}, {:?})", average(v), average(w)),
         19 => format!("e IS {not}NULL"),
+        20 => format!("{not}{flag}"),
+        21 => format!("{flag} {op} {truth}"),
+        22 => format!("{flag} IS {not}{truth}"),
+        23 => format!("b IS {not}NULL"),
         _ => format!("h {not}IN ({}, {})", rng.range(0, 2000), rng.range(0, 2000)),
     }
 }
@@ -296,6 +324,7 @@ fn pruned_and_unpruned_queries_agree() {
             "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
         );
         queries.push("SELECT count(*), count(n), count(k), count(e), min(e), max(e) FROM t".into());
+        queries.push("SELECT min(b), max(b), count(b), min(c), max(c) FROM t".into());
 
         for query in &queries {
             let on = |table: &str| query.replace("FROM t", &format!("FROM {table}"));

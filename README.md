@@ -149,7 +149,7 @@ A schema column has a **logical type** that decomposes into one or more
 physical columns, each with its own coder pipeline. The recommended
 vocabulary:
 
-- **Scalars** — `Primitive { data_type }`, `Utf8`, `Binary`.
+- **Scalars** — `Primitive { data_type }`, `Bool`, `Utf8`, `Binary`.
 - **Recursive / nested** — `Struct { fields }`, `List { inner }`,
   `Map { key, value }`, `Nullable { inner }`, `Union { variants }`. These
   compose arbitrarily (`List<Struct>`, `Nullable<List<T>>`,
@@ -562,6 +562,7 @@ writer needs exactly one pipeline per physical column, in the listed order.
 | `Map { key, value }` | `offsets: U32`, then `key`'s leaves, then `value`'s leaves |
 | `Nullable { inner }` | `present: U8`, then `inner`'s leaves (values compacted to present rows) |
 | `Dictionary { inner }` | `inner`'s leaves (the dictionary), then `indices: U32` |
+| `Bool` | `values: U8` (1 = true) |
 | `Decimal128` | `high: I64`, `low: I64` |
 | `Date { unit }` / `Datetime { unit, tz }` | `values: I32` (date days) or `I64` |
 

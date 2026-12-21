@@ -270,9 +270,9 @@ else
     exit 1
 fi
 
-# Nested columns, decimals and times in stripes of several DuckDB chunks. Every value
+# Nested columns, booleans, decimals and times in stripes of several DuckDB chunks. Every value
 # follows from `id`, see make_fixtures.rs.
-echo "--- Query 6b: nested types, decimals and times over several chunks ---"
+echo "--- Query 6b: nested types, booleans, decimals and times over several chunks ---"
 T_OUT="$(duckdb -unsigned -csv -noheader :memory: << SQL
 LOAD '${EXT}';
 WITH t AS (SELECT * FROM read_he('${TYPES_HE}'))
@@ -286,6 +286,9 @@ UNION ALL SELECT 'map', count(*) FROM t WHERE "map" IS DISTINCT FROM
         [((id + j) / 100)::DECIMAL(5, 2) FOR j IN range(id % 4)])
 UNION ALL SELECT 'struct', count(*) FROM t WHERE "struct" IS DISTINCT FROM
     CASE WHEN id % 5 <> 0 THEN {'a': id, 'l': [id FOR k IN range(id % 3)]} END
+UNION ALL SELECT 'flag', count(*) FROM t WHERE flag IS DISTINCT FROM (id % 2 = 0)
+UNION ALL SELECT 'nflag', count(*) FROM t WHERE nflag IS DISTINCT FROM
+    CASE WHEN id % 5 <> 0 THEN id % 2 = 0 END
 UNION ALL SELECT 'dec4', count(*) FROM t WHERE dec4 IS DISTINCT FROM 1000 - id
 UNION ALL SELECT 'dec9', count(*) FROM t WHERE dec9 * 100 IS DISTINCT FROM 1000 - id
 UNION ALL SELECT 'dec18', count(*) FROM t WHERE dec18 * 1000000 IS DISTINCT FROM
@@ -299,8 +302,8 @@ UNION ALL SELECT 'tz_ms', count(*) FROM t WHERE epoch_us(tz_ms) <> id * 1000
 UNION ALL SELECT 'tz_ns', count(*) FROM t WHERE epoch_us(tz_ns) <> id;
 SQL
 )" || true
-if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 13 ]; then
-    echo "    [PASS] all values are right in 10000 rows of 12 columns"
+if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 15 ]; then
+    echo "    [PASS] all values are right in 10000 rows of 14 columns"
 else
     echo "    [FAIL] number of wrong rows per column: ${T_OUT}"
     exit 1

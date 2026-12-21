@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanBufferBuilder, DictionaryArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+    ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, DictionaryArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray,
+    StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields};
@@ -155,6 +155,8 @@ pub fn to_arrow_array(col: &LogicalColumn, lt: &LogicalType) -> Result<ArrayRef>
         // ------------------------------------------------------------------ //
         // Semantic types                                                       //
         // ------------------------------------------------------------------ //
+        (LogicalColumn::Bool(v), LogicalType::Bool) => Ok(Arc::new(BooleanArray::from(v.clone()))),
+
         (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { precision, scale }) => {
             use arrow::array::Decimal128Array;
             let arr = Decimal128Array::from(values.clone())
@@ -246,6 +248,14 @@ fn to_arrow_nullable(
             let expanded = expand_nullable_binary(present, blobs);
             let arr = BinaryArray::from(expanded.iter().map(|b| b.as_deref()).collect::<Vec<_>>());
             Ok(Arc::new(arr.with_validity_opt(null_buf)) as ArrayRef)
+        }
+        (LogicalColumn::Bool(v), LogicalType::Bool) => {
+            let mut values = v.iter().copied();
+            let expanded: BooleanArray = present
+                .iter()
+                .map(|&p| if p { values.next() } else { None })
+                .collect();
+            Ok(Arc::new(expanded))
         }
         // For nested types (List, Struct, Map, Nullable, Union) we expand the
         // compact column to full length using Arrow's `take` kernel:
@@ -507,6 +517,7 @@ fn make_zero_row(lt: &LogicalType) -> Result<LogicalColumn> {
             }
         }
         // Semantic type extensions
+        LogicalType::Bool => LogicalColumn::Bool(vec![false]),
         LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 {
             values: vec![0i128],
         },
@@ -570,6 +581,7 @@ fn make_empty_col(lt: &LogicalType) -> LogicalColumn {
                 .collect(),
         },
         // Semantic types
+        LogicalType::Bool => LogicalColumn::Bool(vec![]),
         LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 { values: vec![] },
         LogicalType::Date {
             unit: crate::core::schema::DateUnit::Days,
@@ -842,6 +854,7 @@ fn col_type_name(col: &LogicalColumn) -> &'static str {
         LogicalColumn::Map { .. } => "Map",
         LogicalColumn::Nullable { .. } => "Nullable",
         LogicalColumn::Union { .. } => "Union",
+        LogicalColumn::Bool(_) => "Bool",
         LogicalColumn::Decimal128 { .. } => "Decimal128",
         LogicalColumn::Date32 { .. } => "Date32",
         LogicalColumn::Date64 { .. } => "Date64",

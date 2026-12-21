@@ -73,6 +73,7 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
         MinMaxValue::U16(v) => Some(ScalarValue::UInt16(Some(*v))),
         MinMaxValue::U32(v) => Some(ScalarValue::UInt32(Some(*v))),
         MinMaxValue::U64(v) => Some(ScalarValue::UInt64(Some(*v))),
+        MinMaxValue::Bool(v) => Some(ScalarValue::Boolean(Some(*v))),
         MinMaxValue::F32(v) => Some(ScalarValue::Float32(Some(*v))),
         MinMaxValue::F64(v) => Some(ScalarValue::Float64(Some(*v))),
         MinMaxValue::Utf8(s) => Some(ScalarValue::Utf8(Some(s.clone()))),
@@ -309,6 +310,16 @@ fn build_numeric_array(values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
                             None
                         }
                     })
+                })
+                .collect();
+            Some(Arc::new(arr))
+        }
+        MinMaxValue::Bool(_) => {
+            let arr: BooleanArray = values
+                .iter()
+                .map(|v| match v {
+                    Some(MinMaxValue::Bool(b)) => Some(*b),
+                    _ => None,
                 })
                 .collect();
             Some(Arc::new(arr))
@@ -564,9 +575,10 @@ impl<'a> LeafSelection<'a> {
 /// `None` for types whose min/max cannot be used for pruning.
 fn value_leaf(lt: &LogicalType) -> Option<usize> {
     match lt {
-        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
-            Some(0)
-        }
+        LogicalType::Primitive { .. }
+        | LogicalType::Bool
+        | LogicalType::Date { .. }
+        | LogicalType::Datetime { .. } => Some(0),
         // The offsets come first.
         LogicalType::Utf8 | LogicalType::Binary => Some(1),
         // The upper half comes first, and has the bounds of the whole value.

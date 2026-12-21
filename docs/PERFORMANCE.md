@@ -196,8 +196,7 @@ python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 file size: its `compact` profile, like Helium, uses pcodec for numbers and zstd
 for text. Measured with `vortex-data` 0.98.0, Helium with `pco` 1.1, 100 k rows
 per Helium stripe and Parquet row group. All formats get the same Arrow table,
-and every file is read back and compared with it. Booleans are the exception:
-Helium has no boolean type and stores 0 and 1.
+and every file is read back and compared with it.
 
 **Helium is smaller on all 11 files.** First 100 k rows of each file, sizes
 in MB:

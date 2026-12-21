@@ -631,6 +631,7 @@ fn format_cell(view: &RowView<'_>, row: usize) -> String {
             .map(|idx| format_cell(&view.children[0], idx))
             .unwrap_or_default(),
         // Semantic types — render as human-readable strings.
+        LogicalColumn::Bool(v) => v.get(row).map(|b| b.to_string()).unwrap_or_default(),
         LogicalColumn::Decimal128 { values } => values
             .get(row)
             .map(|&v| format_decimal128(v, 0))
@@ -818,6 +819,7 @@ fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_js
             let idx = *indices.get(row)? as usize;
             logical_column_row_to_json(&view.children[0], idx)
         }
+        LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
         // Semantic types — render as JSON strings.
         LogicalColumn::Decimal128 { values } => values
             .get(row)
