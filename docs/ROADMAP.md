@@ -29,6 +29,26 @@ Two design implications:
   (Apache-2.0, D. Lemire). Plan: prototype against FastLanes/simdcomp and adopt
   only if it reaches a large fraction of TurboPFor's throughput.
 
+## Floating-point columns
+
+Per-column comparison with Vortex `compact` on the DoNext files shows two kinds
+of `f64` columns that `pcodec` alone stores poorly:
+
+- **Decimals with a varying number of digits**, such as speed or heading
+  (`0.584843`, `10.5631`). Turning them into integers with a decimal exponent plus
+  a list of exceptions (the idea behind ALP) and passing those to `pcodec` shrinks
+  the `velocity` column of `Mobile/iperf_data` from 445 KB to 306 KB; Vortex needs
+  318 KB.
+- **Values that repeat but are not short decimals**, such as averages
+  (`-89.3076923`). The optimizer builds dictionaries only for text and integers,
+  not for floats.
+
+Estimate for both together on the first 100 k rows of all 11 files, choosing the
+smallest per column: Helium's files shrink by 13 % in total. Its lead over Vortex
+`compact` grows from a median of 2.7 % to 14 %, and it is smaller on every file
+(by at least 3 %). The estimate leaves out the framing a real coder needs, so expect
+somewhat less.
+
 ## Random access as a first-class coder property
 
 Point lookups within a stripe currently require decoding the whole physical
