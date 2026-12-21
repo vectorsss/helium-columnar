@@ -40,13 +40,12 @@ randomly addressable.
 
 ## Query engine
 
-- **Parallel partition execution.** A non-pruning `WHERE col = X` that matches
-  values in every stripe currently scans the predicate column serially across
-  partitions (~6 s for 100 stripes × 10 k rows). Parallelizing partition
-  execution in `HeliumExec` is the single biggest query-latency win.
-- **Fully-pruned fast path.** Even when every stripe is pruned, ~350 ms of
-  Tokio per-partition dispatch remains; a "partition fully pruned → empty
-  result" short-circuit would remove that floor.
+- **Footer size and parse time.** Opening a file parses the whole footer, and
+  equality filters dominate it: at 100 stripes × 105 columns the footer is
+  23.6 MB (19 % of the file) and takes ~370 ms to parse. That is now the floor
+  for every query, including `count(*)`. Filters should move out of the footer
+  JSON into their own section, be read only for columns that appear in an
+  equality predicate, and be written only where they pay for themselves.
 
 ## Bindings (pyhelium / helium-duckdb)
 

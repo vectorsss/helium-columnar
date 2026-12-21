@@ -35,13 +35,12 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatchOptions;
 
 use crate::core::error::HeliumError;
-use crate::core::registry::CoderRegistry;
-use crate::core::schema::Schema as HeliumSchema;
+use crate::core::file::FileMetadata;
 
 /// Custom [`ExecutionPlan`] that reads one Helium stripe per partition.
 ///
 /// Each call to [`execute`](HeliumExec::execute) (with `partition = stripe_idx`)
-/// opens the `.he` file, reads only the requested columns for that stripe, and
+/// opens a file handle, reads only the requested columns for that stripe, and
 /// returns a single-batch [`SendableRecordBatchStream`].
 ///
 /// File I/O is synchronous; we use [`tokio::task::block_in_place`] to avoid
@@ -74,11 +73,11 @@ pub struct HeliumExec {
     /// provided).  `Some(indices)` lists stripe indices to actually read;
     /// any partition not in this set returns an empty batch immediately.
     pub(crate) keep_stripes: Option<Vec<usize>>,
-    /// Pre-loaded Helium schema.  Passed as an in-memory resolver so that
-    /// catalog-mode files can be opened without a catalog directory at
-    /// read time — the schema was already resolved at `HeliumTableProvider`
-    /// construction time.
-    pub(crate) helium_schema: Arc<HeliumSchema>,
+    /// Header and footer parsed once by `HeliumTableProvider` and shared by
+    /// every partition. Parsing them per partition would make a scan quadratic
+    /// in the stripe count, since the footer covers all stripes. It also means
+    /// catalog-mode files need no catalog directory at read time.
+    pub(crate) metadata: FileMetadata,
     /// Cached plan properties (partitioning, emission type, boundedness).
     pub(crate) properties: PlanProperties,
     /// File-wide statistics propagated from [`crate::sql::HeliumTableProvider`].
@@ -97,8 +96,7 @@ impl HeliumExec {
     /// equal to `stripe_count`.
     /// `keep_stripes` is the set of stripe indices that survived predicate
     /// pruning; `None` means keep all stripes.
-    /// `helium_schema` is the pre-loaded Helium schema; used as an in-memory
-    /// resolver so catalog-mode files can be read without a catalog directory.
+    /// `metadata` is the parsed header and footer of the file at `path`.
     /// `helium_statistics` is the file-wide statistics pre-computed by
     /// `HeliumTableProvider`; projected as needed.
     // Each argument is a distinct piece of state needed by the plan node;
@@ -113,7 +111,7 @@ impl HeliumExec {
         stripe_count: usize,
         stripe_row_counts: Vec<u64>,
         keep_stripes: Option<Vec<usize>>,
-        helium_schema: Arc<HeliumSchema>,
+        metadata: FileMetadata,
         helium_statistics: Statistics,
     ) -> Self {
         let projected_schema: SchemaRef = match &projection {
@@ -148,7 +146,7 @@ impl HeliumExec {
             stripe_count,
             stripe_row_counts,
             keep_stripes,
-            helium_schema,
+            metadata,
             properties: plan_props,
             helium_statistics: projected_statistics,
         }
@@ -272,7 +270,7 @@ impl ExecutionPlan for HeliumExec {
         let stripe_idx = partition;
         // Row count for this stripe (used for zero-column projections).
         let stripe_rows = self.stripe_row_counts.get(stripe_idx).copied().unwrap_or(0);
-        let helium_schema = Arc::clone(&self.helium_schema);
+        let metadata = self.metadata.clone();
 
         // Run the synchronous Helium I/O on a blocking thread to avoid
         // starving the async executor.
@@ -284,7 +282,7 @@ impl ExecutionPlan for HeliumExec {
                 &projected_schema,
                 limit,
                 stripe_rows,
-                &helium_schema,
+                metadata,
             )
             .map_err(|e| ::datafusion::error::DataFusionError::External(Box::new(e)))
         })?;
@@ -301,9 +299,8 @@ impl ExecutionPlan for HeliumExec {
 /// Read one stripe of a `.he` file, applying optional column projection and
 /// row limit, and return an Arrow `RecordBatch`.
 ///
-/// `helium_schema` is pre-loaded from the `HeliumTableProvider`; it is used
-/// as an in-memory resolver so catalog-mode files can be read without
-/// a catalog directory on disk.
+/// `metadata` was parsed by the `HeliumTableProvider`, so only the bytes of the
+/// projected columns are read here.
 ///
 /// When `projection` is `Some([])` (zero columns requested by DataFusion for
 /// e.g. `COUNT(*)`), builds a zero-column batch with `stripe_rows` rows using
@@ -315,14 +312,14 @@ fn read_stripe_batch(
     projected_schema: &SchemaRef,
     limit: Option<usize>,
     stripe_rows: u64,
-    helium_schema: &HeliumSchema,
+    metadata: FileMetadata,
 ) -> Result<arrow::record_batch::RecordBatch, HeliumError> {
     use crate::arrow::to_arrow_array;
     use std::fs::File;
 
     // Determine which Helium column indices to read.
     let col_indices: Vec<usize> = match projection {
-        None => (0..helium_schema.columns.len()).collect(),
+        None => (0..metadata.schema().columns.len()).collect(),
         Some(proj) => proj.clone(),
     };
 
@@ -344,20 +341,12 @@ fn read_stripe_batch(
     let file = File::open(path).map_err(|e| {
         HeliumError::Format(format!("HeliumExec: cannot open {}: {e}", path.display()))
     })?;
-    let registry = CoderRegistry::default();
-    // Use an in-memory resolver that returns the pre-loaded schema.
-    // This makes catalog-mode files work without a catalog directory
-    // on the reader side — the schema was already resolved at
-    // `HeliumTableProvider` construction time.
-    let schema_clone = helium_schema.clone();
-    let mut reader = crate::HeliumReader::new_with_resolver(file, &registry, move |_hash| {
-        Ok(schema_clone.clone())
-    })?;
+    let mut reader = crate::HeliumReader::from_metadata(file, metadata.clone())?;
 
     let mut arrays: Vec<arrow::array::ArrayRef> = Vec::with_capacity(col_indices.len());
 
     for &col_idx in &col_indices {
-        let spec = &helium_schema.columns[col_idx];
+        let spec = &metadata.schema().columns[col_idx];
         let col = reader.read_column_at_stripe(&spec.name, stripe_idx)?;
         let arr = to_arrow_array(&col, &spec.logical_type).map_err(|e| HeliumError::Schema {
             column: spec.name.clone(),

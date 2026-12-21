@@ -7,7 +7,17 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 
 ## [Unreleased]
 
+### Fixed
+- SQL scans no longer re-parse the file footer for every stripe, which made
+  them quadratic in the stripe count. A filter query over 100 stripes × 105
+  columns drops from ~7 s to 0.4 s.
+
+### Added
+- `FileMetadata`, `HeliumReader::metadata` and `HeliumReader::from_metadata`:
+  open several readers over one file while parsing its header and footer once.
+
 ### Changed
+- `HeliumExec::new` takes a `FileMetadata` instead of a schema.
 - The optimizer no longer searches the zstd compression level per column (it
   used to also try level 6 on byte buffers). The zstd level is now a single
   **global** setting, defaulting to the zstd default (3). Set it via

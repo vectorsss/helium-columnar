@@ -11,7 +11,7 @@ built-in bench suite.
 **On ClickBench (100 k rows × 105 cols)**: a Helium catalog-mode
 optimized file is **7.46 MB** vs Parquet+zstd's **8.93 MB** (~**16% smaller**)
 and beats pure-zstd-on-raw-bytes (7.56 MB) by ~1%. **`SELECT count(*)`
-answers in 28 ms** (metadata-only) and stripe-level filter pushdown skips
+answers from metadata alone** (~40 ms on a 1 M-row, single-stripe file) and stripe-level filter pushdown skips
 non-matching stripes without reading them. See
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for the full breakdown
 including 10 k / 1 M scaling, pure zstd / lz4 baselines, and
@@ -76,7 +76,7 @@ That's the end-to-end path. A few things worth knowing:
   cardinality) or Bloom filter.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
-  constant-fold (no scan, ~28 ms).
+  constant-fold (no scan; the cost is parsing the footer).
 - **Library use**: `helium-columnar = { version = "0.2", features = ["arrow",
   "datafusion"] }` then (as `use helium::...`) build a
   `HeliumTableProvider::try_new(path)?` and register it in your own

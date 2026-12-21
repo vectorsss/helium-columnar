@@ -204,21 +204,25 @@ cargo run --release --features cli,datafusion -- sql "<QUERY>" /tmp/hits_1_ms.he
 
 Steady-state numbers (after one warmup run; cold-start adds ~1 s for Tokio runtime + file open):
 
-| Query | Wall-clock | Cost driver |
-|---|---:|---|
-| `SELECT count(*) FROM hits_1_ms` | **28 ms** | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
-| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | **31 ms** | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
-| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 90 ms | reads only the projected columns × first stripe |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 30 ms | all 100 stripes pruned by min/max — body bytes never read |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 210 ms | matches ~22 % of rows; reads only EventTime per stripe (column pruning) |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 360 ms | impossible value, all stripes pruned — but 100 partitions × Tokio dispatch ~3.5 ms ≈ floor |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 6.2 s | matches ~20 % of rows; filter can't help — column scan dominates |
+| Query | 100 stripes | 1 stripe | What it reads |
+|---|---:|---:|---|
+| `SELECT count(*) FROM hits_1_ms` | 0.40 s | 0.04 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
+| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.39 s | 0.04 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
+| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.39 s | 0.07 s | reads only the projected columns |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.39 s | 0.04 s | all stripes pruned by min/max — body bytes never read |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.39 s | 0.05 s | matches ~22 % of rows; reads only EventTime (column pruning) |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.40 s | 0.04 s | impossible value, all stripes pruned |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.39 s | 0.05 s | matches ~20 % of rows; filter can't help, full column scan |
+
+Every query on the 100-stripe file costs about the same because parsing its
+23.6 MB footer (~0.37 s) dominates; the queries themselves take milliseconds.
+Shrinking the footer is tracked in [`ROADMAP.md`](ROADMAP.md).
 
 Takeaways:
 - **`COUNT(*)` / `MIN` / `MAX` are O(1)** — they read footer bytes only. No data scan.
-- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped. All-pruned case is ~30 ms vs 210 ms for partial-prune.
-- **Equality pushdown works for impossible values** via the per-stripe DistinctSet / Bloom filter; 360 ms is the 100-partition Tokio overhead floor, not actual data scan.
-- **Filter that doesn't prune anything** (`RegionID = 229` matches values inside every stripe's range) falls back to full scan of the predicate column — ~6 s for 100 stripes × 10 k rows. Not currently parallel across stripes; partition-scheduling optimization is a future task.
+- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped. Pruning saves column reads, not the footer parse.
+- **Equality pushdown works for impossible values** via the per-stripe DistinctSet / Bloom filter; the remaining time is footer parsing, which every query pays once.
+- **Filter that doesn't prune anything** (`RegionID = 229` matches values inside every stripe's range) falls back to a full scan of the predicate column. This took ~7 s up to v0.2.0, because each stripe re-parsed the whole footer; the footer is now parsed once per table.
 
 ## 3. Memory profile — `convert` with chunked I/O
 
@@ -279,9 +283,9 @@ For a 1 M-row × 105-column `.he` file with default writer settings:
 |---|---:|---:|---|
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `SCHEMA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | ~93 MB | ~99.6 % | Per-column pipeline output |
-| Footer (zstd-compressed JSON) | ~2.3 KB single-stripe / ~340 KB at 100 stripes | < 0.5 % | Per-stripe per-column index entries |
+| Footer (zstd-compressed JSON) | ~1.4 MB single-stripe / ~23.6 MB at 100 stripes | 1–19 % | Per-stripe per-column index entries, min/max and equality filters; the filters dominate |
 | Per-stripe min/max stats | included in footer | — | ~3 bytes per leaf after zstd |
-| Per-stripe Bloom / DistinctSet | included in footer | — | ~10 % of file size on bloom-heavy schemas |
+| Per-stripe Bloom / DistinctSet | included in footer | — | Up to 64 KB per column per stripe before encoding |
 
 On `hits_1.he` with `--stripe-rows 10000`:
 - `helium stats hits_1_ms.he --no-values` reports actual layout in ~400 ms (no body bytes read).
@@ -328,8 +332,7 @@ done
 
 Honest accounting of where the current implementation underperforms:
 
-- **`WHERE col = X` where X exists in many stripes**: column scan is per-partition serial inside DataFusion's `SerializedFileWriter`-style execution. ~6 s for 100 stripes × 10 k rows on a single column. Adding parallel partition execution would help; not yet done.
-- **`COUNT(*) WHERE filter`**: even when all stripes are prunable, the 100-partition × Tokio dispatch adds up to ~350 ms floor. Below that requires a fast-path in `HeliumExec::execute` for "this partition is fully pruned, return PlaceholderRow with row_count=0".
+- **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, ~370 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
 - **Convert peak RSS still ~322 MB** on 1 M rows × 105 cols: the chunk's intermediate string representation (Parquet row API) is the bulk. A typed-array Parquet reader integration would drop this another 5-10 ×.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.

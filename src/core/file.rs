@@ -56,6 +56,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -597,17 +598,47 @@ impl<W: Write + Seek> HeliumWriter<W> {
 /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
 pub struct HeliumReader<R: Read + Seek> {
     inner: R,
+    meta: Arc<MetadataInner>,
+}
+
+/// The parsed header and footer of a `.he` file.
+///
+/// Parsing them dominates the cost of opening a file: the footer holds an entry
+/// per stripe per physical column, including statistics and filters. A caller
+/// that needs several readers over one file (for example one per stripe, on
+/// different threads) should open it once, take [`HeliumReader::metadata`], and
+/// build the others with [`HeliumReader::from_metadata`].
+///
+/// Cloning only bumps a reference count.
+#[derive(Clone)]
+pub struct FileMetadata(Arc<MetadataInner>);
+
+impl FileMetadata {
+    /// The file's schema.
+    pub fn schema(&self) -> &Schema {
+        &self.0.schema
+    }
+}
+
+impl fmt::Debug for FileMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileMetadata")
+            .field("columns", &self.0.schema.columns.len())
+            .field("stripes", &self.0.stripes.len())
+            .field("file_len", &self.0.file_len)
+            .finish_non_exhaustive()
+    }
+}
+
+struct MetadataInner {
     schema: Schema,
     pipelines: Vec<Vec<Pipeline>>,
     body_start: u64,
-    /// Total file size in bytes (cached at open time for [`region_sizes`]).
-    ///
-    /// [`region_sizes`]: HeliumReader::region_sizes
+    /// Total file size in bytes at open time. Used by
+    /// [`HeliumReader::region_sizes`] and to detect a replaced file in
+    /// [`HeliumReader::from_metadata`].
     file_len: u64,
-    /// On-disk byte length of the (zstd-compressed) footer payload. Cached at
-    /// open time for [`region_sizes`].
-    ///
-    /// [`region_sizes`]: HeliumReader::region_sizes
+    /// On-disk byte length of the (zstd-compressed) footer payload.
     footer_len: u64,
     stripes: Vec<StripeIndex>,
     /// On-disk format generation (header byte 6).
@@ -619,9 +650,9 @@ pub struct HeliumReader<R: Read + Seek> {
 impl<R: Read + Seek> fmt::Debug for HeliumReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeliumReader")
-            .field("schema", &self.schema)
-            .field("version", &self.version)
-            .field("stripes", &self.stripes.len())
+            .field("schema", &self.meta.schema)
+            .field("version", &self.meta.version)
+            .field("stripes", &self.meta.stripes.len())
             .field("total_rows", &self.row_count())
             .finish_non_exhaustive()
     }
@@ -802,42 +833,75 @@ impl<R: Read + Seek> HeliumReader<R> {
 
         Ok(Self {
             inner,
-            schema,
-            pipelines,
-            body_start,
-            file_len,
-            footer_len,
-            stripes: footer.stripes,
-            version,
-            external_schema,
+            meta: Arc::new(MetadataInner {
+                schema,
+                pipelines,
+                body_start,
+                file_len,
+                footer_len,
+                stripes: footer.stripes,
+                version,
+                external_schema,
+            }),
+        })
+    }
+
+    /// The parsed header and footer, for sharing with other readers of the
+    /// same file via [`from_metadata`](HeliumReader::from_metadata).
+    pub fn metadata(&self) -> FileMetadata {
+        FileMetadata(Arc::clone(&self.meta))
+    }
+
+    /// Open another reader over a file whose metadata is already parsed.
+    ///
+    /// `inner` must be the file `metadata` came from. No header or footer bytes
+    /// are read; only the length is checked, so a file that was replaced by one
+    /// of a different size is rejected here. Changed column data of the same
+    /// size is caught by the per-column CRC32C when it is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeliumError::Format`] if the length of `inner` differs from
+    /// the length recorded in `metadata`.
+    pub fn from_metadata(mut inner: R, metadata: FileMetadata) -> Result<Self> {
+        let len = inner.seek(SeekFrom::End(0))?;
+        let expected = metadata.0.file_len;
+        if len != expected {
+            return Err(HeliumError::Format(format!(
+                "file changed since its metadata was read: expected {expected} bytes, found {len}"
+            )));
+        }
+        Ok(Self {
+            inner,
+            meta: metadata.0,
         })
     }
 
     /// Returns the schema embedded in this file.
     pub fn schema(&self) -> &Schema {
-        &self.schema
+        &self.meta.schema
     }
 
     /// Total row count across all stripes.
     pub fn row_count(&self) -> u64 {
-        self.stripes.iter().map(|s| s.row_count).sum()
+        self.meta.stripes.iter().map(|s| s.row_count).sum()
     }
 
     /// Number of stripes in this file.
     pub fn stripe_count(&self) -> usize {
-        self.stripes.len()
+        self.meta.stripes.len()
     }
 
     /// Row count for a specific stripe (0-indexed).
     ///
     /// Returns `None` if `stripe_idx` is out of range.
     pub fn stripe_row_count(&self, stripe_idx: usize) -> Option<u64> {
-        self.stripes.get(stripe_idx).map(|s| s.row_count)
+        self.meta.stripes.get(stripe_idx).map(|s| s.row_count)
     }
 
     /// Per-stripe row counts, in order.
     pub fn stripe_row_counts(&self) -> Vec<u64> {
-        self.stripes.iter().map(|s| s.row_count).collect()
+        self.meta.stripes.iter().map(|s| s.row_count).collect()
     }
 
     /// Per-stripe per-physical-column statistics for a logical column.
@@ -855,8 +919,8 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
         column_name: &str,
     ) -> Option<Vec<PhysicalColumnStats>> {
-        let col_idx = self.schema.column_index(column_name)?;
-        let stripe = self.stripes.get(stripe_idx)?;
+        let col_idx = self.meta.schema.column_index(column_name)?;
+        let stripe = self.meta.stripes.get(stripe_idx)?;
         let locs = &stripe.columns[col_idx].physical;
         Some(
             locs.iter()
@@ -884,15 +948,15 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
         column_name: &str,
     ) -> Option<Vec<Option<ContainmentFilter>>> {
-        let col_idx = self.schema.column_index(column_name)?;
-        let stripe = self.stripes.get(stripe_idx)?;
+        let col_idx = self.meta.schema.column_index(column_name)?;
+        let stripe = self.meta.stripes.get(stripe_idx)?;
         let locs = &stripe.columns[col_idx].physical;
         Some(locs.iter().map(|loc| loc.filter.clone()).collect())
     }
 
     /// Iterator over all logical column names in schema order.
     pub fn column_names(&self) -> impl Iterator<Item = &str> {
-        self.schema.columns.iter().map(|c| c.name.as_str())
+        self.meta.schema.columns.iter().map(|c| c.name.as_str())
     }
 
     /// Per-stripe per-logical-column on-disk byte size summary.
@@ -905,12 +969,14 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// Useful for `helium stats` and any other tool that needs to understand
     /// the storage breakdown of a `.he` file without reading the column data.
     pub fn column_byte_sizes(&self) -> Vec<(String, u64)> {
-        self.schema
+        self.meta
+            .schema
             .columns
             .iter()
             .enumerate()
             .map(|(col_idx, spec)| {
                 let total: u64 = self
+                    .meta
                     .stripes
                     .iter()
                     .map(|stripe| {
@@ -939,21 +1005,22 @@ impl<R: Read + Seek> HeliumReader<R> {
     pub fn region_sizes(&self) -> (u64, u64, u64) {
         // The trailer is 20 bytes: footer_len(8) + footer_crc32c(4) + magic(8).
         let trailer_len: u64 = 20;
-        let footer_region = self.footer_len + trailer_len;
+        let footer_region = self.meta.footer_len + trailer_len;
         let body_bytes = self
+            .meta
             .file_len
-            .saturating_sub(self.body_start + footer_region);
-        (self.body_start, body_bytes, footer_region)
+            .saturating_sub(self.meta.body_start + footer_region);
+        (self.meta.body_start, body_bytes, footer_region)
     }
 
     /// Return a human-readable format descriptor for display (e.g. `helium
     /// stats`): the generation plus the storage mode, such as
     /// `"v1"` (self-contained) or `"v1 (catalog)"`.
     pub fn version_str(&self) -> String {
-        if self.external_schema {
-            format!("v{} (catalog)", self.version)
+        if self.meta.external_schema {
+            format!("v{} (catalog)", self.meta.version)
         } else {
-            format!("v{}", self.version)
+            format!("v{}", self.meta.version)
         }
     }
 
@@ -964,16 +1031,17 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
     ) -> Result<LogicalColumn> {
         let idx = self
+            .meta
             .schema
             .column_index(name)
             .ok_or_else(|| HeliumError::Schema {
                 column: name.into(),
                 reason: "column not in schema".into(),
             })?;
-        if stripe_idx >= self.stripes.len() {
+        if stripe_idx >= self.meta.stripes.len() {
             return Err(HeliumError::Format(format!(
                 "stripe index {stripe_idx} out of range (have {})",
-                self.stripes.len()
+                self.meta.stripes.len()
             )));
         }
         self.read_column_piece(idx, stripe_idx)
@@ -986,18 +1054,19 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// Use [`HeliumReader::read_column_at_stripe`] for those.
     pub fn read_column(&mut self, name: &str) -> Result<LogicalColumn> {
         let idx = self
+            .meta
             .schema
             .column_index(name)
             .ok_or_else(|| HeliumError::Schema {
                 column: name.into(),
                 reason: "column not in schema".into(),
             })?;
-        let stripe_count = self.stripes.len();
+        let stripe_count = self.meta.stripes.len();
         if stripe_count == 1 {
             return self.read_column_piece(idx, 0);
         }
 
-        let logical_type = self.schema.columns[idx].logical_type.clone();
+        let logical_type = self.meta.schema.columns[idx].logical_type.clone();
         if matches!(logical_type, LogicalType::Dictionary { .. }) {
             return Err(HeliumError::Schema {
                 column: name.into(),
@@ -1053,7 +1122,7 @@ impl<R: Read + Seek> HeliumReader<R> {
                 reason: "projection must select at least one column".into(),
             });
         }
-        let subset = self.schema.project(columns)?;
+        let subset = self.meta.schema.project(columns)?;
         // Validate the projected schema resolves with this registry (no encode).
         resolve_and_validate_pipelines(&subset, registry)?;
 
@@ -1061,6 +1130,7 @@ impl<R: Read + Seek> HeliumReader<R> {
         let mut col_indices = Vec::with_capacity(columns.len());
         for &name in columns {
             let idx = self
+                .meta
                 .schema
                 .column_index(name)
                 .ok_or_else(|| HeliumError::Schema {
@@ -1072,8 +1142,9 @@ impl<R: Read + Seek> HeliumReader<R> {
 
         // Snapshot the leaf metadata we need (offsets/length/crc/stats), which
         // releases the borrow on `self` so we can read from `self.inner` below.
-        let body_start = self.body_start;
+        let body_start = self.meta.body_start;
         let plan: Vec<(u64, Vec<LogicalLocation>)> = self
+            .meta
             .stripes
             .iter()
             .map(|s| {
@@ -1168,7 +1239,13 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// [`read_column`]: HeliumReader::read_column
     /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
     pub fn read_all(&mut self) -> Result<HashMap<String, LogicalColumn>> {
-        let names: Vec<String> = self.schema.columns.iter().map(|c| c.name.clone()).collect();
+        let names: Vec<String> = self
+            .meta
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
         let mut out = HashMap::with_capacity(names.len());
         for name in names {
             let data = self.read_column(&name)?;
@@ -1203,21 +1280,20 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
     ) -> Result<arrow::record_batch::RecordBatch> {
         use crate::arrow::{schema_to_arrow, to_arrow_array};
-        use std::sync::Arc;
 
-        if stripe_idx >= self.stripes.len() {
+        if stripe_idx >= self.meta.stripes.len() {
             return Err(HeliumError::Format(format!(
                 "stripe index {stripe_idx} out of range (have {})",
-                self.stripes.len()
+                self.meta.stripes.len()
             )));
         }
 
-        let arrow_schema = Arc::new(schema_to_arrow(&self.schema));
-        let col_count = self.schema.columns.len();
+        let arrow_schema = Arc::new(schema_to_arrow(&self.meta.schema));
+        let col_count = self.meta.schema.columns.len();
         let mut arrays = Vec::with_capacity(col_count);
 
         for i in 0..col_count {
-            let spec = &self.schema.columns[i];
+            let spec = &self.meta.schema.columns[i];
             let name = spec.name.clone();
             let lt = spec.logical_type.clone();
             let col = self.read_column_piece(i, stripe_idx)?;
@@ -1233,9 +1309,9 @@ impl<R: Read + Seek> HeliumReader<R> {
     }
 
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
-        let spec = &self.schema.columns[col_idx];
-        let pipes = &self.pipelines[col_idx];
-        let stripe = &self.stripes[stripe_idx];
+        let spec = &self.meta.schema.columns[col_idx];
+        let pipes = &self.meta.pipelines[col_idx];
+        let stripe = &self.meta.stripes[stripe_idx];
         let locs = &stripe.columns[col_idx].physical;
         let row_count = stripe.row_count as usize;
         let column_name = spec.name.clone();
@@ -1252,7 +1328,7 @@ impl<R: Read + Seek> HeliumReader<R> {
             .zip(physical_field_names.iter())
         {
             self.inner
-                .seek(SeekFrom::Start(self.body_start + loc.offset))?;
+                .seek(SeekFrom::Start(self.meta.body_start + loc.offset))?;
             let mut bytes = vec![0u8; loc.length as usize];
             self.inner
                 .read_exact(&mut bytes)

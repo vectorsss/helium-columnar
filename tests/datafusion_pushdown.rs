@@ -594,3 +594,30 @@ fn catalog_d1_correctness() {
     assert_eq!(vals.len(), 1000);
     assert_eq!(vals[0], 5000);
 }
+
+/// The provider parses the footer once; partitions must reuse it. Parsing it
+/// again for every stripe makes a scan quadratic in the stripe count. Damaging
+/// the footer on disk after registration makes any re-read fail its CRC.
+#[test]
+fn scan_does_not_reread_footer() {
+    let tmp = NamedTempFile::new().unwrap();
+    write_i64_stripes(tmp.path(), &[vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]]);
+    let provider = HeliumTableProvider::try_new(tmp.path()).unwrap();
+
+    // The 20-byte trailer follows the footer, so this lands inside the footer.
+    let mut bytes = std::fs::read(tmp.path()).unwrap();
+    let in_footer = bytes.len() - 21;
+    bytes[in_footer] ^= 0xff;
+    std::fs::write(tmp.path(), &bytes).unwrap();
+    assert!(HeliumTableProvider::try_new(tmp.path()).is_err());
+
+    let batches = tokio_run!(async {
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider)).unwrap();
+        let df = ctx.sql("SELECT * FROM t WHERE val >= 2").await.unwrap();
+        df.collect().await.unwrap()
+    });
+    let mut values = collect_i64(&batches);
+    values.sort_unstable();
+    assert_eq!(values, (2..=9).collect::<Vec<i64>>());
+}

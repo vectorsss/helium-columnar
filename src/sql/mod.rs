@@ -85,6 +85,7 @@ use ::datafusion::physical_plan::ExecutionPlan;
 use arrow::datatypes::SchemaRef;
 
 use crate::arrow::schema_to_arrow;
+use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as HeliumSchema;
 use crate::sql::pruning::min_max_to_scalar;
@@ -108,8 +109,8 @@ pub struct HeliumTableProvider {
     path: PathBuf,
     /// Arrow schema derived from the Helium schema (all columns).
     arrow_schema: SchemaRef,
-    /// Cached Helium schema for metadata access and as in-memory resolver for catalog-mode files.
-    helium_schema: Arc<HeliumSchema>,
+    /// Parsed header and footer, shared with every partition of every scan.
+    metadata: FileMetadata,
     /// Number of stripes in the file.
     stripe_count: usize,
     /// Total row count across all stripes.
@@ -196,11 +197,12 @@ impl HeliumTableProvider {
         path: PathBuf,
         reader: crate::HeliumReader<std::fs::File>,
     ) -> crate::Result<Self> {
-        let helium_schema = Arc::new(reader.schema().clone());
+        let metadata = reader.metadata();
+        let helium_schema = metadata.schema();
         let stripe_count = reader.stripe_count();
         let total_rows = reader.row_count();
         let stripe_row_counts = reader.stripe_row_counts();
-        let arrow_schema = Arc::new(schema_to_arrow(&helium_schema));
+        let arrow_schema = Arc::new(schema_to_arrow(helium_schema));
 
         let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
             HashMap::new();
@@ -266,7 +268,7 @@ impl HeliumTableProvider {
         Ok(Self {
             path,
             arrow_schema,
-            helium_schema,
+            metadata,
             stripe_count,
             total_rows,
             stripe_row_counts,
@@ -277,7 +279,7 @@ impl HeliumTableProvider {
 
     /// The Helium schema as read from the `.he` file header.
     pub fn helium_schema(&self) -> &HeliumSchema {
-        &self.helium_schema
+        self.metadata.schema()
     }
 
     /// The Arrow schema (all columns, pre-computed at open time).
@@ -411,7 +413,7 @@ impl TableProvider for HeliumTableProvider {
             self.stripe_count,
             self.stripe_row_counts.clone(),
             Some(keep_stripes),
-            Arc::clone(&self.helium_schema),
+            self.metadata.clone(),
             self.helium_statistics.clone(),
         );
 
