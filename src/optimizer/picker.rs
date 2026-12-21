@@ -8,6 +8,7 @@
 use crate::{CoderRegistry, CoderSpec, ColumnData, DataType, HeliumError, Pipeline, Result};
 
 use super::candidates::{LeafCandidate, data_candidates, structural_candidates};
+use crate::schema::encodings::prim_coders;
 
 /// Encode `data` through the pipeline described by `coders` and return the
 /// number of output bytes.
@@ -99,6 +100,11 @@ pub fn pick_best_data(
     context: &str,
 ) -> Result<Vec<CoderSpec>> {
     let input_type = data.data_type();
+    // Nothing to measure, for example because a column has only nulls in the sample. Use
+    // what suits most data of the type.
+    if data.is_empty() && !matches!(input_type, DataType::U8 | DataType::Bytes) {
+        return Ok(prim_coders(input_type));
+    }
     let candidates = data_candidates(&data, terminal);
     let (_label, coders) = pick_from_candidates(input_type, candidates, data, registry, context)?;
     Ok(coders)

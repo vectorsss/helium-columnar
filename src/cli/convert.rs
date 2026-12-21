@@ -26,7 +26,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use helium::catalog::Catalog;
-use helium::{CoderRegistry, HeliumReader, HeliumWriter, Schema};
+use helium::{CoderRegistry, HeliumReader, HeliumWriter, LogicalColumn, LogicalType, Schema};
 
 // ---------------------------------------------------------------------------
 // Format enum
@@ -261,11 +261,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         // Single-stripe path (original behaviour): load all data then write.
         let data = super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
             .with_context(|| format!("loading data from '{}'", input.display()))?;
-        for (name, _lt, lc) in data {
-            writer
-                .write_column(&name, lc)
-                .with_context(|| format!("writing column '{name}'"))?;
-        }
+        write_columns(&mut writer, data)?;
     } else {
         // Streaming path: read chunk_rows rows at a time, write each chunk as
         // a separate stripe.  Peak memory is O(chunk_rows × column_count).
@@ -281,12 +277,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
                     writer.finish_stripe().context("finishing stripe")?;
                 }
                 first_chunk = false;
-                for (name, _lt, lc) in chunk {
-                    writer
-                        .write_column(&name, lc)
-                        .with_context(|| format!("writing column '{name}'"))?;
-                }
-                Ok(())
+                write_columns(&mut writer, chunk)
             },
         )
         .with_context(|| format!("streaming data from '{}'", input.display()))?;
@@ -297,16 +288,24 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
             let empty_data =
                 super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
                     .with_context(|| format!("loading empty data from '{}'", input.display()))?;
-            for (name, _lt, lc) in empty_data {
-                writer
-                    .write_column(&name, lc)
-                    .with_context(|| format!("writing empty column '{name}'"))?;
-            }
+            write_columns(&mut writer, empty_data)?;
         }
     }
     writer.finish().context("finalising .he file")?;
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+fn write_columns(
+    writer: &mut HeliumWriter<File>,
+    data: Vec<(String, LogicalType, LogicalColumn)>,
+) -> anyhow::Result<()> {
+    let (names, columns): (Vec<_>, Vec<_>) = data.into_iter().map(|(n, _, c)| (n, c)).unzip();
+    let columns = names.iter().zip(columns);
+    let columns = columns.map(|(name, column)| (name.as_str(), || Ok(column)));
+    writer
+        .write_columns(columns.collect())
+        .context("writing columns")
 }
 
 // ---------------------------------------------------------------------------

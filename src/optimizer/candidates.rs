@@ -15,6 +15,10 @@
 
 use crate::{CoderSpec, ColumnData};
 
+/// Longer columns do not try `gorilla`. It is slow, and what it wins on is short: the
+/// sorted values of a dictionary, and columns that are almost constant.
+const GORILLA_MAX_VALUES: usize = 65_536;
+
 /// A candidate pipeline for a single physical leaf.
 #[derive(Debug, Clone)]
 pub struct LeafCandidate {
@@ -254,20 +258,18 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
             ]
         }
 
-        ColumnData::F32(_) => {
-            vec![
-                LeafCandidate::new("f32:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
-                LeafCandidate::new("f32:pcodec", vec![CoderSpec::new("pcodec")]),
-                LeafCandidate::new("f32:decimal_float", vec![CoderSpec::new("decimal_float")]),
-            ]
-        }
-
-        ColumnData::F64(_) => {
-            vec![
-                LeafCandidate::new("f64:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
-                LeafCandidate::new("f64:pcodec", vec![CoderSpec::new("pcodec")]),
-                LeafCandidate::new("f64:decimal_float", vec![CoderSpec::new("decimal_float")]),
-            ]
+        ColumnData::F32(_) | ColumnData::F64(_) => {
+            let mut out = vec![
+                LeafCandidate::new("float:decimal_float", vec![CoderSpec::new("decimal_float")]),
+                LeafCandidate::new("float:pcodec", vec![CoderSpec::new("pcodec")]),
+            ];
+            if data.len() <= GORILLA_MAX_VALUES {
+                out.push(LeafCandidate::new(
+                    "float:gorilla",
+                    vec![CoderSpec::new("gorilla"), tc()],
+                ));
+            }
+            out
         }
 
         ColumnData::Bytes(_) => bytes_candidates(terminal),

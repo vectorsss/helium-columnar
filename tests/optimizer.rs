@@ -1375,6 +1375,33 @@ fn optimize_keeps_high_cardinality_i64_plain() {
     assert_eq!(result, LogicalColumn::Primitive(ColumnData::I64(values)));
 }
 
+/// A column without values in the sample may have some in the rest of the data.
+#[test]
+fn columns_without_values_get_the_default_encodings() {
+    for data in [
+        ColumnData::I32(vec![]),
+        ColumnData::I64(vec![]),
+        ColumnData::U32(vec![]),
+        ColumnData::F32(vec![]),
+        ColumnData::F64(vec![]),
+    ] {
+        let lt = LogicalType::Nullable {
+            inner: Box::new(LogicalType::Primitive {
+                data_type: data.data_type(),
+            }),
+        };
+        let only_nulls = LogicalColumn::Nullable {
+            present: vec![false; 1000],
+            value: Box::new(LogicalColumn::Primitive(data)),
+        };
+        let schema = Optimizer::new()
+            .optimize(vec![("x".into(), lt.clone(), only_nulls)])
+            .unwrap();
+        let values = &schema.columns[0].encodings[1];
+        assert_eq!(*values, helium::schema::encodings::default_encodings(&lt)[1]);
+    }
+}
+
 /// A schema is chosen on a sample and then used for other rows and other files.
 /// So an encoding must never depend on what the sample happens to contain.
 #[test]

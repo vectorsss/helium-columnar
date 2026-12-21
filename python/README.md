@@ -96,6 +96,21 @@ pyhelium.write_table("events.he", table)                  # optimized (default)
 pyhelium.write_table("events.he", table, optimize=False)  # fast defaults
 ```
 
+It measures on 100,000 rows spread over the table; `sample_rows` changes that. To
+write many files of the same kind, choose the encodings once. That saves most of the
+time:
+
+```python
+schema = pyhelium.optimize_schema(typical_table)   # JSON text, can be stored
+for name, table in tables:
+    pyhelium.write_table(name, table, schema=schema)
+```
+
+The sample should be about as large as one of the files. Values that do not occur in
+it are fine, but the columns and their types must be the same.
+
+Writing uses one thread per CPU. Pass `threads=1` when other processes need them.
+
 #### Bloom filters
 
 Name the columns that will be looked up by value and have many distinct values

@@ -44,12 +44,20 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   data, such as one that rejects negative numbers. `convert --schema` then failed
   when a later row, or another file, held such a value. It now only considers
   encodings that accept any data. File sizes do not change.
+- A column that is empty in the optimizer's sample got an arbitrary encoding, which
+  could make later data several times larger. It now gets the default for its type.
 - Schema inference for JSON reads all records instead of the first 1,000. A null, a
   new field or a different number type further down made loading fail.
 - `write_avro_data` now reports a missing first column instead of writing an
   empty file.
 
 ### Added
+- `HeliumWriter::write_columns` encodes the columns of a stripe on several threads.
+  `helium convert` and pyhelium use it. `with_threads` limits the threads, also for
+  `Optimizer`, which now works on several columns at the same time.
+- pyhelium: `optimize_schema(table)` chooses encodings once, and `write_table(...,
+  schema=...)` reuses them for other tables of the same kind. `write_table` also takes
+  `threads` and `sample_rows`.
 - `decimal_float`, a coder for floats that come from decimal text. It stores their
   digits as integers and compresses those with `pcodec`. It recognises a fixed number
   of decimal places (`%.3f`) and a fixed number of significant digits (`%g`, the
@@ -74,6 +82,13 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- pyhelium `write_table` chooses encodings on 100,000 rows spread over the table
+  instead of all rows (`sample_rows=0` restores that), and no longer blocks other
+  Python threads while it works. Together with a faster hash function and fewer
+  attempts with `gorilla`, which is slow and rarely wins, writing the
+  DoNext files with 250,000 to 1 M rows takes a quarter to a half of the CPU time, and
+  with 8 threads less than a tenth of the wall time. The files are 0.6 % smaller in
+  total.
 - The optimizer also builds dictionaries for floating-point columns. Averages repeat
   often, but have too many digits for `pcodec`. The 11 DoNext files (first 100,000
   rows) shrink by 9 % in total, `Mobile/iperf_data` by 18 % at 1 M rows.

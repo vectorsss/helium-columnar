@@ -213,19 +213,17 @@ in MB:
 | Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.955 | 3.496 | +15.5% |
 | Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.809 | 1.446 | +25.8% |
 | Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.713 | 0.678 | +35.2% |
-| static/cell_data | 0.716 | 0.776 | 0.156 | 0.120 | 0.106 | +31.9% |
+| static/cell_data | 0.716 | 0.776 | 0.156 | 0.120 | 0.106 | +31.7% |
 | static/latency_data | 2.350 | 2.136 | 1.050 | 0.989 | 0.961 | +8.5% |
 
-Median +16.5 %. With the first 1 M rows of each file the median is +18.0 % (range
-+4.8 % to +31.3 %).
+Median +16.5 %. With the first 1 M rows of each file the median is +16.9 % (range
++4.8 % to +31.8 %).
 
 Most of the lead comes from floating-point columns. Loggers print numbers as decimal
 text, often with six significant digits, and `decimal_float` stores those digits
 instead of the binary fraction. Averages repeat, so they go into dictionaries. Before
 Helium had either, the two formats were about equal (median +2.7 %).
 
-The price is writing time: with the optimizer, Helium needs 3 to 5 times the CPU
-time of Vortex.
 
 **Measurement Reports** (nested): 500,000 serving-cell rows from `Mobile`, each
 with the list of neighbour cells from the same scan (413,546 in total):
@@ -234,14 +232,41 @@ with the list of neighbour cells from the same scan (413,546 in total):
 |---|---:|---:|---:|---:|---:|
 | avro + zstd-3 | 23.79 | +162.1% |  |  |  |
 | parquet zstd-3 | 20.70 | +128.0% | 0.58 | 0.12 | 0.02 |
-| vortex default | 17.49 | +92.6% | 0.63 | 0.09 | 0.01 |
-| vortex compact | 9.08 | +0.0% | 0.88 | 0.14 | 0.02 |
-| helium default | 7.18 | -20.9% | 0.90 | 0.27 | 0.27 |
-| helium optimized | 6.93 | -23.6% | 3.01 | 0.16 | 0.16 |
+| vortex default | 17.49 | +92.6% | 0.64 | 0.08 | 0.01 |
+| vortex compact | 9.08 | +0.0% | 0.87 | 0.13 | 0.02 |
+| helium default | 7.18 | -20.9% | 0.85 | 0.28 | 0.28 |
+| helium optimized | 6.94 | -23.5% | 0.99 | 0.22 | 0.22 |
 
 "Avro + zstd-3" is how such reports are commonly stored; Helium needs 71 % less
 space. Vortex reads with several threads, Helium with one, so compare the CPU
 time for the work done and the wall time for the wait.
+
+**Writing.** Wall time / CPU time in seconds, with the same number of threads for
+both formats, first 1 M rows of each file and 500,000 rows of the nested table:
+
+| table | MB in memory | threads | vortex default | vortex compact | helium default | helium, schema given | helium optimized |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell | 138 | 1 | 0.12 / 0.38 | 0.58 / 0.59 | 0.64 / 0.64 | 0.42 / 0.42 | 0.83 / 0.83 |
+| H-Bahn/cell | 138 | 8 | 0.11 / 0.47 | 0.17 / 0.71 | 0.11 / 0.72 | 0.07 / 0.47 | 0.15 / 0.94 |
+| Mobile/cell | 261 | 1 | 0.36 / 0.63 | 0.91 / 0.93 | 1.21 / 1.21 | 0.79 / 0.79 | 1.15 / 1.15 |
+| Mobile/cell | 261 | 8 | 0.20 / 0.77 | 0.27 / 1.12 | 0.22 / 1.35 | 0.16 / 0.89 | 0.24 / 1.30 |
+| Mobile/iperf | 97 | 1 | 0.12 / 0.29 | 0.42 / 0.43 | 0.56 / 0.55 | 0.34 / 0.33 | 1.00 / 0.99 |
+| Mobile/iperf | 97 | 8 | 0.09 / 0.36 | 0.12 / 0.52 | 0.10 / 0.62 | 0.06 / 0.38 | 0.20 / 1.10 |
+| Mobile/latency | 377 | 1 | 0.82 / 0.99 | 1.40 / 1.43 | 1.85 / 1.84 | 1.10 / 1.10 | 1.76 / 1.75 |
+| Mobile/latency | 377 | 8 | 0.29 / 1.18 | 0.40 / 1.73 | 0.32 / 2.04 | 0.21 / 1.23 | 0.33 / 1.97 |
+| measurement reports | 162 | 1 | 0.15 / 0.45 | 0.63 / 0.65 | 0.74 / 0.74 | 0.48 / 0.48 | 0.88 / 0.87 |
+| measurement reports | 162 | 8 | 0.15 / 0.56 | 0.19 / 0.80 | 0.23 / 0.82 | 0.15 / 0.53 | 0.27 / 0.94 |
+
+- With 8 threads, optimized Helium takes 0.8 to 1.7 times as long as Vortex
+  `compact`; with one thread, 1.3 to 2.4 times.
+- The optimizer costs most of that. `write_table` measures encodings on 100,000 rows
+  spread over the table. For many files of the same kind, choose the encodings once
+  with `pyhelium.optimize_schema` and pass them as `schema`: writing then takes less
+  time than with Vortex `compact`.
+- Measuring on a sample changes the size of the files by −1.6 % to +1.4 %. It can
+  also change how fast they read: at worst 35 % slower (`Mobile/latency`, whose file
+  is 1.6 % smaller).
+- Vortex `default` uses more than one thread even when limited to one.
 
 **Many small files**, average bytes per file, each written with default options. The same nested table is cut into
 files of the given number of rows. The last three columns keep the schema outside
@@ -267,7 +292,7 @@ the file:
   column subtracts the size of the schema from the file.
 - With 100 rows per file, Avro + zstd is smaller than every columnar format.
 
-Reproduce (each part takes less than a minute):
+Reproduce (`speed` takes about a minute and a half, the others less than a minute):
 ```bash
 cargo build --release --features cli
 pip install pyarrow numpy fastavro vortex-data maturin
@@ -275,6 +300,7 @@ pip install pyarrow numpy fastavro vortex-data maturin
 python3 scripts/vortex_comparison.py flat   /path/to/DoNext
 python3 scripts/vortex_comparison.py nested /path/to/DoNext
 python3 scripts/vortex_comparison.py small  /path/to/DoNext
+python3 scripts/vortex_comparison.py speed  /path/to/DoNext
 ```
 
 ## 2. SQL query latency — DataFusion via `helium sql`

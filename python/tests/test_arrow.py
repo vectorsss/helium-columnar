@@ -291,6 +291,70 @@ def test_optimizer_dictionary_columns(tmp_path):
     assert back.to_pydict() == tab.to_pydict()
 
 
+def irregular_table(rows, start=0):
+    """Numbers without a pattern, a decimal column and one with few values."""
+    n = (np.arange(start, start + rows, dtype=np.uint64) * 2654435761) >> np.uint64(7)
+    return pa.table({
+        "n": pa.array((n % 1000).astype(np.int64)),
+        "speed": pa.array((n % 100_000).astype(np.float64) / 1000),
+        "cell": pa.array([f"cell-{x}" for x in n % 5], pa.string()),
+        "list": pa.array([[int(x)] * int(x % 3) for x in n % 100], pa.list_(pa.int64())),
+    })
+
+
+def test_threads_do_not_change_the_file(tmp_path):
+    table = irregular_table(5000)
+    files = []
+    for threads in [1, 4]:
+        path = tmp_path / f"{threads}.he"
+        pyhelium.write_table(str(path), table, stripe_rows=1500, threads=threads)
+        files.append(path.read_bytes())
+    assert files[0] == files[1]
+
+
+@pytest.mark.parametrize("sample_rows", [0, 1, 100, 4999, 5007, 2**64 - 1])
+def test_sample_rows(tmp_path, sample_rows):
+    # Batches smaller and larger than the runs of the sample.
+    table = pa.concat_tables([irregular_table(n, start=n) for n in [7, 0, 3000, 1, 2000]])
+    path = str(tmp_path / "sampled.he")
+    pyhelium.write_table(path, table, sample_rows=sample_rows)
+    assert pyhelium.read_table(path).to_pydict() == table.to_pydict()
+
+
+def test_schema_chosen_once_fits_other_tables(tmp_path):
+    schema = pyhelium.optimize_schema(irregular_table(5000))
+    assert "dictionary" in schema  # "cell"
+    others = [
+        irregular_table(3000, start=10**6),
+        irregular_table(0),
+        # Values unlike any in the sample.
+        pa.table({
+            "n": pa.array([-5, None, 2**62]),
+            "speed": pa.array([float("inf"), -0.0, 1 / 3]),
+            "cell": pa.array(["", "new", None]),
+            "list": pa.array([None, [], [-1, 2**62]]),
+        }),
+    ]
+    for i, table in enumerate(others):
+        path = str(tmp_path / f"{i}.he")
+        pyhelium.write_table(path, table, schema=schema)
+        back = pyhelium.read_table(path)
+        assert back.schema.types == table.schema.types
+        assert back.to_pydict() == table.to_pydict()
+
+
+def test_schema_must_match_the_table(tmp_path):
+    table = irregular_table(100)
+    schema = pyhelium.optimize_schema(table)
+    path = str(tmp_path / "x.he")
+    for wrong in [table.drop_columns(["n"]), table.append_column("extra", table["n"]),
+                  table.set_column(0, "n", table["cell"])]:
+        with pytest.raises(ValueError, match="'n'|'extra'"):
+            pyhelium.write_table(path, wrong, schema=schema)
+    with pytest.raises(ValueError):
+        pyhelium.write_table(path, table, schema="{}")
+
+
 def test_projection(tmp_path):
     tab = pa.table({
         "a": pa.array(np.arange(300, dtype=np.int64)),
