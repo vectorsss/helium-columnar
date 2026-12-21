@@ -38,6 +38,43 @@ pub fn schema_to_arrow(schema: &Schema) -> ArrowSchema {
     ArrowSchema::new(fields)
 }
 
+/// `schema` with dictionary types replaced by the type of their values, at any
+/// depth, where `decode` accepts that type.
+///
+/// Whether a column is stored as a dictionary is usually the optimizer's choice, and
+/// not something readers should have to deal with. [`super::to_arrow_array_as`]
+/// converts the data to match.
+pub fn decode_dictionaries(
+    schema: &ArrowSchema,
+    decode: impl Fn(&ArrowDataType) -> bool + Copy,
+) -> ArrowSchema {
+    fn plain_field(
+        field: &Arc<ArrowField>,
+        decode: impl Fn(&ArrowDataType) -> bool + Copy,
+    ) -> Arc<ArrowField> {
+        let plain = plain_type(field.data_type(), decode);
+        Arc::new(field.as_ref().clone().with_data_type(plain))
+    }
+    fn plain_type(
+        data_type: &ArrowDataType,
+        decode: impl Fn(&ArrowDataType) -> bool + Copy,
+    ) -> ArrowDataType {
+        match data_type {
+            ArrowDataType::Dictionary(_, value) if decode(value) => plain_type(value, decode),
+            ArrowDataType::List(item) => ArrowDataType::List(plain_field(item, decode)),
+            ArrowDataType::Map(entry, sorted) => {
+                ArrowDataType::Map(plain_field(entry, decode), *sorted)
+            }
+            ArrowDataType::Struct(fields) => {
+                ArrowDataType::Struct(fields.iter().map(|f| plain_field(f, decode)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    let fields: Fields = schema.fields().iter().map(|f| plain_field(f, decode)).collect();
+    ArrowSchema::new(fields)
+}
+
 /// Convert an Arrow [`ArrowSchema`] to a Helium [`Schema`].
 ///
 /// Encodings are filled with defaults via [`default_encodings`]. No

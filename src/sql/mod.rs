@@ -82,9 +82,9 @@ use ::datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use ::datafusion::physical_expr::create_physical_expr;
 use ::datafusion::physical_optimizer::pruning::PruningPredicate;
 use ::datafusion::physical_plan::ExecutionPlan;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 
-use crate::arrow::schema_to_arrow;
+use crate::arrow::{decode_dictionaries, schema_to_arrow};
 use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as HeliumSchema;
@@ -202,7 +202,12 @@ impl HeliumTableProvider {
         let stripe_count = reader.stripe_count();
         let total_rows = reader.row_count();
         let stripe_row_counts = reader.stripe_row_counts();
-        let arrow_schema = Arc::new(schema_to_arrow(helium_schema));
+        // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
+        // dictionaries of numbers. Dictionaries of strings speed up GROUP BY.
+        let arrow_schema = Arc::new(decode_dictionaries(
+            &schema_to_arrow(helium_schema),
+            DataType::is_primitive,
+        ));
 
         let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
             HashMap::new();
@@ -468,7 +473,8 @@ fn build_column_statistics(
     use datafusion::common::ScalarValue;
 
     // Determine which physical leaf holds meaningful min/max data.
-    // This mirrors `LeafSelection::leaf_indices` in `pruning.rs`.
+    // This is `LeafSelection::leaf_indices` in `pruning.rs` without dictionaries:
+    // they may hold values that no row uses, so their bounds are not exact.
     let (data_leaf_idx, null_count_leaf_idx): (usize, Option<usize>) = match logical_type {
         LogicalType::Primitive { .. } => (0, None),
         LogicalType::Utf8 | LogicalType::Binary => (1, None),

@@ -12,11 +12,26 @@ use arrow::array::{
     UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{Field, Fields, UnionFields};
+use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 
 use crate::core::coder::ColumnData;
 use crate::core::error::{HeliumError, Result};
 use crate::core::schema::{LogicalColumn, LogicalType};
+
+/// Like [`to_arrow_array`], but returns an array of type `target`, which may have
+/// plain types where `lt` has dictionaries. See [`super::decode_dictionaries`].
+pub fn to_arrow_array_as(
+    col: &LogicalColumn,
+    lt: &LogicalType,
+    target: &DataType,
+) -> Result<ArrayRef> {
+    let array = to_arrow_array(col, lt)?;
+    if array.data_type() == target {
+        return Ok(array);
+    }
+    arrow::compute::cast(&array, target)
+        .map_err(|e| HeliumError::Format(format!("decoding dictionary: {e}")))
+}
 
 /// Convert a Helium [`LogicalColumn`] to an Arrow [`ArrayRef`].
 ///

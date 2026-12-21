@@ -60,6 +60,16 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- The optimizer also builds dictionaries for floating-point columns. Averages repeat
+  often, but have too many digits for `pcodec`. The 11 DoNext files (first 100,000
+  rows) shrink by 9 % in total, `Mobile/iperf_data` by 18 % at 1 M rows.
+- `LogicalColumn::dict_encode_primitive` accepts floats and sorts the dictionary,
+  which makes the indices of slowly changing columns compress better.
+- SQL sees dictionary columns of numbers as plain numbers, so that functions such as
+  `abs` and `median` work on them. Range filters can skip stripes of dictionary
+  columns.
+- `arrow::decode_dictionaries` and `arrow::to_arrow_array_as` do the same for users
+  of the Arrow bridge.
 - **Bloom filters are no longer written by default.** They were up to 22 % of a
   file, and every query had to load them. Files now keep only small sets of
   distinct values (at most 256 values and 8 KB of text per column and stripe) in

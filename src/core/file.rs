@@ -1598,7 +1598,7 @@ fn concat_logical_columns(pieces: Vec<LogicalColumn>, lt: &LogicalType) -> Resul
             // joined dictionary finds them, for the types that support it.
             let encoded = match all {
                 LC::Utf8(values) => LC::dict_encode_utf8(values),
-                LC::Primitive(values) if values.data_type().is_integer() => {
+                LC::Primitive(values) if values.data_type() != DataType::Bytes => {
                     LC::dict_encode_primitive(values)?
                 }
                 other => {

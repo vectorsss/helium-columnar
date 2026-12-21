@@ -281,6 +281,8 @@ def test_optimizer_dictionary_columns(tmp_path):
         "nullable": pa.array([None if i % 5 == 0 else c for i, c in enumerate(cells)]),
         "nested": pa.array([[{"cell": c}] * (i % 3) for i, c in enumerate(cells)]),
         "wide_int": pa.array([(i * 2654435761 % 11) * 10**15 for i in range(n)]),
+        "average": pa.array([-(i * 2654435761 % 97 + 1200) / 13 for i in range(n)]),
+        "nested_average": pa.array([[-(i * 2654435761 % 97) / 7] * (i % 3) for i in range(n)]),
     })
     path = str(tmp_path / "dict.he")
     pyhelium.write_table(path, tab, stripe_rows=2000)

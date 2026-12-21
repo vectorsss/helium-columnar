@@ -1316,6 +1316,42 @@ fn optimize_promotes_low_cardinality_i64_to_dict() {
     }
 }
 
+/// Averages over a few samples repeat, but have too many digits for pcodec.
+#[test]
+fn optimize_promotes_repeating_averages_to_dict() {
+    let pick = |i: u64, n: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % n;
+    let averages: Vec<f64> = (0..500)
+        .map(|i| -((pick(i, 600) + 600) as f64) / 13.0)
+        .collect();
+    let values: Vec<f64> = (0..20_000)
+        .map(|i| averages[pick(i, 500) as usize])
+        .collect();
+    let plain = LogicalColumn::Primitive(ColumnData::F64(values.clone()));
+    let lt = LogicalType::Primitive {
+        data_type: DataType::F64,
+    };
+
+    let schema = Optimizer::new()
+        .optimize(vec![("rsrp".into(), lt, plain.clone())])
+        .expect("optimize");
+    let spec = &schema.columns[0];
+    assert!(is_dictionary(&spec.logical_type), "{:?}", spec.logical_type);
+
+    let reshaped = helium::optimizer::reshape_to_schema_type(plain, &spec.logical_type).unwrap();
+    let LogicalColumn::Dictionary {
+        dictionary,
+        indices,
+    } = roundtrip_spec(spec, reshaped)
+    else {
+        panic!("expected Dictionary column from round-trip");
+    };
+    let LogicalColumn::Primitive(ColumnData::F64(dict)) = *dictionary else {
+        panic!("expected Primitive(F64) dictionary");
+    };
+    let flat: Vec<f64> = indices.iter().map(|&i| dict[i as usize]).collect();
+    assert_eq!(flat, values);
+}
+
 #[test]
 fn optimize_keeps_high_cardinality_i64_plain() {
     // All distinct → stays plain Primitive(I64).

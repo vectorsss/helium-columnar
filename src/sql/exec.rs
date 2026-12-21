@@ -314,7 +314,7 @@ fn read_stripe_batch(
     stripe_rows: u64,
     metadata: FileMetadata,
 ) -> Result<arrow::record_batch::RecordBatch, HeliumError> {
-    use crate::arrow::to_arrow_array;
+    use crate::arrow::to_arrow_array_as;
     use std::fs::File;
 
     // Determine which Helium column indices to read.
@@ -345,12 +345,14 @@ fn read_stripe_batch(
 
     let mut arrays: Vec<arrow::array::ArrayRef> = Vec::with_capacity(col_indices.len());
 
-    for &col_idx in &col_indices {
+    for (&col_idx, field) in col_indices.iter().zip(projected_schema.fields()) {
         let spec = &metadata.schema().columns[col_idx];
         let col = reader.read_column_at_stripe(&spec.name, stripe_idx)?;
-        let arr = to_arrow_array(&col, &spec.logical_type).map_err(|e| HeliumError::Schema {
-            column: spec.name.clone(),
-            reason: format!("Arrow conversion: {e}"),
+        let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type()).map_err(|e| {
+            HeliumError::Schema {
+                column: spec.name.clone(),
+                reason: format!("Arrow conversion: {e}"),
+            }
         })?;
 
         // Apply limit: slice the array if needed.

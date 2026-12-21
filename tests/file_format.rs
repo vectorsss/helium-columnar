@@ -860,9 +860,24 @@ fn dict_utf8_rejects_out_of_range_indices() {
 }
 
 #[test]
-fn dict_prim_rejects_float_input() {
-    let err = LogicalColumn::dict_encode_primitive(ColumnData::F64(vec![1.0, 2.0])).unwrap_err();
-    assert!(err.to_string().contains("integer"));
+fn dict_prim_sorts_floats_and_keeps_their_bits() {
+    let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+    let raw = [
+        2.5, f64::NAN, -0.0, 0.0, -1.5, other_nan, 2.5, f64::NEG_INFINITY, -0.0, f64::NAN,
+    ];
+    let encoded = LogicalColumn::dict_encode_primitive(ColumnData::F64(raw.to_vec())).unwrap();
+    let LogicalColumn::Dictionary { dictionary, indices } = encoded else {
+        panic!("expected Dictionary");
+    };
+    let LogicalColumn::Primitive(ColumnData::F64(dictionary)) = *dictionary else {
+        panic!("expected floats");
+    };
+    assert_eq!(dictionary.len(), 7);
+    assert!(dictionary.windows(2).all(|w| w[0].total_cmp(&w[1]).is_lt()));
+    let bits: Vec<u64> = indices.iter().map(|&i| dictionary[i as usize].to_bits()).collect();
+    assert_eq!(bits, raw.map(f64::to_bits));
+
+    assert!(LogicalColumn::dict_encode_primitive(ColumnData::Bytes(vec![1])).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,24 +1257,18 @@ fn dict_multi_stripe_merges_integers_and_floats() {
     );
     assert_eq!(read_whole(bytes), ints(&[7, 5, 7, 5, 9]));
 
-    // Other value types keep one dictionary after the other.
-    let floats = |values: Vec<f64>, indices| LogicalColumn::Dictionary {
-        dictionary: Box::new(LogicalColumn::Primitive(ColumnData::F64(values))),
-        indices,
-    };
+    let floats =
+        |v: &[f64]| LogicalColumn::dict_encode_primitive(ColumnData::F64(v.to_vec())).unwrap();
     let bytes = write_stripes(
         dict_schema(dictionary_of(LogicalType::Primitive {
             data_type: DataType::F64,
         })),
         vec![
-            floats(vec![0.5, 1.5], vec![1, 0]),
-            floats(vec![1.5], vec![0]),
+            floats(&[1.5, 0.5]),
+            floats(&[1.5, -2.5]),
         ],
     );
-    assert_eq!(
-        read_whole(bytes),
-        floats(vec![0.5, 1.5, 1.5], vec![1, 0, 2])
-    );
+    assert_eq!(read_whole(bytes), floats(&[1.5, 0.5, 1.5, -2.5]));
 }
 
 /// The optimizer turns a nullable column into `Nullable<Dictionary>`.

@@ -6,8 +6,8 @@
 //!
 //! # Supported column types
 //!
-//! Primitives (`I8`..`U64`, `F32`, `F64`), `Utf8`, `Binary`, `Nullable` (of a
-//! single-leaf inner type), `Date`, `Datetime`, and `Decimal128`.
+//! Primitives (`I8`..`U64`, `F32`, `F64`), `Utf8`, `Binary`, `Date`, `Datetime`,
+//! `Decimal128`, and `Dictionary` and `Nullable` of these.
 //! For every supported type the "meaningful" physical leaf is selected:
 //!
 //! | Logical type | Leaf used for min/max |
@@ -18,7 +18,8 @@
 //! | `Nullable<Utf8>` / `Nullable<Binary>` | `data` leaf |
 //! | `Date` / `Datetime` | `values` leaf |
 //! | `Decimal128` | `high` leaf (upper 64 bits) |
-//! | `List`, `Map`, `Struct`, `Union`, `Dictionary` | unsupported → `None` |
+//! | `Dictionary<T>` | the leaf of `T` in the dictionary |
+//! | `List`, `Map`, `Struct`, `Union` | unsupported → `None` |
 //!
 //! Unsupported types simply return `None` from `min_values` / `max_values`,
 //! which causes `PruningPredicate::prune` to conservatively keep those stripes.
@@ -26,7 +27,7 @@
 //! # Equality filters
 //!
 //! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
-//! type above except `Decimal128`, and for `Dictionary`. They are read from the
+//! supported type except `Decimal128`. They are read from the
 //! file the first time a query compares the column and kept for later queries.
 
 use std::collections::{HashMap, HashSet};
@@ -460,7 +461,7 @@ fn build_timestamp_array(
 /// as whether this column is nullable (for null_count extraction).
 ///
 /// Returns `None` for leaf selection if the logical type is unsupported for
-/// pruning (nested types, dict, union, array-of-x, etc.).
+/// pruning (nested types, union, etc.).
 struct LeafSelection<'a> {
     logical_type: &'a LogicalType,
     stripe_stats: &'a Vec<Vec<PhysicalColumnStats>>,
@@ -482,42 +483,9 @@ impl<'a> LeafSelection<'a> {
     /// of the "present" leaf to use for null_count (or `None` if not nullable).
     fn leaf_indices(&self) -> Option<(usize, Option<usize>)> {
         match self.logical_type {
-            // Primitive: single leaf (index 0)
-            LogicalType::Primitive { .. } => Some((0, None)),
-            // Utf8 / Binary: offsets at 0, data at 1
-            LogicalType::Utf8 | LogicalType::Binary => Some((1, None)),
-            // recursive Nullable wrapping a single-leaf type: present at 0, leaf at 1
-            LogicalType::Nullable { inner } => {
-                match inner.as_ref() {
-                    LogicalType::Primitive { .. } => Some((1, Some(0))),
-                    LogicalType::Utf8 | LogicalType::Binary => {
-                        // Nullable(Utf8): present(0) + offsets(1) + data(2)
-                        Some((2, Some(0)))
-                    }
-                    LogicalType::Date {
-                        unit: DateUnit::Days,
-                    } => Some((1, Some(0))),
-                    LogicalType::Date {
-                        unit: DateUnit::Millis,
-                    } => Some((1, Some(0))),
-                    LogicalType::Datetime { .. } => Some((1, Some(0))),
-                    LogicalType::Decimal128 { .. } => {
-                        // Nullable(Decimal128): present(0) + high(1) + low(2)
-                        Some((1, Some(0)))
-                    }
-                    _ => None,
-                }
-            }
-            // Date / Datetime: single values leaf
-            LogicalType::Date { .. } | LogicalType::Datetime { .. } => Some((0, None)),
-            // Decimal128: high leaf (0), low leaf (1) — use high for pruning
-            LogicalType::Decimal128 { .. } => Some((0, None)),
-            // Unsupported — nested types, dicts, unions, etc.
-            LogicalType::Struct { .. }
-            | LogicalType::List { .. }
-            | LogicalType::Map { .. }
-            | LogicalType::Union { .. }
-            | LogicalType::Dictionary { .. } => None,
+            // The present bitmap comes first.
+            LogicalType::Nullable { inner } => Some((value_leaf(inner)? + 1, Some(0))),
+            other => Some((value_leaf(other)?, None)),
         }
     }
 
@@ -571,8 +539,13 @@ impl<'a> LeafSelection<'a> {
     /// Build an Arrow array from `MinMaxValue`s, choosing the right type
     /// based on `self.logical_type`.
     fn build_array_for_type(&self, values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
+        // Nullability and dictionaries do not change the type of the values.
+        let mut value_type = self.logical_type;
+        while let LogicalType::Nullable { inner } | LogicalType::Dictionary { inner } = value_type {
+            value_type = inner;
+        }
         // For date / datetime, we need to produce the correctly typed array.
-        match self.logical_type {
+        match value_type {
             LogicalType::Date {
                 unit: DateUnit::Days,
             } => build_date32_array(values),
@@ -582,23 +555,30 @@ impl<'a> LeafSelection<'a> {
             LogicalType::Datetime { unit, timezone } => {
                 build_timestamp_array(values, *unit, timezone.as_deref())
             }
-            LogicalType::Nullable { inner } => match inner.as_ref() {
-                LogicalType::Date {
-                    unit: DateUnit::Days,
-                } => build_date32_array(values),
-                LogicalType::Date {
-                    unit: DateUnit::Millis,
-                } => build_date64_array(values),
-                LogicalType::Datetime { unit, timezone } => {
-                    build_timestamp_array(values, *unit, timezone.as_deref())
-                }
-                _ => build_numeric_array(values),
-            },
-            // For Decimal128 we use the I64 high leaf — DataFusion doesn't have
-            // great support for Decimal128 pruning so we let build_numeric_array
-            // produce Int64Array; pruning will be approximate (upper 64 bits).
             _ => build_numeric_array(values),
         }
+    }
+}
+
+/// The leaf that holds the values of a type that is not nullable.
+/// `None` for types whose min/max cannot be used for pruning.
+fn value_leaf(lt: &LogicalType) -> Option<usize> {
+    match lt {
+        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
+            Some(0)
+        }
+        // The offsets come first.
+        LogicalType::Utf8 | LogicalType::Binary => Some(1),
+        // The upper half comes first, and has the bounds of the whole value.
+        LogicalType::Decimal128 { .. } => Some(0),
+        // The dictionary comes first. Its bounds hold for the rows too, even if it
+        // has values that no row uses.
+        LogicalType::Dictionary { inner } => value_leaf(inner),
+        LogicalType::Nullable { .. }
+        | LogicalType::Struct { .. }
+        | LogicalType::List { .. }
+        | LogicalType::Map { .. }
+        | LogicalType::Union { .. } => None,
     }
 }
 

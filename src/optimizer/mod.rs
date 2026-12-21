@@ -38,7 +38,7 @@ pub mod picker;
 pub mod recursive;
 
 use crate::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, Result, Schema,
+    CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, Result, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ use crate::{
 
 /// Reshape a source [`LogicalColumn`] so its physical shape matches `target`.
 ///
-/// The optimizer may promote low-cardinality `Utf8` / integer `Primitive` data
+/// The optimizer may promote low-cardinality `Utf8` and `Primitive` data
 /// columns to `Dictionary<T>` (see [`Optimizer`]). When that happens, callers
 /// holding the *plain* column must dict-encode it before writing or measuring it
 /// against the optimized schema. This helper performs that reconciliation,
@@ -67,14 +67,7 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
         (LogicalType::Dictionary { inner }, LogicalColumn::Primitive(cd))
             if matches!(inner.as_ref(), LogicalType::Primitive { .. }) =>
         {
-            // Defensive: dict_encode_primitive only rejects float/bytes, which
-            // the optimizer never promotes. If somehow asked to dict a float
-            // target, leave it plain rather than erroring.
-            if matches!(cd, ColumnData::F32(_) | ColumnData::F64(_) | ColumnData::Bytes(_)) {
-                LogicalColumn::Primitive(cd)
-            } else {
-                LogicalColumn::dict_encode_primitive(cd)?
-            }
+            LogicalColumn::dict_encode_primitive(cd)?
         }
         // Recurse through containers.
         (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
@@ -208,15 +201,15 @@ impl Default for OptimizerConfig {
 ///
 /// # Automatic dictionary promotion
 ///
-/// For low-cardinality **data** leaves — `Utf8` columns and integer
-/// `Primitive` columns (I8..I64 / U8..U64) — the optimizer automatically
-/// considers a `Dictionary<T>` representation, mirroring what Parquet/ORC do.
+/// For low-cardinality **data** leaves — `Utf8` and `Primitive` columns — the
+/// optimizer automatically considers a `Dictionary<T>` representation, mirroring
+/// what Parquet/ORC do.
 /// The decision is measurement-based: a cheap distinct-count gate
 /// (`distinct ≤ min(rows/2, 65_536)`) decides whether dict has any chance, and
 /// only then does the optimizer encode both the plain and dict variants and
-/// keep whichever is smaller (plain on a tie). Floats are excluded — pcodec
-/// already covers low-cardinality numerics, so a dict rarely wins there. See
-/// `recursive::optimize_type`.
+/// keep whichever is smaller (plain on a tie). Averages are the typical number
+/// that gains from a dictionary: they repeat, but have too many digits for pcodec.
+/// See `recursive::optimize_type`.
 ///
 /// You can still build a `LogicalColumn::Dictionary` explicitly (via
 /// `LogicalColumn::dict_encode_primitive` / `dict_encode_utf8`); the optimizer

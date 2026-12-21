@@ -9,14 +9,16 @@
 //!
 //! [`optimize_column`] wraps this into a full [`ColumnSpec`].
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
 use crate::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumError,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DateUnit, FieldSpec, HeliumError,
     LogicalColumn, LogicalType,
 };
 
 type Result<T> = std::result::Result<T, HeliumError>;
 
-use super::candidates::{distinct_i32, distinct_i64, distinct_str};
 use super::measure_encoding;
 use super::picker::pick_best_leaf;
 
@@ -25,7 +27,7 @@ use super::picker::pick_best_leaf;
 /// column whose values are at least half-unique cannot benefit from dictionary
 /// encoding (the index column alone would cost ~as much as the data), and the
 /// 65 536 ceiling keeps the cardinality probe cheap on high-cardinality data —
-/// the `distinct_*` helpers early-exit the moment the limit is exceeded.
+/// [`few_distinct`] stops the moment the limit is exceeded.
 const DICT_CARDINALITY_MAX: usize = 65_536;
 
 /// Columns shorter than this are skipped entirely: per-column framing overhead
@@ -79,18 +81,12 @@ fn optimize_type_inner(
             let plain_coders = pick_best_leaf("values", cd.clone(), terminal, registry, context)?;
             let plain = (plain_lt, vec![plain_coders]);
 
-            // Try dictionary promotion for integer leaves only (floats are poor
-            // dict candidates and pcodec already covers low-cardinality numerics).
-            if dict_allowed
-                && is_dict_candidate_int(&cd)
-                && let Some(dict) = try_dict_primitive(&cd, data_type, terminal, registry, context)?
-            {
-                return pick_smaller_variant(
-                    plain,
-                    dict,
-                    LogicalColumn::Primitive(cd),
-                    registry,
-                    context,
+            if dict_allowed && is_dict_candidate(&cd) {
+                let dict_col = LogicalColumn::dict_encode_primitive(cd.clone())?;
+                let inner = LogicalType::Primitive { data_type };
+                let col = LogicalColumn::Primitive(cd);
+                return pick_dictionary_if_smaller(
+                    plain, col, inner, dict_col, terminal, registry, context,
                 );
             }
             Ok(plain)
@@ -120,24 +116,15 @@ fn optimize_type_inner(
             )?;
             let plain = (LogicalType::Utf8, vec![off_enc, data_enc]);
 
-            // Try dictionary promotion when cardinality is low.
-            let limit = dict_limit(strings.len());
-            if dict_allowed && limit > 0 && distinct_str(&strings, limit).is_some() {
+            if dict_allowed && few_distinct(strings.iter(), strings.len()) {
                 let dict_col = LogicalColumn::dict_encode_utf8(strings.clone());
-                let dict_lt = LogicalType::Dictionary {
-                    inner: Box::new(LogicalType::Utf8),
-                };
-                let dict = optimize_type(
-                    dict_lt,
+                let col = LogicalColumn::Utf8(strings);
+                return pick_dictionary_if_smaller(
+                    plain,
+                    col,
+                    LogicalType::Utf8,
                     dict_col,
                     terminal,
-                    registry,
-                    &format!("{context}[dict-candidate]"),
-                )?;
-                return pick_smaller_variant(
-                    plain,
-                    dict,
-                    LogicalColumn::Utf8(strings),
                     registry,
                     context,
                 );
@@ -509,102 +496,64 @@ fn dict_limit(row_count: usize) -> usize {
     (row_count / 2).min(DICT_CARDINALITY_MAX)
 }
 
-/// Whether `cd` is an integer column eligible for dictionary promotion **and**
-/// passes the cheap cardinality gate. Floats and bytes are never candidates.
-fn is_dict_candidate_int(cd: &ColumnData) -> bool {
-    let limit = dict_limit(cd.len());
-    if limit == 0 {
-        return false;
-    }
+/// Whether a column of `row_count` rows has few enough distinct values for a
+/// dictionary to be worth measuring.
+fn few_distinct<T: Eq + Hash>(values: impl Iterator<Item = T>, row_count: usize) -> bool {
+    let limit = dict_limit(row_count);
+    let mut seen = HashSet::new();
+    limit > 0
+        && values.into_iter().all(|v| {
+            seen.insert(v);
+            seen.len() <= limit
+        })
+}
+
+/// Whether to measure a dictionary for `cd`. Floats count by their bits, the way
+/// [`LogicalColumn::dict_encode_primitive`] tells them apart.
+fn is_dict_candidate(cd: &ColumnData) -> bool {
+    let rows = cd.len();
     match cd {
-        ColumnData::I8(v) => distinct_i32(&v.iter().map(|&x| x as i32).collect::<Vec<_>>(), limit),
-        ColumnData::I16(v) => distinct_i32(&v.iter().map(|&x| x as i32).collect::<Vec<_>>(), limit),
-        ColumnData::I32(v) => distinct_i32(v, limit),
-        ColumnData::I64(v) => distinct_i64(v, limit),
-        ColumnData::U8(v) => distinct_i64(&v.iter().map(|&x| x as i64).collect::<Vec<_>>(), limit),
-        ColumnData::U16(v) => distinct_i64(&v.iter().map(|&x| x as i64).collect::<Vec<_>>(), limit),
-        ColumnData::U32(v) => distinct_i64(&v.iter().map(|&x| x as i64).collect::<Vec<_>>(), limit),
-        // u64 may exceed i64 range; build the distinct set inline with the same limit.
-        ColumnData::U64(v) => distinct_u64(v, limit),
-        ColumnData::F32(_) | ColumnData::F64(_) | ColumnData::Bytes(_) => None,
+        ColumnData::I8(v) => few_distinct(v.iter(), rows),
+        ColumnData::I16(v) => few_distinct(v.iter(), rows),
+        ColumnData::I32(v) => few_distinct(v.iter(), rows),
+        ColumnData::I64(v) => few_distinct(v.iter(), rows),
+        ColumnData::U8(v) => few_distinct(v.iter(), rows),
+        ColumnData::U16(v) => few_distinct(v.iter(), rows),
+        ColumnData::U32(v) => few_distinct(v.iter(), rows),
+        ColumnData::U64(v) => few_distinct(v.iter(), rows),
+        ColumnData::F32(v) => few_distinct(v.iter().map(|x| x.to_bits()), rows),
+        ColumnData::F64(v) => few_distinct(v.iter().map(|x| x.to_bits()), rows),
+        ColumnData::Bytes(_) => false,
     }
-    .is_some()
 }
 
-/// Returns the number of distinct U64 values if ≤ `limit`, else `None`.
-/// (`distinct_i64` would lose the top half of the u64 range to truncation.)
-fn distinct_u64(values: &[u64], limit: usize) -> Option<usize> {
-    let mut set = std::collections::HashSet::new();
-    for &v in values {
-        set.insert(v);
-        if set.len() > limit {
-            return None;
-        }
-    }
-    Some(set.len())
-}
-
-/// Build and optimize the dictionary variant of an integer primitive column.
-///
-/// Returns `Ok(None)` if `cd` cannot be dictionary-encoded (e.g. non-integer —
-/// already filtered, but kept defensive). The cardinality gate is assumed to
-/// have passed at the call site.
-fn try_dict_primitive(
-    cd: &ColumnData,
-    data_type: DataType,
+/// Optimize `dict_col`, the dictionary form of `col`, and return it if it takes
+/// fewer bytes than `plain`. On a tie the plain form wins, because it is cheaper to
+/// read.
+fn pick_dictionary_if_smaller(
+    plain: (LogicalType, Vec<Vec<CoderSpec>>),
+    col: LogicalColumn,
+    inner: LogicalType,
+    dict_col: LogicalColumn,
     terminal: &CoderSpec,
     registry: &CoderRegistry,
     context: &str,
-) -> Result<Option<(LogicalType, Vec<Vec<CoderSpec>>)>> {
-    let dict_col = match LogicalColumn::dict_encode_primitive(cd.clone()) {
-        Ok(c) => c,
-        // Non-integer input — not a candidate. (Unreachable given the gate.)
-        Err(_) => return Ok(None),
-    };
+) -> Result<(LogicalType, Vec<Vec<CoderSpec>>)> {
     let dict_lt = LogicalType::Dictionary {
-        inner: Box::new(LogicalType::Primitive { data_type }),
+        inner: Box::new(inner),
     };
     let dict = optimize_type(
         dict_lt,
-        dict_col,
+        dict_col.clone(),
         terminal,
         registry,
         &format!("{context}[dict-candidate]"),
     )?;
-    Ok(Some(dict))
-}
-
-/// Measure both encoded variants of a column against the original sample data
-/// and return whichever produces fewer bytes (plain on a tie, to avoid the
-/// dictionary's extra runtime indirection when there is no size win).
-fn pick_smaller_variant(
-    plain: (LogicalType, Vec<Vec<CoderSpec>>),
-    dict: (LogicalType, Vec<Vec<CoderSpec>>),
-    original: LogicalColumn,
-    registry: &CoderRegistry,
-    context: &str,
-) -> Result<(LogicalType, Vec<Vec<CoderSpec>>)> {
-    let plain_spec = ColumnSpec::new(context, plain.0.clone(), plain.1.clone());
-    let plain_size = measure_encoding(&plain_spec, original.clone(), registry)?;
-
-    // The dict variant must be measured against the dict-encoded column, not the
-    // plain one. Rebuild it from the same source so both measurements are honest.
-    let dict_original = match &dict.0 {
-        LogicalType::Dictionary { inner } => match (inner.as_ref(), &original) {
-            (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
-                LogicalColumn::dict_encode_utf8(strings.clone())
-            }
-            (LogicalType::Primitive { .. }, LogicalColumn::Primitive(cd)) => {
-                LogicalColumn::dict_encode_primitive(cd.clone())?
-            }
-            _ => return Ok(plain),
-        },
-        _ => return Ok(plain),
+    let size = |(lt, encodings): &(LogicalType, Vec<Vec<CoderSpec>>), col| {
+        let spec = ColumnSpec::new(context, lt.clone(), encodings.clone());
+        measure_encoding(&spec, col, registry)
     };
-    let dict_spec = ColumnSpec::new(context, dict.0.clone(), dict.1.clone());
-    let dict_size = measure_encoding(&dict_spec, dict_original, registry)?;
-
-    if dict_size < plain_size {
+    if size(&dict, dict_col)? < size(&plain, col)? {
         Ok(dict)
     } else {
         Ok(plain)

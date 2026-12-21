@@ -68,7 +68,7 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 /// `f`: floats with NaN, infinities and both zeros. `n`: nullable integers.
 /// `s`: strings, some longer than the footer keeps. `d`: dictionary strings.
 /// `k`: nullable dictionary integers. `h`: mostly distinct integers, with a Bloom
-/// filter. `x`: floats with many digits.
+/// filter. `x`: floats with many digits. `e`: the same, as a nullable dictionary.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -79,7 +79,12 @@ fn schema() -> Schema {
     ];
     Schema::new(vec![
         ColumnSpec::new("f", prim(DataType::F64), vec![floats.clone()]),
-        ColumnSpec::new("x", prim(DataType::F64), vec![floats]),
+        ColumnSpec::new("x", prim(DataType::F64), vec![floats.clone()]),
+        ColumnSpec::new(
+            "e",
+            nullable(dictionary(prim(DataType::F64))),
+            vec![zstd(), floats, zstd()],
+        ),
         ColumnSpec::new(
             "n",
             nullable(prim(DataType::I64)),
@@ -146,7 +151,24 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
         .collect();
     let h = (0..rows).map(|_| rng.range(0, 2000)).collect();
     let x = (0..rows).map(|_| average(base + rng.range(0, 6))).collect();
+    let e_present: Vec<bool> = (0..rows).map(|_| rng.percent(80)).collect();
+    let e = e_present
+        .iter()
+        .filter(|&&p| p)
+        .map(|_| match rng.range(0, 1000) {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            _ => average(base + rng.range(0, 6)),
+        })
+        .collect();
     vec![
+        (
+            "e",
+            LogicalColumn::Nullable {
+                present: e_present,
+                value: Box::new(LogicalColumn::dict_encode_primitive(ColumnData::F64(e)).unwrap()),
+            },
+        ),
         ("x", LogicalColumn::Primitive(ColumnData::F64(x))),
         ("h", LogicalColumn::Primitive(ColumnData::I64(h))),
         ("f", LogicalColumn::Primitive(ColumnData::F64(f))),
@@ -195,7 +217,7 @@ fn predicate(rng: &mut Rng) -> String {
     let v = rng.range(-1, 24);
     let w = rng.range(-1, 24);
     let not = rng.pick(&["", "NOT "]);
-    match rng.range(0, 18) {
+    match rng.range(0, 21) {
         0 => format!("f {op} {v}.0"),
         1 => format!(
             "f {op} CAST('{}' AS DOUBLE)",
@@ -216,6 +238,9 @@ fn predicate(rng: &mut Rng) -> String {
         14 => format!("h {op} {}", rng.range(0, 2000)),
         15 => format!("x {op} {:?}", average(v)),
         16 => format!("x {not}IN ({:?}, {:?})", average(v), average(w)),
+        17 => format!("e {op} {:?}", average(v)),
+        18 => format!("e {not}IN ({:?}, {:?})", average(v), average(w)),
+        19 => format!("e IS {not}NULL"),
         _ => format!("h {not}IN ({}, {})", rng.range(0, 2000), rng.range(0, 2000)),
     }
 }
@@ -270,7 +295,7 @@ fn pruned_and_unpruned_queries_agree() {
         queries.push(
             "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
         );
-        queries.push("SELECT count(*), count(n), count(k) FROM t".into());
+        queries.push("SELECT count(*), count(n), count(k), count(e), min(e), max(e) FROM t".into());
 
         for query in &queries {
             let on = |table: &str| query.replace("FROM t", &format!("FROM {table}"));

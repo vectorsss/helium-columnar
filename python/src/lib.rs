@@ -22,14 +22,16 @@ use std::io::BufReader;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
-use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use helium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array};
+use helium::arrow::{
+    decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array_as,
+};
 use helium::optimizer::{Optimizer, reshape_to_schema_type};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumReader, HeliumWriter,
@@ -914,7 +916,9 @@ fn read_table(
 
     // Build the Arrow schema for the projected set.
     let proj_schema = Schema::new(projected.clone());
-    let arrow_schema = Arc::new(without_dictionaries(&schema_to_arrow(&proj_schema)));
+    // Whether a column is stored as a dictionary is the optimizer's choice, so
+    // callers should not see it in the types they get back.
+    let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| true));
 
     // Resolve the stripe range.
     let (start, end) = match stripe_range {
@@ -937,11 +941,8 @@ fn read_table(
             let col = helium_reader
                 .read_column_at_stripe(&spec.name, stripe_idx)
                 .map_err(he_err)?;
-            let mut arr = to_arrow_array(&col, &spec.logical_type).map_err(he_err)?;
-            if arr.data_type() != field.data_type() {
-                arr = arrow::compute::cast(&arr, field.data_type())
-                    .map_err(|e| PyValueError::new_err(format!("decoding dictionary: {e}")))?;
-            }
+            let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type())
+                .map_err(he_err)?;
             arrays.push(arr);
         }
         let batch = RecordBatch::try_new(arrow_schema.clone(), arrays)
@@ -962,29 +963,6 @@ fn read_table(
     kwargs.set_item("schema", py_schema)?;
     let table = table_cls.call_method("from_batches", (py_batches,), Some(&kwargs))?;
     Ok(table.into())
-}
-
-/// The schema with every dictionary type replaced by its value type.
-///
-/// Whether a column is stored as a dictionary is the optimizer's choice, so
-/// callers should not see it in the types they get back.
-fn without_dictionaries(schema: &ArrowSchema) -> ArrowSchema {
-    fn plain_field(field: &Arc<ArrowField>) -> Arc<ArrowField> {
-        let plain = plain_type(field.data_type());
-        Arc::new(field.as_ref().clone().with_data_type(plain))
-    }
-    fn plain_type(data_type: &ArrowDataType) -> ArrowDataType {
-        match data_type {
-            ArrowDataType::Dictionary(_, value) => plain_type(value),
-            ArrowDataType::List(item) => ArrowDataType::List(plain_field(item)),
-            ArrowDataType::Map(entry, sorted) => ArrowDataType::Map(plain_field(entry), *sorted),
-            ArrowDataType::Struct(fields) => {
-                ArrowDataType::Struct(fields.iter().map(plain_field).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    ArrowSchema::new(schema.fields().iter().map(plain_field).collect::<Vec<_>>())
 }
 
 /// Convert a Rust Arrow schema to a pyarrow Schema object.

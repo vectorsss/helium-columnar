@@ -621,3 +621,69 @@ fn scan_does_not_reread_footer() {
     values.sort_unstable();
     assert_eq!(values, (2..=9).collect::<Vec<i64>>());
 }
+
+// ---------------------------------------------------------------------------
+// Dictionaries
+// ---------------------------------------------------------------------------
+
+/// Three stripes of dictionary columns: `x` holds floats, `s` strings. Values grow
+/// from stripe to stripe.
+fn write_dictionary_stripes(path: &Path) {
+    let dictionary = |inner| LogicalType::Dictionary {
+        inner: Box::new(inner),
+    };
+    let float = LogicalType::Primitive {
+        data_type: DataType::F64,
+    };
+    let schema = Schema::new(vec![
+        ColumnSpec::new(
+            "x",
+            dictionary(float),
+            vec![vec![CoderSpec::new("pcodec")], int32_pipeline()],
+        ),
+        ColumnSpec::new(
+            "s",
+            dictionary(LogicalType::Utf8),
+            [utf8_pipeline(), vec![int32_pipeline()]].concat(),
+        ),
+    ]);
+    let registry = CoderRegistry::default();
+    let file = std::fs::File::create(path).expect("create file");
+    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    for stripe in 0..3 {
+        let rows = (0..100).map(|row| stripe * 10 + row % 4);
+        let x = rows.clone().map(|v| f64::from(v) - 10.5).collect();
+        let s = rows.map(|v| format!("v{v:02}")).collect();
+        let x = LogicalColumn::dict_encode_primitive(ColumnData::F64(x)).expect("dictionary");
+        w.write_column("x", x).expect("write_column");
+        w.write_column("s", LogicalColumn::dict_encode_utf8(s))
+            .expect("write_column");
+        w.finish_stripe().expect("finish_stripe");
+    }
+    w.finish().expect("finish");
+}
+
+#[test]
+fn range_filters_skip_stripes_of_dictionary_columns() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    write_dictionary_stripes(tmp.path());
+    let keep = |filter| tokio_run!(get_keep_stripes(tmp.path(), filter));
+    assert_eq!(keep(col("x").gt(lit(5.0))), Some(vec![2]));
+    assert_eq!(keep(col("x").lt(lit(-8.0))), Some(vec![0]));
+    assert_eq!(keep(col("s").gt(lit("v10"))), Some(vec![1, 2]));
+}
+
+/// DataFusion's math functions do not accept dictionaries of numbers.
+#[test]
+fn math_works_on_dictionary_floats() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    write_dictionary_stripes(tmp.path());
+    // x is -10.5 ..= -7.5, -0.5 ..= 2.5 and 9.5 ..= 12.5, each value 25 times.
+    let query = "SELECT max(abs(x)), median(x), min(-x), arrow_typeof(x) FROM t GROUP BY 4";
+    let batches = tokio_run!(run_sql(tmp.path(), query));
+    let table = arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("format")
+        .to_string();
+    let cells: Vec<&str> = table.lines().nth(3).expect("row").split('|').map(str::trim).collect();
+    assert_eq!(cells[1..5], ["12.5", "1.0", "-12.5", "Float64"]);
+}
