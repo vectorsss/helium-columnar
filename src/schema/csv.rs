@@ -36,7 +36,6 @@ use crate::{
 
 use super::encodings::default_encodings;
 use super::row_view::{PresenceIndex, RowView};
-use super::text::{format_date32, format_date64, format_datetime, format_decimal128};
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -421,44 +420,49 @@ impl FlatCol<'_> {
 fn flatten_column<'a>(
     prefix: &str,
     lc: &'a LogicalColumn,
+    lt: &'a LogicalType,
     gates: &[Rc<PresenceIndex<'a>>],
     opts: &CsvWriteOptions,
     flat: &mut Vec<FlatCol<'a>>,
 ) -> Result<()> {
-    match lc {
+    match (lc, lt) {
         // ── Struct → recurse into fields (no extra nullability context) ───────
-        LogicalColumn::Struct { fields } => {
-            for (field_name, field_col) in fields {
+        (LogicalColumn::Struct { fields }, LogicalType::Struct { fields: types }) => {
+            for ((field_name, field_col), spec) in fields.iter().zip(types) {
                 let child_prefix = format!("{prefix}.{field_name}");
-                flatten_column(&child_prefix, field_col, gates, opts, flat)?;
+                flatten_column(
+                    &child_prefix,
+                    field_col,
+                    &spec.logical_type,
+                    gates,
+                    opts,
+                    flat,
+                )?;
             }
         }
 
         // ── Nullable<Struct> → flatten struct fields, propagate nullability ──
-        LogicalColumn::Nullable { present, value }
+        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner })
             if matches!(value.as_ref(), LogicalColumn::Struct { .. }) =>
         {
-            let LogicalColumn::Struct { fields } = value.as_ref() else {
-                unreachable!("matched above")
-            };
             // Leaf sub-columns must know when any enclosing struct row is null.
             let mut inner_gates = gates.to_vec();
             inner_gates.push(Rc::new(PresenceIndex::new(present)));
-            for (field_name, field_col) in fields {
-                let child_prefix = format!("{prefix}.{field_name}");
-                flatten_column(&child_prefix, field_col, &inner_gates, opts, flat)?;
-            }
+            flatten_column(prefix, value, inner, &inner_gates, opts, flat)?;
         }
 
         // ── Nullable<Nullable<…>> or Nullable<non-Struct> ────────────────────
         // The outer Nullable stays as a single flat column; `format_cell` already
         // handles Nullable variants recursively.
-        LogicalColumn::Nullable { .. } => {
-            push_simple(prefix, lc, gates, flat);
+        (LogicalColumn::Nullable { .. }, _) => {
+            push_simple(prefix, lc, lt, gates, flat)?;
         }
 
         // ── List / Map / Union → JSON-stringify or strict error ───────────────
-        LogicalColumn::List { .. } | LogicalColumn::Map { .. } | LogicalColumn::Union { .. } => {
+        (
+            LogicalColumn::List { .. } | LogicalColumn::Map { .. } | LogicalColumn::Union { .. },
+            _,
+        ) => {
             if opts.strict {
                 let type_name = match lc {
                     LogicalColumn::List { .. } => "List",
@@ -475,12 +479,12 @@ fn flatten_column<'a>(
                     ),
                 });
             }
-            push_simple(prefix, lc, gates, flat);
+            push_simple(prefix, lc, lt, gates, flat)?;
         }
 
         // ── Everything else → one flat column ────────────────────────────────
         _ => {
-            push_simple(prefix, lc, gates, flat);
+            push_simple(prefix, lc, lt, gates, flat)?;
         }
     }
     Ok(())
@@ -490,14 +494,16 @@ fn flatten_column<'a>(
 fn push_simple<'a>(
     header: &str,
     source: &'a LogicalColumn,
+    lt: &'a LogicalType,
     gates: &[Rc<PresenceIndex<'a>>],
     flat: &mut Vec<FlatCol<'a>>,
-) {
+) -> Result<()> {
     flat.push(FlatCol {
         header: header.to_string(),
-        source: RowView::new(source),
+        source: RowView::new(source, lt)?,
         gates: gates.to_vec(),
     });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -513,6 +519,10 @@ fn push_simple<'a>(
 /// - **Primitive**: Display representation (e.g. `42`, `3.14`).
 /// - **Utf8**: the string, CSV-quoted if it contains commas, quotes, or newlines.
 /// - **Binary**: lowercase hex encoding.
+/// - **Decimal128**: all the fractional digits of its scale (`12.30`).
+/// - **Date**: `YYYY-MM-DD`.
+/// - **Datetime**: `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the
+///   column's unit when there are any.
 /// - **Nullable\<T\>**: empty cell when null, T-formatted when present.
 /// - **Struct**: flattened to dotted sub-columns (`addr.street`, `addr.zip`).
 ///   Nested structs concatenate: `user.addr.street` etc. See
@@ -556,7 +566,7 @@ pub fn write_csv_with_options<W: std::io::Write>(
     use std::io::Write as IoWrite;
 
     // Resolve top-level columns in schema order.
-    let top_cols: Vec<(&str, &LogicalColumn)> = schema
+    let top_cols: Vec<(&str, &LogicalColumn, &LogicalType)> = schema
         .columns
         .iter()
         .map(|spec| {
@@ -564,7 +574,7 @@ pub fn write_csv_with_options<W: std::io::Write>(
                 column: spec.name.clone(),
                 reason: "column present in schema but missing from data map".into(),
             })?;
-            Ok((spec.name.as_str(), lc))
+            Ok((spec.name.as_str(), lc, &spec.logical_type))
         })
         .collect::<Result<_>>()?;
 
@@ -574,7 +584,7 @@ pub fn write_csv_with_options<W: std::io::Write>(
 
     // Check row count consistency across top-level columns.
     let row_count = top_cols[0].1.row_count();
-    for (name, lc) in &top_cols {
+    for (name, lc, _) in &top_cols {
         if lc.row_count() != row_count {
             return Err(HeliumError::Schema {
                 column: (*name).to_string(),
@@ -588,8 +598,8 @@ pub fn write_csv_with_options<W: std::io::Write>(
 
     // Flatten all top-level columns into a list of FlatCol entries.
     let mut flat: Vec<FlatCol<'_>> = Vec::new();
-    for (col_name, lc) in &top_cols {
-        flatten_column(col_name, lc, &[], options, &mut flat)?;
+    for (col_name, lc, lt) in &top_cols {
+        flatten_column(col_name, lc, lt, &[], options, &mut flat)?;
     }
 
     // Build a csv::Writer wrapping our writer.
@@ -633,22 +643,10 @@ fn format_cell(view: &RowView<'_>, row: usize) -> String {
             .unwrap_or_default(),
         // Semantic types — render as human-readable strings.
         LogicalColumn::Bool(v) => v.get(row).map(|b| b.to_string()).unwrap_or_default(),
-        LogicalColumn::Decimal128 { values } => values
-            .get(row)
-            .map(|&v| format_decimal128(v, 0))
-            .unwrap_or_default(),
-        LogicalColumn::Date32 { values } => values
-            .get(row)
-            .map(|&v| format_date32(v))
-            .unwrap_or_default(),
-        LogicalColumn::Date64 { values } => values
-            .get(row)
-            .map(|&v| format_date64(v))
-            .unwrap_or_default(),
-        LogicalColumn::Datetime { values } => values
-            .get(row)
-            .map(|&v| format_datetime(v))
-            .unwrap_or_default(),
+        LogicalColumn::Decimal128 { .. }
+        | LogicalColumn::Date32 { .. }
+        | LogicalColumn::Date64 { .. }
+        | LogicalColumn::Datetime { .. } => view.text(row).unwrap_or_default(),
         // Dictionary{inner}: look up the dictionary entry for this row's index.
         LogicalColumn::Dictionary { indices, .. } => {
             let idx = indices.get(row).copied().unwrap_or(0) as usize;
@@ -745,18 +743,10 @@ fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_js
         }
         LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
         // Semantic types — render as JSON strings.
-        LogicalColumn::Decimal128 { values } => values
-            .get(row)
-            .map(|&v| Value::String(format_decimal128(v, 0))),
-        LogicalColumn::Date32 { values } => {
-            values.get(row).map(|&v| Value::String(format_date32(v)))
-        }
-        LogicalColumn::Date64 { values } => {
-            values.get(row).map(|&v| Value::String(format_date64(v)))
-        }
-        LogicalColumn::Datetime { values } => {
-            values.get(row).map(|&v| Value::String(format_datetime(v)))
-        }
+        LogicalColumn::Decimal128 { .. }
+        | LogicalColumn::Date32 { .. }
+        | LogicalColumn::Date64 { .. }
+        | LogicalColumn::Datetime { .. } => view.text(row).map(Value::String),
     }
 }
 
