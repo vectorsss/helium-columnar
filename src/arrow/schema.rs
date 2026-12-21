@@ -23,19 +23,32 @@ use crate::schema::encodings::default_encodings;
 /// Convert a Helium [`Schema`] to an Arrow [`ArrowSchema`].
 ///
 /// Each top-level column becomes an Arrow `Field`. The `nullable` flag is
-/// `true` if the `LogicalType` is `Nullable`; otherwise `false`. Inside
-/// Struct fields the same rule applies recursively.
+/// `true` if the `LogicalType` allows nulls; otherwise `false`. The same rule
+/// applies to struct fields, list items, map values and union variants.
 pub fn schema_to_arrow(schema: &Schema) -> ArrowSchema {
     let fields: Vec<ArrowField> = schema
         .columns
         .iter()
-        .map(|col| {
-            let dt = logical_type_to_arrow(&col.logical_type);
-            let nullable = matches!(col.logical_type, LogicalType::Nullable { .. });
-            ArrowField::new(col.name.clone(), dt, nullable)
-        })
+        .map(|col| logical_type_to_arrow_field(&col.name, &col.logical_type))
         .collect();
     ArrowSchema::new(fields)
+}
+
+fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> ArrowField {
+    ArrowField::new(name, logical_type_to_arrow(lt), allows_nulls(lt))
+}
+
+/// Whether an Arrow field for values of type `lt` must be nullable.
+///
+/// Arrow has no null flags for unions and dictionaries of their own values: a row is
+/// null if the value it refers to is.
+pub(super) fn allows_nulls(lt: &LogicalType) -> bool {
+    match lt {
+        LogicalType::Nullable { .. } => true,
+        LogicalType::Dictionary { inner } => allows_nulls(inner),
+        LogicalType::Union { variants } => variants.iter().any(|(_, v)| allows_nulls(v)),
+        _ => false,
+    }
 }
 
 /// `schema` with dictionary types replaced by the type of their values, at any
@@ -112,31 +125,19 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
         LogicalType::Struct { fields } => {
             let arrow_fields: Vec<ArrowField> = fields
                 .iter()
-                .map(|f| {
-                    let dt = logical_type_to_arrow(&f.logical_type);
-                    let nullable = matches!(f.logical_type, LogicalType::Nullable { .. });
-                    ArrowField::new(f.name.clone(), dt, nullable)
-                })
+                .map(|f| logical_type_to_arrow_field(&f.name, &f.logical_type))
                 .collect();
             ArrowDataType::Struct(Fields::from(arrow_fields))
         }
 
         LogicalType::List { inner } => {
-            let inner_dt = logical_type_to_arrow(inner);
-            // Always mark list items nullable=true to match the Arrow convention
-            // used by `to_arrow_array`. Arrow's ListArray always uses nullable=true
-            // for the item field because null list elements are represented via the
-            // null buffer, not a non-nullable item type.
-            ArrowDataType::List(Arc::new(ArrowField::new("item", inner_dt, true)))
+            ArrowDataType::List(Arc::new(logical_type_to_arrow_field("item", inner)))
         }
 
         LogicalType::Map { key, value } => {
-            let key_dt = logical_type_to_arrow(key);
-            let val_dt = logical_type_to_arrow(value);
-            let val_nullable = matches!(value.as_ref(), LogicalType::Nullable { .. });
             let struct_fields = Fields::from(vec![
-                ArrowField::new("key", key_dt, false),
-                ArrowField::new("value", val_dt, val_nullable),
+                ArrowField::new("key", logical_type_to_arrow(key), false),
+                logical_type_to_arrow_field("value", value),
             ]);
             let entries_field = Arc::new(ArrowField::new(
                 "entries",
@@ -154,10 +155,9 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
         LogicalType::Union { variants } => {
             let union_fields: UnionFields = UnionFields::new(
                 variants.iter().enumerate().map(|(i, _)| i as i8),
-                variants.iter().map(|(name, v_lt)| {
-                    let dt = logical_type_to_arrow(v_lt);
-                    ArrowField::new(name.clone(), dt, true)
-                }),
+                variants
+                    .iter()
+                    .map(|(name, v_lt)| logical_type_to_arrow_field(name, v_lt)),
             );
             ArrowDataType::Union(union_fields, UnionMode::Dense)
         }
@@ -255,18 +255,9 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
         ArrowDataType::Utf8 => Ok(LogicalType::Utf8),
         ArrowDataType::Binary => Ok(LogicalType::Binary),
 
-        ArrowDataType::List(inner_field) => {
-            // Arrow always marks list item fields as nullable=true by convention
-            // (even when the Helium inner type is not Nullable). We use the
-            // data-type recursion only and ignore the outer `nullable` flag here
-            // — nullability of list elements is represented via Helium's
-            // `Nullable { inner }` wrapper on the item data type, not on the
-            // Arrow field's nullable flag.
-            let inner_lt = arrow_data_type_to_helium(inner_field.data_type())?;
-            Ok(LogicalType::List {
-                inner: Box::new(inner_lt),
-            })
-        }
+        ArrowDataType::List(inner_field) => Ok(LogicalType::List {
+            inner: Box::new(arrow_field_to_helium(inner_field)?),
+        }),
 
         ArrowDataType::Map(entries_field, _) => {
             // entries_field should be a Struct with 2 fields: key, value
@@ -283,13 +274,7 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
                 });
             }
             let key_lt = arrow_data_type_to_helium(struct_fields[0].data_type())?;
-            let val_lt = if struct_fields[1].is_nullable() {
-                LogicalType::Nullable {
-                    inner: Box::new(arrow_data_type_to_helium(struct_fields[1].data_type())?),
-                }
-            } else {
-                arrow_data_type_to_helium(struct_fields[1].data_type())?
-            };
+            let val_lt = arrow_field_to_helium(&struct_fields[1])?;
             Ok(LogicalType::Map {
                 key: Box::new(key_lt),
                 value: Box::new(val_lt),
@@ -309,10 +294,7 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
         ArrowDataType::Union(union_fields, UnionMode::Dense) => {
             let variants: Result<Vec<(String, LogicalType)>> = union_fields
                 .iter()
-                .map(|(_, f)| {
-                    let lt = arrow_data_type_to_helium(f.data_type())?;
-                    Ok((f.name().to_string(), lt))
-                })
+                .map(|(_, f)| Ok((f.name().to_string(), arrow_field_to_helium(f)?)))
                 .collect();
             Ok(LogicalType::Union {
                 variants: variants?,
@@ -382,26 +364,26 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
     }
 }
 
-fn arrow_field_to_column_spec(field: &ArrowField) -> Result<ColumnSpec> {
-    let lt = if field.is_nullable() {
+/// The type of a field's values, `Nullable` if the field may contain nulls.
+fn arrow_field_to_helium(field: &ArrowField) -> Result<LogicalType> {
+    let lt = arrow_data_type_to_helium(field.data_type())?;
+    Ok(if field.is_nullable() {
         LogicalType::Nullable {
-            inner: Box::new(arrow_data_type_to_helium(field.data_type())?),
+            inner: Box::new(lt),
         }
     } else {
-        arrow_data_type_to_helium(field.data_type())?
-    };
+        lt
+    })
+}
+
+fn arrow_field_to_column_spec(field: &ArrowField) -> Result<ColumnSpec> {
+    let lt = arrow_field_to_helium(field)?;
     let encodings = default_encodings(&lt);
     Ok(ColumnSpec::new(field.name().clone(), lt, encodings))
 }
 
 fn arrow_field_to_field_spec(field: &ArrowField) -> Result<FieldSpec> {
-    let lt = if field.is_nullable() {
-        LogicalType::Nullable {
-            inner: Box::new(arrow_data_type_to_helium(field.data_type())?),
-        }
-    } else {
-        arrow_data_type_to_helium(field.data_type())?
-    };
+    let lt = arrow_field_to_helium(field)?;
     let encodings = default_encodings(&lt);
     Ok(FieldSpec::new(field.name().clone(), lt, encodings))
 }

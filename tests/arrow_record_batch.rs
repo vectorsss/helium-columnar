@@ -6,11 +6,15 @@
 #![cfg(feature = "arrow")]
 
 use std::io::Cursor;
+use std::sync::Arc;
 
 use arrow::array::{
-    Array, Int32Array, Int64Array, Int64Builder, ListArray, MapArray, MapBuilder, StringArray,
-    StringBuilder, StructArray,
+    Array, ArrayRef, DictionaryArray, Int8Array, Int32Array, Int64Array, Int64Builder, ListArray,
+    MapArray, MapBuilder, StringArray, StringBuilder, StructArray, UInt32Array, UnionArray,
 };
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::datatypes::{DataType, Field, Fields, UnionFields};
+use arrow::record_batch::RecordBatch;
 
 use helium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow};
 use helium::core::coder::DataType as HDataType;
@@ -422,12 +426,12 @@ fn record_batch_nullable_map() {
         }),
     };
     let encodings = vec![
-        int2(),                            // present
-        int3(),                            // map offsets
-        int3(),                            // key offsets
+        int2(),                               // present
+        int3(),                               // map offsets
+        int3(),                               // key offsets
         vec![helium::CoderSpec::new("zstd")], // key data
-        int2(),                            // value present
-        int3(),                            // value values
+        int2(),                               // value present
+        int3(),                               // value values
     ];
     let schema = Schema::new(vec![ColumnSpec::new("m", logical_type, encodings)]);
 
@@ -534,4 +538,213 @@ fn record_batch_map_from_arrow_path() {
     let got_vals: Vec<i64> = (0..vals.len()).map(|i| vals.value(i)).collect();
     assert_eq!(got_keys, vec!["k1", "k2", "k3"]);
     assert_eq!(got_vals, vec![1, 2, 3]);
+}
+
+// ---------------------------------------------------------------------------
+// Nulls inside nested types
+// ---------------------------------------------------------------------------
+
+/// A list array with rows of the given lengths, null where there is no length.
+fn list_of(items: ArrayRef, nullable: bool, lengths: &[Option<usize>]) -> ArrayRef {
+    Arc::new(ListArray::new(
+        Arc::new(Field::new("item", items.data_type().clone(), nullable)),
+        OffsetBuffer::from_lengths(lengths.iter().map(|l| l.unwrap_or(0))),
+        items,
+        Some(NullBuffer::from_iter(lengths.iter().map(Option::is_some))),
+    ))
+}
+
+fn ints(values: &[Option<i64>]) -> ArrayRef {
+    Arc::new(Int64Array::from(values.to_vec()))
+}
+
+fn strings(values: &[Option<&str>]) -> ArrayRef {
+    Arc::new(StringArray::from(values.to_vec()))
+}
+
+/// Arrays of four rows with nulls at different depths.
+fn arrays_with_inner_nulls() -> Vec<(&'static str, ArrayRef)> {
+    let rows = [Some(3), None, Some(0), Some(1)];
+    let int_items = ints(&[Some(1), None, Some(3), None]);
+    let structs = |nulls: Option<Vec<bool>>| -> ArrayRef {
+        Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Utf8, true),
+            ]),
+            vec![
+                ints(&[Some(1), None, None, Some(4)]),
+                strings(&[Some("x"), None, Some(""), None]),
+            ],
+            nulls.map(NullBuffer::from),
+        ))
+    };
+    let int_lists = list_of(int_items.clone(), true, &rows);
+    let map_entries = StructArray::new(
+        Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", int_lists.data_type().clone(), true),
+        ]),
+        vec![
+            strings(&[Some("j"), Some("k"), Some("l"), Some("m")]),
+            int_lists.clone(),
+        ],
+        None,
+    );
+    vec![
+        ("list of integers", int_lists.clone()),
+        (
+            "list of strings",
+            list_of(strings(&[Some("a"), None, Some(""), None]), true, &rows),
+        ),
+        (
+            "list of structs",
+            list_of(structs(Some(vec![true, false, true, false])), true, &rows),
+        ),
+        ("list of lists", list_of(int_lists.clone(), true, &rows)),
+        (
+            "list without nulls",
+            list_of(ints(&[Some(1), Some(2), Some(3), Some(4)]), false, &rows),
+        ),
+        (
+            "list of dictionary values",
+            list_of(
+                Arc::new(DictionaryArray::new(
+                    UInt32Array::from(vec![Some(1), None, Some(0), None]),
+                    strings(&[Some("a"), Some("b")]),
+                )),
+                true,
+                &rows,
+            ),
+        ),
+        ("struct", structs(Some(vec![false, true, true, true]))),
+        (
+            "struct with lists",
+            Arc::new(StructArray::new(
+                Fields::from(vec![Field::new("l", int_lists.data_type().clone(), true)]),
+                vec![int_lists],
+                Some(NullBuffer::from(vec![true, true, false, true])),
+            )),
+        ),
+        (
+            "map with lists",
+            Arc::new(MapArray::new(
+                Arc::new(Field::new(
+                    "entries",
+                    map_entries.data_type().clone(),
+                    false,
+                )),
+                OffsetBuffer::from_lengths([2, 0, 1, 1]),
+                map_entries,
+                Some(NullBuffer::from(vec![true, false, true, true])),
+                false,
+            )),
+        ),
+        (
+            "union",
+            Arc::new(
+                UnionArray::try_new(
+                    UnionFields::new(
+                        [0, 1],
+                        [
+                            Field::new("i", DataType::Int64, true),
+                            Field::new("s", DataType::Utf8, true),
+                        ],
+                    ),
+                    Int8Array::from(vec![0, 1, 1, 0]).values().clone(),
+                    Some(Int32Array::from(vec![0, 0, 1, 1]).values().clone()),
+                    vec![ints(&[None, Some(7)]), strings(&[Some("s"), None])],
+                )
+                .unwrap(),
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn nulls_inside_nested_types_survive() {
+    for (name, array) in arrays_with_inner_nulls() {
+        for (start, len) in [(0, 4), (1, 3), (0, 2), (3, 1), (2, 0)] {
+            let rows = array.slice(start, len);
+            let batch = RecordBatch::try_from_iter_with_nullable([("x", rows, true)]).unwrap();
+            let schema = schema_from_arrow(&batch.schema()).unwrap();
+            let column =
+                from_arrow_array(batch.column(0), &schema.columns[0].logical_type).unwrap();
+            let bytes = write_read_back(schema, vec![("x", column)]);
+            let mut reader = HeliumReader::new(Cursor::new(bytes), &make_registry()).unwrap();
+            let back = reader.read_record_batch(0).unwrap();
+            assert_eq!(back, batch, "{name}, rows {start}+{len}");
+        }
+    }
+}
+
+/// A dictionary may contain null itself, and rows that refer to it are null.
+#[test]
+fn null_dictionary_values_survive() {
+    let array: ArrayRef = Arc::new(DictionaryArray::new(
+        UInt32Array::from(vec![Some(2), Some(0), None, Some(1), Some(2)]),
+        strings(&[None, Some("a"), Some("b")]),
+    ));
+    let lt = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Dictionary {
+            inner: Box::new(LogicalType::Utf8),
+        }),
+    };
+    let expected = LogicalColumn::Nullable {
+        present: vec![true, false, false, true, true],
+        value: Box::new(LogicalColumn::Dictionary {
+            dictionary: Box::new(LogicalColumn::Utf8(vec!["a".into(), "b".into()])),
+            indices: vec![1, 0, 1],
+        }),
+    };
+    assert_eq!(from_arrow_array(&array, &lt).unwrap(), expected);
+}
+
+/// Arrow keeps a value, usually 0 or "", in the place of a null. Writing it would
+/// change the data.
+#[test]
+fn nulls_are_an_error_where_the_type_has_none() {
+    fn without_nullable(lt: &LogicalType) -> LogicalType {
+        match lt {
+            LogicalType::Nullable { inner } => without_nullable(inner),
+            LogicalType::List { inner } => LogicalType::List {
+                inner: Box::new(without_nullable(inner)),
+            },
+            other => other.clone(),
+        }
+    }
+    let mut arrays = arrays_with_inner_nulls();
+    arrays.push(("integers", ints(&[Some(1), None])));
+    arrays.push((
+        "list with a null item",
+        list_of(ints(&[Some(1), None]), true, &[Some(2)]),
+    ));
+    arrays.push((
+        "dictionary with a null row",
+        Arc::new(DictionaryArray::new(
+            UInt32Array::from(vec![Some(0), None]),
+            strings(&[Some("a")]),
+        )),
+    ));
+    arrays.push((
+        "dictionary with a null value",
+        Arc::new(DictionaryArray::new(
+            UInt32Array::from(vec![0, 1]),
+            strings(&[Some("a"), None]),
+        )),
+    ));
+    for (name, array) in arrays {
+        let field = Field::new("x", array.data_type().clone(), true);
+        let schema = schema_from_arrow(&arrow::datatypes::Schema::new(vec![field])).unwrap();
+        let lt = &schema.columns[0].logical_type;
+        assert!(from_arrow_array(&array, lt).is_ok(), "{name}");
+        if name == "union" {
+            continue; // Its rows have no null flags of their own.
+        }
+        let error = from_arrow_array(&array, &without_nullable(lt)).expect_err(name);
+        assert!(
+            error.to_string().contains("does not allow nulls"),
+            "{name}: {error}"
+        );
+    }
 }

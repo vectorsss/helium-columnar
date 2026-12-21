@@ -8,6 +8,13 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- **Nulls inside lists were changed to 0, "" or an empty value** when data came from
+  Arrow, which includes everything pyhelium writes: `[1, null, 3]` was stored as
+  `[1, 0, 3]`. Nulls in union variants, and dictionary values that are null, were
+  affected too. The files do not record where the nulls were, so write such files
+  again from the source. Converting an Arrow array with nulls to a type that does not
+  allow them is now an error. Arrow types keep whether list items, map values and
+  union variants are nullable. Imports from JSON, Avro, CSV and Parquet were correct.
 - Floating-point numbers of 17 digits, such as the average -125.61538461538461,
   could be read with a different last bit from JSON. Importing NDJSON changed such
   values: regenerate files imported from JSON where that matters. SQL queries that

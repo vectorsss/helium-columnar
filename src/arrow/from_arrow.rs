@@ -10,6 +10,9 @@
 //! Helium `Nullable` uses compact inner storage (only non-null rows).
 //! This module contracts the Arrow representation: it extracts only the valid
 //! rows from the Arrow array to form the compact Helium inner column.
+//!
+//! A null where the target type does not allow one is an error. What Arrow stores in
+//! its place, usually 0 or an empty string, must never end up in a file.
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Float32Array, Float64Array, Int8Array,
@@ -48,11 +51,9 @@ fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColum
         return from_arrow_nullable(array, inner);
     }
 
-    // Non-nullable types: if the Arrow array has nulls, we still extract
-    // non-null values only (treating it as if there were no null wrapper).
-    // This is consistent with "Arrow -> Helium always produces a recursive Nullable
-    // when there are nulls" — but the caller requested a non-nullable type,
-    // so we just ignore the null buffer.
+    if array.null_count() > 0 {
+        return Err(null_err(array));
+    }
 
     match (array.data_type(), hint) {
         // ------------------------------------------------------------------ //
@@ -302,12 +303,18 @@ fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColum
 // ---------------------------------------------------------------------------
 
 fn from_arrow_nullable(array: &ArrayRef, inner_lt: &LogicalType) -> Result<LogicalColumn> {
-    let n = array.len();
-    let present: Vec<bool> = (0..n).map(|i| array.is_valid(i)).collect();
-    let null_count = array.null_count();
+    // The rows of a dictionary are also null if they refer to a value that is.
+    let nulls = match array.data_type() {
+        ArrowDataType::Dictionary(_, _) => array.logical_nulls(),
+        _ => array.nulls().cloned(),
+    };
+    let present: Vec<bool> = match &nulls {
+        Some(nulls) => nulls.iter().collect(),
+        None => vec![true; array.len()],
+    };
 
     // Build compact inner column: only the valid rows.
-    if null_count == 0 {
+    if nulls.is_none_or(|n| n.null_count() == 0) {
         // No nulls: all rows present, inner column = full column
         let inner_col = from_arrow_inner(array, inner_lt)?;
         return Ok(LogicalColumn::Nullable {
@@ -659,8 +666,31 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
             )
         })?;
 
-    let indices: Vec<u32> = arr.keys().values().to_vec();
-    let dict_array: ArrayRef = arr.values().clone();
+    let mut indices: Vec<u32> = arr.keys().values().to_vec();
+    let mut dict_array: ArrayRef = arr.values().clone();
+    if dict_array.null_count() > 0 && !matches!(inner, LogicalType::Nullable { .. }) {
+        // Leave out the null values. No row may refer to them.
+        let arrow_err = |e| HeliumError::Format(format!("reading Arrow dictionary: {e}"));
+        let valid = arrow::compute::is_not_null(&dict_array).map_err(arrow_err)?;
+        dict_array = arrow::compute::filter(&dict_array, &valid).map_err(arrow_err)?;
+        let mut next = 0;
+        let new_indices: Vec<Option<u32>> = valid
+            .values()
+            .iter()
+            .map(|valid| {
+                let index = next;
+                next += u32::from(valid);
+                valid.then_some(index)
+            })
+            .collect();
+        for index in &mut indices {
+            *index = new_indices
+                .get(*index as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| null_err(array))?;
+        }
+    }
     let dictionary = from_arrow_inner(&dict_array, inner)?;
 
     Ok(LogicalColumn::Dictionary {
@@ -672,6 +702,13 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
 // ---------------------------------------------------------------------------
 // Helper
 // ---------------------------------------------------------------------------
+
+fn null_err(array: &ArrayRef) -> HeliumError {
+    HeliumError::Format(format!(
+        "from_arrow: values of type {} contain nulls, but the schema does not allow nulls there",
+        array.data_type()
+    ))
+}
 
 fn type_err(expected: &str) -> HeliumError {
     HeliumError::Format(format!(
