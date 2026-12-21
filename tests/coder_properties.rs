@@ -8,9 +8,9 @@
 
 use arbtest::arbtest;
 use helium::{
-    BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, Delta, DeltaMin, DeltaOfDelta,
-    EliasFano, GorillaXor, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline, Rle, Snappy, StageCoder,
-    Zstd, compress, decompress,
+    BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, DecimalFloat, Delta, DeltaMin,
+    DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline, Rle, Snappy,
+    StageCoder, Zstd, compress, decompress,
 };
 
 // ---------------------------------------------------------------------------
@@ -550,6 +550,51 @@ fn pcodec_roundtrip_arbitrary_f64() {
         for (orig, got) in values.iter().zip(decoded_vals.iter()) {
             assert_eq!(orig.to_bits(), got.to_bits());
         }
+        Ok(())
+    });
+}
+
+#[test]
+fn decimal_float_roundtrip_arbitrary() {
+    // Decimals with any number of places, mixed with any other bits.
+    arbtest(|u| {
+        let parts: Vec<(i32, u8, Option<u64>)> = u.arbitrary()?;
+        let values: Vec<f64> = parts
+            .iter()
+            .map(|&(m, places, bits)| match bits {
+                Some(bits) if places % 4 == 0 => f64::from_bits(bits),
+                _ => f64::from(m) / 10f64.powi(i32::from(places % 30)),
+            })
+            .collect();
+        let singles: Vec<f32> = values.iter().map(|&x| x as f32).collect();
+
+        let coder = DecimalFloat::new(DataType::F64).unwrap();
+        let encoded = coder
+            .encode_block(&ColumnData::F64(values.clone()))
+            .unwrap();
+        let ColumnData::F64(decoded) = coder.decode_block(&encoded).unwrap() else {
+            panic!("expected F64");
+        };
+        assert!(
+            decoded
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(values.iter().map(|x| x.to_bits()))
+        );
+
+        let coder = DecimalFloat::new(DataType::F32).unwrap();
+        let encoded = coder
+            .encode_block(&ColumnData::F32(singles.clone()))
+            .unwrap();
+        let ColumnData::F32(decoded) = coder.decode_block(&encoded).unwrap() else {
+            panic!("expected F32");
+        };
+        assert!(
+            decoded
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(singles.iter().map(|x| x.to_bits()))
+        );
         Ok(())
     });
 }

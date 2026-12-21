@@ -46,6 +46,14 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- `decimal_float`, a coder for floats that come from decimal text. It stores their
+  digits as integers and compresses those with `pcodec`. It recognises a fixed number
+  of decimal places (`%.3f`) and a fixed number of significant digits (`%g`, the
+  default of C++ streams), and falls back to `pcodec` for anything else. The idea is
+  that of ALP, with an exact division instead of a multiplication. It is now the
+  default for float columns and a candidate for the optimizer. Reading is as fast as
+  with `pcodec`; writing a float column takes 1.2 to 2.3 times as long, and more in
+  stripes of about 1,000 rows. Older builds cannot read files that use it.
 - `PhysicalColumnStats::lower_bound`, `upper_bound`, `exact_min` and `exact_max`
   return a statistic only when it really bounds the data; `min` and `max` leave
   out NaN and infinity and shorten long strings. `has_non_finite` reports the

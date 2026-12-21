@@ -325,7 +325,7 @@ registers every coder in this crate:
 ```
 delta        leb128        rle          deltamin     bitpack_fixed {width: u32}
 bitpack_auto zstd {level}  lz4          pcodec {level}
-gorilla      elias_fano    delta_of_delta
+gorilla      elias_fano    delta_of_delta  decimal_float
 ```
 
 Factories auto-specialize from the column's physical type — writing
@@ -530,6 +530,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `zstd` | block | `Bytes` | `Bytes` | `level: i32` (default 3) | general-purpose compressor |
 | `lz4` | block | `Bytes` | `Bytes` | — | faster than zstd, lower ratio |
 | `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
+| `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
 | `elias_fano` | block | `U32 / U64` | `Bytes` | — | strictly-increasing sequences only |
 
@@ -538,7 +539,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 - **Timestamps, monotone IDs**: `delta → leb128 → zstd` or `delta → pcodec`.
 - **Uniformly sampled timestamps**: `delta_of_delta → leb128 → zstd` — collapses to almost nothing.
 - **Measurements with tight range around non-zero center**: `deltamin → bitpack_auto → zstd`.
-- **Floats / time-series metrics**: `gorilla → zstd` or `pcodec`.
+- **Floats**: `decimal_float`. Averages and other repeating values with many digits: dict-encode.
 - **Low-cardinality strings/enums**: dict-encode (`LogicalType::Dictionary { inner: Utf8 }`) then `bitpack_auto → zstd` on the indices.
 - **Low-cardinality integers**: `rle → leb128 → zstd` or `bitpack_auto → zstd`.
 - **Inverted-index postings (sorted unique)**: `elias_fano`.

@@ -288,6 +288,7 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
             vec![
                 LeafCandidate::new("f32:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
                 LeafCandidate::new("f32:pcodec", vec![CoderSpec::new("pcodec")]),
+                LeafCandidate::new("f32:decimal_float", vec![CoderSpec::new("decimal_float")]),
             ]
         }
 
@@ -295,6 +296,7 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
             vec![
                 LeafCandidate::new("f64:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
                 LeafCandidate::new("f64:pcodec", vec![CoderSpec::new("pcodec")]),
+                LeafCandidate::new("f64:decimal_float", vec![CoderSpec::new("decimal_float")]),
             ]
         }
 

@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use super::coder::{DataType, StageCoder};
 use super::error::{HeliumError, Result};
 use crate::coders::{
-    BitpackAuto, BitpackFixed, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4,
-    Pcodec, Rle, Snappy, Zstd,
+    BitpackAuto, BitpackFixed, DecimalFloat, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor,
+    Leb128, Lz4, Pcodec, Rle, Snappy, Zstd,
 };
 
 /// Declarative description of one coder in a pipeline — the unit that gets
@@ -180,6 +180,9 @@ impl CoderRegistry {
         r.register("pcodec", |spec, input_type| {
             let level = spec.get_usize_optional("level")?;
             Ok(StageCoder::Block(Box::new(Pcodec::new(input_type, level)?)))
+        });
+        r.register("decimal_float", |_spec, input_type| {
+            Ok(StageCoder::Block(Box::new(DecimalFloat::new(input_type)?)))
         });
         r.register("gorilla", |_spec, input_type| {
             Ok(StageCoder::NonBlock(Box::new(GorillaXor::new(input_type)?)))
