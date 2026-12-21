@@ -18,6 +18,8 @@ use crate::core::coder::ColumnData;
 use crate::core::error::{HeliumError, Result};
 use crate::core::schema::{LogicalColumn, LogicalType};
 
+use super::schema::allows_nulls;
+
 /// Like [`to_arrow_array`], but returns an array of type `target`, which may have
 /// plain types where `lt` has dictionaries. See [`super::decode_dictionaries`].
 pub fn to_arrow_array_as(
@@ -644,7 +646,11 @@ fn to_arrow_list(
         .collect::<Result<_>>()?;
 
     let inner_arr = to_arrow_array(values, inner_lt)?;
-    let arrow_inner_field = Arc::new(Field::new("item", inner_arr.data_type().clone(), true));
+    let arrow_inner_field = Arc::new(Field::new(
+        "item",
+        inner_arr.data_type().clone(),
+        allows_nulls(inner_lt),
+    ));
     let offset_buf = OffsetBuffer::new(ScalarBuffer::from(i32_offsets));
     let arr = ListArray::new(arrow_inner_field, offset_buf, inner_arr, None);
     Ok(Arc::new(arr))
@@ -665,9 +671,13 @@ fn to_arrow_map(
     let val_arr = to_arrow_array(values, val_lt)?;
 
     // Arrow Map is internally List<Struct<keys: K, values: V>>
-    // keys are NOT NULL, values are NULLABLE per Arrow convention
+    // with keys that are never null
     let key_field = Arc::new(Field::new("key", key_arr.data_type().clone(), false));
-    let val_field = Arc::new(Field::new("value", val_arr.data_type().clone(), true));
+    let val_field = Arc::new(Field::new(
+        "value",
+        val_arr.data_type().clone(),
+        allows_nulls(val_lt),
+    ));
     let struct_fields = Fields::from(vec![key_field.as_ref().clone(), val_field.as_ref().clone()]);
     let entries = StructArray::new(struct_fields, vec![key_arr, val_arr], None);
 
@@ -715,7 +725,7 @@ fn to_arrow_struct(
 
     for ((name, col), spec) in fields.iter().zip(spec_fields.iter()) {
         let arr = to_arrow_array(col, &spec.logical_type)?;
-        let nullable = matches!(spec.logical_type, LogicalType::Nullable { .. });
+        let nullable = allows_nulls(&spec.logical_type);
         arrow_fields.push(Field::new(name.clone(), arr.data_type().clone(), nullable));
         arrays.push(arr);
     }
@@ -756,7 +766,7 @@ fn to_arrow_union(
         let field = Arc::new(Field::new(
             v_name.clone(),
             child_arr.data_type().clone(),
-            true,
+            allows_nulls(v_lt),
         ));
         union_fields_vec.push((type_id, field));
         children.push(child_arr);

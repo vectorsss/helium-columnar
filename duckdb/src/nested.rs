@@ -128,6 +128,12 @@ fn write_list_child(
     child_lo: usize,
     count: usize,
 ) -> Result<(), BoxErr> {
+    // Arrow declares list items nullable by default. The writers below cannot handle
+    // nulls in every type yet, but they are not needed if there are none.
+    let values = match values {
+        LogicalColumn::Nullable { present, value } if present.iter().all(|&p| p) => value,
+        other => other,
+    };
     match values {
         LogicalColumn::Struct { .. } => {
             let sc = lv.struct_child(child_lo + count);

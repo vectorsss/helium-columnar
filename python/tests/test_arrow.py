@@ -332,7 +332,7 @@ def test_schema_chosen_once_fits_other_tables(tmp_path):
             "n": pa.array([-5, None, 2**62]),
             "speed": pa.array([float("inf"), -0.0, 1 / 3]),
             "cell": pa.array(["", "new", None]),
-            "list": pa.array([None, [], [-1, 2**62]]),
+            "list": pa.array([None, [], [-1, None]]),
         }),
     ]
     for i, table in enumerate(others):
@@ -461,3 +461,25 @@ def test_zstd_level_kwarg(tmp_path):
         pyhelium.write_table(path, tab, zstd_level=level)
         out = pyhelium.read_table(path)
         assert out.equals(tab), f"round-trip mismatch at zstd_level={level}"
+
+
+@pytest.mark.parametrize("optimize", [True, False])
+@pytest.mark.parametrize(
+    "item, rows",
+    [
+        (pa.int64(), [[1, None, 3], None, [], [None]]),
+        (pa.string(), [["a", None], None, [""], [None]]),
+        (pa.timestamp("ms"), [[1, None], None]),
+        (pa.struct([("a", pa.int64())]), [[{"a": 1}, None], [{"a": None}]]),
+        (pa.list_(pa.int64()), [[[1, None], None], [[]], None]),
+        (pa.field("item", pa.int64(), nullable=False), [[1, 2], None]),
+    ],
+)
+def test_nulls_inside_lists(tmp_path, item, rows, optimize):
+    lists = pa.array(rows, pa.list_(item))
+    table = pa.table({"list": lists, "struct": pa.StructArray.from_arrays([lists], ["l"])})
+    path = str(tmp_path / "lists.he")
+    pyhelium.write_table(path, table, optimize=optimize)
+    result = pyhelium.read_table(path)
+    assert result.to_pylist() == table.to_pylist()
+    assert result.schema == table.schema
