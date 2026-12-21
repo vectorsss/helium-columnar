@@ -46,7 +46,7 @@ pub fn measure_pipeline(
 /// Try a list of candidates and return `(best_label, best_coders)` for the one
 /// producing the smallest encoded byte count.
 ///
-/// Candidates that fail encoding (e.g. deltamin on negative values) are silently
+/// Candidates that fail encoding (e.g. an unknown terminal coder) are silently
 /// skipped.  Returns an error only if **all** candidates fail.
 pub fn pick_from_candidates(
     input_type: DataType,
@@ -64,8 +64,7 @@ pub fn pick_from_candidates(
                 }
             }
             Err(_) => {
-                // Skip invalid candidates (e.g. type mismatch, negative values
-                // into deltamin, etc.)
+                // Skip invalid candidates (e.g. type mismatch).
             }
         }
     }
