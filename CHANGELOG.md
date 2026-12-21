@@ -15,6 +15,14 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   again from the source. Converting an Arrow array with nulls to a type that does not
   allow them is now an error. Arrow types keep whether list items, map values and
   union variants are nullable. Imports from JSON, Avro, CSV and Parquet were correct.
+- **The DuckDB extension returned wrong values** for lists and maps after the first
+  2,048 rows of a stripe, for decimals of up to 18 digits, and for times with a time
+  zone that are not in microseconds. Lists in lists, and maps, could crash DuckDB. The
+  files themselves are correct.
+- The DuckDB extension reads nulls in every type it supports. It reported an error for
+  nullable times, decimals, dictionaries, lists, structs and maps, so it could not read
+  many files from Python. It no longer counts the nulls from the start of the stripe
+  for every chunk, which took longer the larger the stripe was.
 - Floating-point numbers of 17 digits, such as the average -125.61538461538461,
   could be read with a different last bit from JSON. Importing NDJSON changed such
   values: regenerate files imported from JSON where that matters. SQL queries that

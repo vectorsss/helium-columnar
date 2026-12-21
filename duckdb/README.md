@@ -162,8 +162,8 @@ SELECT * FROM read_he('/path/to/file.he', catalog := '/path/to/catalog') LIMIT 1
 
 The `smoke.sh` script builds `.he` fixtures and runs a real `LOAD` + query suite
 covering projection pushdown, nullable + multi-stripe correctness (values
-straddling stripe/chunk boundaries), nested `Struct` / `List` / `Map`, and
-catalog-mode reads:
+straddling stripe/chunk boundaries), nested `Struct` / `List` / `Map`, decimals,
+times, and catalog-mode reads:
 
 ```bash
 # From helium-core/
@@ -188,8 +188,7 @@ Expected output ends with `=== All smoke tests passed ===`.
 | `Primitive { F64 }` | `DOUBLE` |
 | `Utf8` | `VARCHAR` |
 | `Binary` | `BLOB` |
-| `Dictionary { Primitive { T } }` | same as `T` (dictionary expanded) |
-| `Dictionary { Utf8 }` | `VARCHAR` (dictionary expanded) |
+| `Dictionary { T }` | same as `T` (dictionary expanded) |
 | `Nullable { T }` | same as `T`, nullable |
 | `Struct { fields }` | `STRUCT(...)` |
 | `List { inner }` | `LIST(inner)` |
@@ -198,7 +197,7 @@ Expected output ends with `=== All smoke tests passed ===`.
 | `Date { Days }` | `DATE` |
 | `Date { Millis }` | `BIGINT` (ms since epoch) |
 | `Datetime { unit, tz: None }` | `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP` / `TIMESTAMP_NS` |
-| `Datetime { unit, tz: Some(_) }` | `TIMESTAMPTZ` |
+| `Datetime { unit, tz: Some(_) }` | `TIMESTAMPTZ` (microseconds; nanoseconds are rounded down) |
 
 ## Limitations
 
