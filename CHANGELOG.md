@@ -25,6 +25,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- `pco` upgraded from 1.0 to 1.1, which recognises more decimal-like floating
+  point data. On the DoNext `cell_data` set the column data shrinks 28 % (55.2 MB
+  to 39.9 MB). Builds using either
+  version read that file from the other.
 - `HeliumExec::new` takes a `FileMetadata` instead of a schema.
 - The optimizer no longer searches the zstd compression level per column (it
   used to also try level 6 on byte buffers). The zstd level is now a single
