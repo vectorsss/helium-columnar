@@ -514,10 +514,15 @@ fn translate_plain_group(group: &PqType, depth: usize) -> Result<LogicalType> {
 
 /// Write a Helium schema + columns to a Parquet file.
 ///
-/// Only flat schemas are supported: `Primitive`, `Bool`, `Utf8`, `Binary`, dictionaries of
+/// Only flat schemas are supported: `Primitive`, `Bool`, `Utf8`, `Binary`,
+/// `Decimal128`, `Date`, `Datetime`, dictionaries of
 /// these, and their `Nullable<>` wrappers. Dictionaries are written as plain columns,
 /// for which Parquet builds its own dictionaries. Nested types (Struct, List, Map, Union) return
 /// [`HeliumError::Schema`] with a message noting the limitation.
+///
+/// Parquet has no timestamps in seconds: they are written in milliseconds. It
+/// keeps whether a `Datetime` has a time zone, but not its name. Dates are
+/// written in days.
 ///
 /// # Parquet file structure
 ///
@@ -666,6 +671,18 @@ fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
         LogicalColumn::Bool(values) => LogicalColumn::Bool(take(values, indices)?),
         LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
         LogicalColumn::Binary(blobs) => LogicalColumn::Binary(take(blobs, indices)?),
+        LogicalColumn::Decimal128 { values } => LogicalColumn::Decimal128 {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Date32 { values } => LogicalColumn::Date32 {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Date64 { values } => LogicalColumn::Date64 {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Datetime { values } => LogicalColumn::Datetime {
+            values: take(values, indices)?,
+        },
         // The caller reports the type as unsupported.
         _ => return Ok(Cow::Borrowed(lc)),
     }))
@@ -710,6 +727,13 @@ fn write_parquet_column(
                 .map(|_| ())
                 .map_err(|e| HeliumError::Format(format!("Parquet Binary write error: {e}")))
         }
+        // ── Decimals, dates and times (required) ─────────────────────────
+        (
+            LogicalType::Decimal128 { .. }
+            | LogicalType::Date { .. }
+            | LogicalType::Datetime { .. },
+            _,
+        ) => write_semantic(col, lt, lc, None, col_name),
         // ── recursive Nullable: dispatch by inner type ───────────────────────────
         // This is the path real callers hit: HeliumReader returns the recursive LogicalColumn::Nullable
         // for the recursive LogicalType::Nullable, so write_parquet from a HeliumReader → CLI flow
@@ -751,11 +775,17 @@ fn write_parquet_column(
                             ))
                         })
                 }
+                (
+                    LogicalType::Decimal128 { .. }
+                    | LogicalType::Date { .. }
+                    | LogicalType::Datetime { .. },
+                    _,
+                ) => write_semantic(col, inner, value, Some(&def_levels), col_name),
                 (other_inner, _) => Err(HeliumError::Schema {
                     column: col_name.to_string(),
                     reason: format!(
                         "parquet writer does not yet support Nullable<{:?}> types \
-                         (only Primitive / Bool / Utf8 / Binary inner)",
+                         (only flat inner types)",
                         other_inner
                     ),
                 }),
@@ -766,6 +796,76 @@ fn write_parquet_column(
             column: col_name.to_string(),
             reason: format!("parquet writer does not yet support {:?} types", lt),
         }),
+    }
+}
+
+/// Write a decimal, date or time as the type that [`parquet_semantic_field`]
+/// declares for it.
+fn write_semantic(
+    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
+    lt: &LogicalType,
+    lc: &crate::LogicalColumn,
+    def_levels: Option<&[i16]>,
+    col_name: &str,
+) -> Result<()> {
+    use crate::LogicalColumn;
+    use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType, Int32Type, Int64Type};
+
+    let written = match (lt, lc) {
+        (LogicalType::Decimal128 { .. }, LogicalColumn::Decimal128 { values }) => {
+            let data: Vec<FixedLenByteArray> = values
+                .iter()
+                .map(|v| v.to_be_bytes().to_vec().into())
+                .collect();
+            col.typed::<FixedLenByteArrayType>()
+                .write_batch(&data, def_levels, None)
+        }
+        (LogicalType::Date { .. }, LogicalColumn::Date32 { values }) => col
+            .typed::<Int32Type>()
+            .write_batch(values, def_levels, None),
+        (LogicalType::Date { .. }, LogicalColumn::Date64 { values }) => {
+            let days = values
+                .iter()
+                .map(|ms| i32::try_from(ms.div_euclid(86_400_000)))
+                .collect::<std::result::Result<Vec<i32>, _>>()
+                .map_err(|_| out_of_range(col_name, "a date"))?;
+            col.typed::<Int32Type>()
+                .write_batch(&days, def_levels, None)
+        }
+        (
+            LogicalType::Datetime {
+                unit: TimeUnit::Seconds,
+                ..
+            },
+            LogicalColumn::Datetime { values },
+        ) => {
+            let millis = values
+                .iter()
+                .map(|s| s.checked_mul(1_000))
+                .collect::<Option<Vec<i64>>>()
+                .ok_or_else(|| out_of_range(col_name, "a time in milliseconds"))?;
+            col.typed::<Int64Type>()
+                .write_batch(&millis, def_levels, None)
+        }
+        (LogicalType::Datetime { .. }, LogicalColumn::Datetime { values }) => col
+            .typed::<Int64Type>()
+            .write_batch(values, def_levels, None),
+        _ => {
+            return Err(HeliumError::Schema {
+                column: col_name.to_string(),
+                reason: format!("data does not match type {lt:?}"),
+            });
+        }
+    };
+    written
+        .map(|_| ())
+        .map_err(|e| HeliumError::Format(format!("Parquet write error for {lt:?}: {e}")))
+}
+
+fn out_of_range(col_name: &str, what: &str) -> HeliumError {
+    HeliumError::Schema {
+        column: col_name.to_string(),
+        reason: format!("a value is too large for {what} in Parquet"),
     }
 }
 
@@ -948,6 +1048,19 @@ fn helium_logical_type_to_parquet_field(
                 })?;
             Ok(Arc::new(field))
         }
+        LogicalType::Decimal128 { .. }
+        | LogicalType::Date { .. }
+        | LogicalType::Datetime { .. } => parquet_semantic_field(name, lt, Repetition::REQUIRED),
+        LogicalType::Nullable { inner }
+            if matches!(
+                inner.as_ref(),
+                LogicalType::Decimal128 { .. }
+                    | LogicalType::Date { .. }
+                    | LogicalType::Datetime { .. }
+            ) =>
+        {
+            parquet_semantic_field(name, inner, Repetition::OPTIONAL)
+        }
         // Any other Nullable<nested> is unsupported.
         LogicalType::Nullable { inner } => Err(HeliumError::Schema {
             column: name.to_string(),
@@ -962,6 +1075,53 @@ fn helium_logical_type_to_parquet_field(
             reason: format!("parquet writer does not yet support {:?} types", other),
         }),
     }
+}
+
+/// The Parquet field for a decimal, date or time.
+fn parquet_semantic_field(
+    name: &str,
+    lt: &LogicalType,
+    repetition: parquet::basic::Repetition,
+) -> Result<std::sync::Arc<PqType>> {
+    use parquet::basic::TimeUnit as PqTimeUnit;
+
+    let builder = match lt {
+        LogicalType::Decimal128 { precision, scale } => {
+            PqType::primitive_type_builder(name, PqPhysical::FIXED_LEN_BYTE_ARRAY)
+                .with_length(16)
+                .with_precision(i32::from(*precision))
+                .with_scale(i32::from(*scale))
+                .with_logical_type(Some(PqLogical::Decimal {
+                    precision: i32::from(*precision),
+                    scale: i32::from(*scale),
+                }))
+        }
+        LogicalType::Date { .. } => PqType::primitive_type_builder(name, PqPhysical::INT32)
+            .with_logical_type(Some(PqLogical::Date)),
+        LogicalType::Datetime { unit, timezone } => {
+            PqType::primitive_type_builder(name, PqPhysical::INT64).with_logical_type(Some(
+                PqLogical::Timestamp {
+                    is_adjusted_to_u_t_c: timezone.is_some(),
+                    unit: match unit {
+                        TimeUnit::Seconds | TimeUnit::Millis => PqTimeUnit::MILLIS,
+                        TimeUnit::Micros => PqTimeUnit::MICROS,
+                        TimeUnit::Nanos => PqTimeUnit::NANOS,
+                    },
+                },
+            ))
+        }
+        other => {
+            return Err(HeliumError::Schema {
+                column: name.to_string(),
+                reason: format!("{other:?} is not a decimal, date or time"),
+            });
+        }
+    };
+    builder
+        .with_repetition(repetition)
+        .build()
+        .map(std::sync::Arc::new)
+        .map_err(|e| HeliumError::Format(format!("Parquet field build error for {lt:?}: {e}")))
 }
 
 fn parquet_bool_field(

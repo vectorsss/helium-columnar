@@ -8,6 +8,16 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- **Exporting to CSV and JSON wrote wrong times and decimals.** Every time was treated
+  as milliseconds, so that microseconds of 2024 became the year 56302, and decimals lost
+  their point: 12.34 became `1234`. The `.he` files are correct: export them again.
+- Importing times and decimals from CSV and JSON with `--schema` follows the unit and
+  scale of the column. `12.3` in a column with two decimal places was read as 1.23, and
+  times were always read as milliseconds. A value with more digits than the column can
+  hold is now an error. Nullable times and decimals can be imported, also from Parquet,
+  and so can Parquet decimals.
+- Exporting decimals to Avro failed.
+- Parquet export supports decimals, dates and times, which it rejected.
 - The feature `schema-json` did not compile without `schema-csv`.
 - **Avro export changed `U8` columns to booleans**, so that 5 became `true`. They are
   now exported as `int`.

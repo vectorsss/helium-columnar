@@ -42,7 +42,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use helium::optimizer::reshape_to_schema_type;
-use helium::{ColumnData, DataType, LogicalColumn, LogicalType, Schema};
+use helium::{ColumnData, DataType, LogicalColumn, LogicalType, Schema, TimeUnit};
 
 /// A loaded dataset: column name, logical type, and data.
 pub type LoadedData = Vec<(String, LogicalType, LogicalColumn)>;
@@ -1207,7 +1207,17 @@ fn parquet_field_to_string(f: &parquet::record::Field) -> String {
         Field::ULong(x) => x.to_string(),
         Field::Float(x) => x.to_string(),
         Field::Double(x) => x.to_string(),
-        Field::Decimal(d) => format!("{:?}", d),
+        Field::Decimal(d) => {
+            // The stored integer, big-endian two's complement.
+            let negative = d.data().first().is_some_and(|b| b & 0x80 != 0);
+            let unscaled = d
+                .data()
+                .iter()
+                .fold(if negative { -1i128 } else { 0 }, |n, &b| {
+                    (n << 8) | i128::from(b)
+                });
+            format!("{unscaled}e-{}", d.scale())
+        }
         Field::Str(s) => s.clone(),
         // Defensive fallback: Binary columns are handled via the typed
         // ColumnAccum::Bytes path and should not reach here for correct schemas.
@@ -1232,7 +1242,8 @@ fn parquet_field_to_string(f: &parquet::record::Field) -> String {
 /// - `Utf8`
 /// - `Binary`
 /// - `Bool`
-/// - `Nullable { inner: Primitive | Bool | Utf8 | Binary }`
+/// - `Decimal128`, `Date`, `Datetime`
+/// - `Dictionary` and `Nullable` of these
 ///
 /// Other types return an error with a clear message.
 pub fn strings_to_logical_column(
@@ -1251,39 +1262,6 @@ pub fn strings_to_logical_column(
             Ok(LogicalColumn::Binary(blobs))
         }
         LogicalType::Nullable { inner } => match inner.as_ref() {
-            LogicalType::Primitive { data_type } => {
-                let (present, non_null_strs) = split_nullable(values, nulls);
-                let cd = parse_primitive_vec(&non_null_strs, *data_type)?;
-                Ok(LogicalColumn::Nullable {
-                    present,
-                    value: Box::new(LogicalColumn::Primitive(cd)),
-                })
-            }
-            LogicalType::Bool => {
-                let (present, non_null_strs) = split_nullable(values, nulls);
-                Ok(LogicalColumn::Nullable {
-                    present,
-                    value: Box::new(parse_bools(&non_null_strs)?),
-                })
-            }
-            LogicalType::Utf8 => {
-                let (present, non_null_strs) = split_nullable(values, nulls);
-                Ok(LogicalColumn::Nullable {
-                    present,
-                    value: Box::new(LogicalColumn::Utf8(non_null_strs)),
-                })
-            }
-            LogicalType::Binary => {
-                let (present, non_null_strs) = split_nullable(values, nulls);
-                let blobs: Vec<Vec<u8>> = non_null_strs
-                    .iter()
-                    .map(|s| s.as_bytes().to_vec())
-                    .collect();
-                Ok(LogicalColumn::Nullable {
-                    present,
-                    value: Box::new(LogicalColumn::Binary(blobs)),
-                })
-            }
             // Nullable<Dictionary<T>>: the optimizer can promote the inner of a
             // nullable column. Load as Nullable<T> (T = the dict's inner), then
             // dict-encode the inner via reshape.
@@ -1294,11 +1272,13 @@ pub fn strings_to_logical_column(
                 let plain = strings_to_logical_column(values, &nullable_plain, nulls)?;
                 Ok(reshape_to_schema_type(plain, lt)?)
             }
-            inner => bail!(
-                "unsupported nullable inner type for data loading: {:?} \
-                 (only Primitive / Bool / Utf8 / Binary are supported for flat-file loading)",
-                inner
-            ),
+            inner => {
+                let (present, non_null_strs) = split_nullable(values, nulls);
+                Ok(LogicalColumn::Nullable {
+                    present,
+                    value: Box::new(strings_to_logical_column(&non_null_strs, inner, nulls)?),
+                })
+            }
         },
         // Structured types are not supported by the flat loader.
         LogicalType::Struct { .. }
@@ -1317,13 +1297,15 @@ pub fn strings_to_logical_column(
         }
         // Semantic types: parse from string representation.
         LogicalType::Bool => parse_bools(values),
-        LogicalType::Decimal128 { .. } => {
+        LogicalType::Decimal128 { scale, .. } => {
             let v: Vec<i128> = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    parse_decimal128_str(s).ok_or_else(|| {
-                        anyhow::anyhow!("row {i}: cannot parse {:?} as Decimal128", s)
+                    parse_decimal128_str(s, *scale).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "row {i}: cannot parse {s:?} as a decimal with scale {scale}"
+                        )
                     })
                 })
                 .collect::<anyhow::Result<_>>()?;
@@ -1357,15 +1339,17 @@ pub fn strings_to_logical_column(
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Date64 { values: v })
         }
-        LogicalType::Datetime { .. } => {
+        LogicalType::Datetime { unit, .. } => {
             let v: Vec<i64> = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
                     s.parse::<i64>()
                         .ok()
-                        .or_else(|| parse_datetime_millis(s))
-                        .ok_or_else(|| anyhow::anyhow!("row {i}: cannot parse {:?} as Datetime", s))
+                        .or_else(|| parse_datetime(s, *unit))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("row {i}: cannot parse {s:?} as Datetime ({unit:?})")
+                        })
                 })
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Datetime { values: v })
@@ -1500,30 +1484,34 @@ fn column_data_bytes(cd: &ColumnData) -> usize {
 // Semantic type parse helpers (Decimal128, Date, Datetime)
 // ---------------------------------------------------------------------------
 
-/// Parse a fixed-point decimal string (e.g. `"12.345"`, `"-0.01"`, `"42"`)
-/// as an `i128` **unscaled integer**.  Returns `None` if parsing fails.
+/// Parse a decimal number (`"12.345"`, `"-0.01"`, `"42"`, `"1e-7"`) as the
+/// integer that a decimal with `scale` fractional digits stores for it.
 ///
-/// For now we treat the stored value as a raw integer and accept plain `i128`
-/// string representations only.  CSV round-trip restores the human-readable
-/// form via `format_decimal128`.
-fn parse_decimal128_str(s: &str) -> Option<i128> {
-    s.trim().parse::<i128>().ok().or_else(|| {
-        // Allow "12.345" style: strip the decimal point and parse.
-        // This is a best-effort loader; callers that need precise scale
-        // should use the Parquet or Avro path.
-        let s = s.trim();
-        let neg = s.starts_with('-');
-        let abs = s.trim_start_matches('-');
-        if let Some(dot_pos) = abs.find('.') {
-            let int_part = &abs[..dot_pos];
-            let frac_part = &abs[dot_pos + 1..];
-            let combined = format!("{int_part}{frac_part}");
-            let n: i128 = combined.parse().ok()?;
-            Some(if neg { -n } else { n })
-        } else {
-            None
-        }
-    })
+/// `None` if the text is not a number, does not fit, or has more fractional
+/// digits than `scale` that are not zero.
+fn parse_decimal128_str(s: &str, scale: u8) -> Option<i128> {
+    let s = s.trim();
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unscaled: i128 = format!("{int}{frac}").parse().ok()?;
+    if unscaled == 0 {
+        return Some(0);
+    }
+    let shift = i32::from(scale)
+        .checked_add(exponent)?
+        .checked_sub(i32::try_from(frac.len()).ok()?)?;
+    let factor = 10i128.checked_pow(shift.unsigned_abs())?;
+    if shift >= 0 {
+        unscaled.checked_mul(factor)
+    } else {
+        (unscaled % factor == 0).then_some(unscaled / factor)
+    }
 }
 
 /// Parse a date string (ISO 8601 `YYYY-MM-DD`) as days since Unix epoch (i32).
@@ -1544,65 +1532,113 @@ fn parse_date_millis(s: &str) -> Option<i64> {
         .or_else(|| date_string_to_days(s.trim()).map(|d| d * 86_400_000))
 }
 
-/// Parse a datetime string (ISO 8601 `YYYY-MM-DDTHH:MM:SSZ` or similar) as
-/// milliseconds since Unix epoch.  Also accepts plain `i64` strings.
-fn parse_datetime_millis(s: &str) -> Option<i64> {
-    // Try the compact form emitted by format_datetime: YYYY-MM-DDTHH:MM:SSZ
-    // or YYYY-MM-DDTHH:MM:SS.mmmZ.
-    let s = s.trim();
-    if s.len() < 20 {
+/// Parse a UTC datetime (ISO 8601 `YYYY-MM-DDTHH:MM:SS`, optionally with a
+/// fraction and `Z`) as a count of `unit`s since the Unix epoch.
+///
+/// `None` if the text has another form, does not fit, or has fractional digits
+/// that `unit` cannot hold.
+fn parse_datetime(s: &str, unit: TimeUnit) -> Option<i64> {
+    let digits = match unit {
+        TimeUnit::Seconds => 0,
+        TimeUnit::Millis => 3,
+        TimeUnit::Micros => 6,
+        TimeUnit::Nanos => 9,
+    };
+    let (date, time) = s.trim().split_once('T')?;
+    let time = time.strip_suffix('Z').unwrap_or(time);
+    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
+    let mut parts = time.split(':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (parts.next()??, parts.next()??, parts.next()??);
+    let in_range = (0..24).contains(&hh) && (0..60).contains(&mm) && (0..=60).contains(&ss);
+    if parts.next().is_some() || !in_range {
         return None;
     }
-    let (date_part, rest) = s.split_once('T')?;
-    let days = date_string_to_days(date_part)?;
-    // Strip trailing 'Z'
-    let rest = rest.strip_suffix('Z').unwrap_or(rest);
-    // Parse HH:MM:SS or HH:MM:SS.mmm
-    let (time_part, ms_part) = if let Some((t, m)) = rest.split_once('.') {
-        (t, m)
-    } else {
-        (rest, "")
-    };
-    let parts: Vec<&str> = time_part.splitn(3, ':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let hh: i64 = parts[0].parse().ok()?;
-    let mm: i64 = parts[1].parse().ok()?;
-    let ss: i64 = parts[2].parse().ok()?;
-    let ms: i64 = if ms_part.is_empty() {
-        0
-    } else {
-        // Treat up to 3 digits as milliseconds, padding or truncating as needed.
-        let padded = format!("{ms_part:0<3}");
-        padded[..3].parse().ok()?
-    };
-    let total_ms = days * 86_400_000 + hh * 3_600_000 + mm * 60_000 + ss * 1_000 + ms;
-    Some(total_ms)
+    let seconds = i128::from(date_string_to_days(date)? * 86_400 + hh * 3600 + mm * 60 + ss);
+    let fraction = parse_decimal128_str(&format!("0.{fraction}"), digits)?;
+    // In i128, because the seconds of the earliest nanosecond time do not fit.
+    i64::try_from(seconds * 10i128.pow(u32::from(digits)) + fraction).ok()
 }
 
 /// Convert an ISO 8601 `YYYY-MM-DD` date string to days since Unix epoch.
 /// Uses the proleptic Gregorian calendar (inverse of `days_to_date_string`).
 fn date_string_to_days(s: &str) -> Option<i64> {
-    // Expect exactly "YYYY-MM-DD" (10 chars).
-    if s.len() < 10 {
+    // From the right, because a year before 0 starts with a minus sign.
+    let mut parts = s.rsplitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (day, month, year) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1..=31).contains(&day)
+        || !(1..=12).contains(&month)
+        || !(-1_000_000..=1_000_000).contains(&year)
+    {
         return None;
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    // Convert civil date to Julian Day Number (Richards' algorithm, reversed).
-    // jdn = d + (153*m + 2)/5 + 365*y + y/4 - y/100 + y/400 - 32045
-    let a = (14 - month) / 12;
-    let y = year + 4800 - a;
-    let m = month + 12 * a - 3;
-    let jdn = day + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045;
-    Some(jdn - 2_440_588)
+    // Days since 0000-03-01, with the leap day at the end of each year.
+    let y = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let leap_days = y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400);
+    Some(365 * y + leap_days + day_of_year - 719_468)
 }
 
 // ---------------------------------------------------------------------------
 // Unit tests for json_values_to_logical_column
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn decimals_are_read_at_their_scale() {
+        for (text, scale, want) in [
+            ("12.34", 2, Some(1234)),
+            ("12.3", 2, Some(1230)),
+            ("12", 2, Some(1200)),
+            ("-0.05", 2, Some(-5)),
+            ("-.5", 1, Some(-5)),
+            ("1e-7", 8, Some(10)),
+            ("1.5E3", 0, Some(1500)),
+            ("1.230", 2, Some(123)),
+            ("1.234", 2, None),
+            ("1.-2", 2, None),
+            ("", 2, None),
+            ("abc", 2, None),
+            ("1e99", 2, None),
+        ] {
+            assert_eq!(parse_decimal128_str(text, scale), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn datetimes_are_read_in_their_unit() {
+        let day = 1_714_521_600;
+        for (text, unit, want) in [
+            ("2024-05-01T00:00:00Z", TimeUnit::Seconds, Some(day)),
+            (
+                "2024-05-01T00:00:00",
+                TimeUnit::Micros,
+                Some(day * 1_000_000),
+            ),
+            (
+                "2024-05-01T00:00:00.5Z",
+                TimeUnit::Millis,
+                Some(day * 1_000 + 500),
+            ),
+            ("1969-12-31T23:59:59.999999Z", TimeUnit::Micros, Some(-1)),
+            (
+                "1677-09-21T00:12:43.145224192Z",
+                TimeUnit::Nanos,
+                Some(i64::MIN),
+            ),
+            ("2024-05-01T00:00:00.0001Z", TimeUnit::Millis, None),
+            ("2024-05-01T00:00:00+02:00", TimeUnit::Millis, None),
+            ("2024-05-01T25:00:00Z", TimeUnit::Millis, None),
+            ("9999-01-01T00:00:00Z", TimeUnit::Nanos, None),
+            ("2024-13-01T00:00:00Z", TimeUnit::Millis, None),
+            ("日期日期日期日期T00:00:00Z", TimeUnit::Millis, None),
+        ] {
+            assert_eq!(parse_datetime(text, unit), want, "{text:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod nested_json_loader_tests {

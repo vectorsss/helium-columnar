@@ -5,7 +5,7 @@
 //! Counting those from the start for every row makes an export quadratic in the
 //! row count, so the counts are precomputed here once per block of rows.
 
-use crate::LogicalColumn;
+use crate::{DateUnit, HeliumError, LogicalColumn, LogicalType, Result};
 
 /// Rows per precomputed count. A lookup scans at most this many flags, and the
 /// index costs one `usize` per block (one bit per row on 64-bit targets).
@@ -98,11 +98,14 @@ enum Index<'a> {
     Tags(TagIndex<'a>),
 }
 
-/// A [`LogicalColumn`] with precomputed counts for every nested `Nullable` and
+/// A [`LogicalColumn`] and its type, with precomputed counts for every nested `Nullable` and
 /// `Union`.
 pub(super) struct RowView<'a> {
     /// The wrapped column.
     pub(super) col: &'a LogicalColumn,
+    /// Its type, which has what the values alone do not tell: the unit of a
+    /// time and the scale of a decimal.
+    pub(super) lt: &'a LogicalType,
     index: Index<'a>,
     /// Views of the nested columns, in declaration order. `Map` has the keys
     /// first, then the values.
@@ -110,40 +113,97 @@ pub(super) struct RowView<'a> {
 }
 
 impl<'a> RowView<'a> {
-    pub(super) fn new(col: &'a LogicalColumn) -> Self {
-        let (index, children) = match col {
-            LogicalColumn::Nullable { present, value } => (
-                Index::Presence(PresenceIndex::new(present)),
-                vec![Self::new(value)],
-            ),
-            LogicalColumn::Union { tags, variants } => (
-                Index::Tags(TagIndex::new(tags, variants.len())),
-                variants.iter().map(|(_, c)| Self::new(c)).collect(),
-            ),
-            LogicalColumn::Struct { fields } => (
-                Index::None,
-                fields.iter().map(|(_, c)| Self::new(c)).collect(),
-            ),
-            LogicalColumn::List { values, .. } => (Index::None, vec![Self::new(values)]),
-            LogicalColumn::Map { keys, values, .. } => {
-                (Index::None, vec![Self::new(keys), Self::new(values)])
-            }
-            LogicalColumn::Dictionary { dictionary, .. } => {
-                (Index::None, vec![Self::new(dictionary)])
-            }
-            LogicalColumn::Primitive(_)
-            | LogicalColumn::Utf8(_)
-            | LogicalColumn::Binary(_)
-            | LogicalColumn::Bool(_)
-            | LogicalColumn::Decimal128 { .. }
-            | LogicalColumn::Date32 { .. }
-            | LogicalColumn::Date64 { .. }
-            | LogicalColumn::Datetime { .. } => (Index::None, Vec::new()),
+    /// Fails if the data of `col` does not have the shape of `lt`.
+    pub(super) fn new(col: &'a LogicalColumn, lt: &'a LogicalType) -> Result<Self> {
+        let mismatch = || {
+            HeliumError::Format(format!(
+                "cannot export column: its data does not match type {lt:?}"
+            ))
         };
-        Self {
+        let (index, children) = match (col, lt) {
+            (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner }) => (
+                Index::Presence(PresenceIndex::new(present)),
+                vec![Self::new(value, inner)?],
+            ),
+            (LogicalColumn::Union { tags, variants }, LogicalType::Union { variants: types })
+                if variants.len() == types.len() =>
+            {
+                (
+                    Index::Tags(TagIndex::new(tags, variants.len())),
+                    variants
+                        .iter()
+                        .zip(types)
+                        .map(|((_, c), (_, t))| Self::new(c, t))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            (LogicalColumn::Struct { fields }, LogicalType::Struct { fields: types })
+                if fields.len() == types.len() =>
+            {
+                (
+                    Index::None,
+                    fields
+                        .iter()
+                        .zip(types)
+                        .map(|((_, c), t)| Self::new(c, &t.logical_type))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            (LogicalColumn::List { values, .. }, LogicalType::List { inner }) => {
+                (Index::None, vec![Self::new(values, inner)?])
+            }
+            (LogicalColumn::Map { keys, values, .. }, LogicalType::Map { key, value }) => (
+                Index::None,
+                vec![Self::new(keys, key)?, Self::new(values, value)?],
+            ),
+            (LogicalColumn::Dictionary { dictionary, .. }, LogicalType::Dictionary { inner }) => {
+                (Index::None, vec![Self::new(dictionary, inner)?])
+            }
+            (LogicalColumn::Primitive(_), LogicalType::Primitive { .. })
+            | (LogicalColumn::Utf8(_), LogicalType::Utf8)
+            | (LogicalColumn::Binary(_), LogicalType::Binary)
+            | (LogicalColumn::Bool(_), LogicalType::Bool)
+            | (LogicalColumn::Decimal128 { .. }, LogicalType::Decimal128 { .. })
+            | (
+                LogicalColumn::Date32 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Days,
+                },
+            )
+            | (
+                LogicalColumn::Date64 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Millis,
+                },
+            )
+            | (LogicalColumn::Datetime { .. }, LogicalType::Datetime { .. }) => {
+                (Index::None, Vec::new())
+            }
+            _ => return Err(mismatch()),
+        };
+        Ok(Self {
             col,
+            lt,
             index,
             children,
+        })
+    }
+
+    /// The text of a decimal, date or time, for CSV and JSON; `None` for other
+    /// types and rows out of range.
+    #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+    pub(super) fn text(&self, row: usize) -> Option<String> {
+        use super::text::{format_date32, format_date64, format_datetime, format_decimal128};
+        match (self.col, self.lt) {
+            (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { scale, .. }) => {
+                values.get(row).map(|&v| format_decimal128(v, *scale))
+            }
+            (LogicalColumn::Date32 { values }, _) => values.get(row).map(|&v| format_date32(v)),
+            (LogicalColumn::Date64 { values }, _) => values.get(row).map(|&v| format_date64(v)),
+            (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, .. }) => {
+                values.get(row).map(|&v| format_datetime(v, *unit))
+            }
+            _ => None,
         }
     }
 

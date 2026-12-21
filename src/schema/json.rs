@@ -478,6 +478,9 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | `Primitive(float)` | JSON number (NaN → `null`) |
 /// | `Utf8` | JSON string |
 /// | `Binary` | JSON string (lowercase hex) |
+/// | `Decimal128` | JSON string with all the fractional digits of its scale |
+/// | `Date` | JSON string, `YYYY-MM-DD` |
+/// | `Datetime` | JSON string, `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the column's unit when there are any |
 /// | `Nullable<T>` | `null` or T's form |
 /// | `Struct` | JSON object |
 /// | `List<T>` | JSON array |
@@ -497,7 +500,7 @@ pub fn write_json<W: std::io::Write>(
     use std::io::Write as IoWrite;
 
     // Resolve columns in schema order.
-    let cols: Vec<(&str, &crate::LogicalColumn)> = schema
+    let cols: Vec<(&str, &crate::LogicalColumn, &LogicalType)> = schema
         .columns
         .iter()
         .map(|spec| {
@@ -505,7 +508,7 @@ pub fn write_json<W: std::io::Write>(
                 column: spec.name.clone(),
                 reason: "column present in schema but missing from data map".into(),
             })?;
-            Ok((spec.name.as_str(), lc))
+            Ok((spec.name.as_str(), lc, &spec.logical_type))
         })
         .collect::<crate::Result<_>>()?;
 
@@ -514,7 +517,7 @@ pub fn write_json<W: std::io::Write>(
     }
 
     let row_count = cols[0].1.row_count();
-    for (name, lc) in &cols {
+    for (name, lc, _) in &cols {
         if lc.row_count() != row_count {
             return Err(HeliumError::Schema {
                 column: (*name).to_string(),
@@ -528,8 +531,8 @@ pub fn write_json<W: std::io::Write>(
 
     let views: Vec<(&str, RowView<'_>)> = cols
         .iter()
-        .map(|(name, lc)| (*name, RowView::new(lc)))
-        .collect();
+        .map(|(name, lc, lt)| Ok((*name, RowView::new(lc, lt)?)))
+        .collect::<crate::Result<_>>()?;
     for row in 0..row_count {
         let mut obj = serde_json::Map::new();
         for (name, view) in &views {
@@ -608,18 +611,10 @@ fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<se
         }
         LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
         // Semantic types — the same text as in CSV.
-        LogicalColumn::Decimal128 { values } => values
-            .get(row)
-            .map(|&v| Value::String(crate::schema::text::format_decimal128(v, 0))),
-        LogicalColumn::Date32 { values } => values
-            .get(row)
-            .map(|&v| Value::String(crate::schema::text::format_date32(v))),
-        LogicalColumn::Date64 { values } => values
-            .get(row)
-            .map(|&v| Value::String(crate::schema::text::format_date64(v))),
-        LogicalColumn::Datetime { values } => values
-            .get(row)
-            .map(|&v| Value::String(crate::schema::text::format_datetime(v))),
+        LogicalColumn::Decimal128 { .. }
+        | LogicalColumn::Date32 { .. }
+        | LogicalColumn::Date64 { .. }
+        | LogicalColumn::Datetime { .. } => view.text(row).map(Value::String),
     }
 }
 

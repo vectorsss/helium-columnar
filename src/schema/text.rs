@@ -1,5 +1,7 @@
 //! Decimals, dates and times as text, for CSV and JSON.
 
+use crate::TimeUnit;
+
 /// Render an `i128` decimal value as a fixed-point string.
 ///
 /// `scale` is the number of fractional digits.  If `scale == 0`, renders as an
@@ -36,24 +38,26 @@ pub(crate) fn format_date64(millis: i64) -> String {
     days_to_date_string(days)
 }
 
-/// Render an `i64` millis-since-epoch as a UTC ISO 8601 timestamp string.
+/// Render an `i64` count of `unit`s since the epoch as a UTC ISO 8601 timestamp.
 ///
-/// Renders as `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DDTHH:MM:SS.mmm` when the
-/// fractional-seconds part is non-zero.  For sub-millisecond units the caller
-/// is responsible for passing the correct millisecond count.
-pub(crate) fn format_datetime(millis: i64) -> String {
-    let total_secs = millis.div_euclid(1000);
-    let ms = millis.rem_euclid(1000) as u32;
-    let days = total_secs.div_euclid(86400);
-    let time_secs = total_secs.rem_euclid(86400) as u32;
-    let hh = time_secs / 3600;
-    let mm = (time_secs % 3600) / 60;
-    let ss = time_secs % 60;
-    let date = days_to_date_string(days);
-    if ms == 0 {
+/// `YYYY-MM-DDTHH:MM:SSZ`, with all the unit's fractional digits (3, 6 or 9)
+/// after the seconds when they are not all zero.
+pub(crate) fn format_datetime(value: i64, unit: TimeUnit) -> String {
+    let (per_second, digits) = match unit {
+        TimeUnit::Seconds => (1, 0),
+        TimeUnit::Millis => (1_000, 3),
+        TimeUnit::Micros => (1_000_000, 6),
+        TimeUnit::Nanos => (1_000_000_000, 9),
+    };
+    let seconds = value.div_euclid(per_second);
+    let fraction = value.rem_euclid(per_second);
+    let date = days_to_date_string(seconds.div_euclid(86_400));
+    let time = seconds.rem_euclid(86_400);
+    let (hh, mm, ss) = (time / 3600, time % 3600 / 60, time % 60);
+    if fraction == 0 {
         format!("{date}T{hh:02}:{mm:02}:{ss:02}Z")
     } else {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{ms:03}Z")
+        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}Z")
     }
 }
 
@@ -61,16 +65,64 @@ pub(crate) fn format_datetime(millis: i64) -> String {
 /// an ISO 8601 `YYYY-MM-DD` string.  Handles negative days (dates before
 /// 1970).
 fn days_to_date_string(days: i64) -> String {
-    // Algorithm: Julian Day Number → civil date.
-    // The Julian Day Number for 1970-01-01 is 2440588.
-    let jdn = days + 2_440_588;
-    // Richards' algorithm (from Wikipedia "Julian day"):
-    let f = jdn + 1401 + (((4 * jdn + 274_277) / 146_097) * 3) / 4 - 38;
-    let e = 4 * f + 3;
-    let g = (e % 1461) / 4;
-    let h = 5 * g + 2;
-    let day = (h % 153) / 5 + 1;
-    let month = (h / 153 + 2) % 12 + 1;
-    let year = e / 1461 - 4716 + (14 - month) / 12;
+    // Days since 0000-03-01, with the leap day at the end of each year, split
+    // into eras of 400 years.
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetimes_follow_their_unit() {
+        let day = 1_714_521_600; // 2024-05-01
+        for (value, unit, want) in [
+            (day, TimeUnit::Seconds, "2024-05-01T00:00:00Z"),
+            (
+                day * 1_000 + 7,
+                TimeUnit::Millis,
+                "2024-05-01T00:00:00.007Z",
+            ),
+            (
+                day * 1_000_000 + 7,
+                TimeUnit::Micros,
+                "2024-05-01T00:00:00.000007Z",
+            ),
+            (
+                day * 1_000_000_000 + 7,
+                TimeUnit::Nanos,
+                "2024-05-01T00:00:00.000000007Z",
+            ),
+            (-1, TimeUnit::Seconds, "1969-12-31T23:59:59Z"),
+            (-1, TimeUnit::Micros, "1969-12-31T23:59:59.999999Z"),
+            (i64::MIN, TimeUnit::Nanos, "1677-09-21T00:12:43.145224192Z"),
+            (i64::MAX, TimeUnit::Nanos, "2262-04-11T23:47:16.854775807Z"),
+        ] {
+            assert_eq!(format_datetime(value, unit), want);
+        }
+    }
+
+    #[test]
+    fn decimals_follow_their_scale() {
+        for (value, scale, want) in [
+            (1234, 2, "12.34"),
+            (-5, 2, "-0.05"),
+            (0, 3, "0.000"),
+            (1234, 0, "1234"),
+            (-100, 2, "-1.00"),
+        ] {
+            assert_eq!(format_decimal128(value, scale), want);
+        }
+    }
 }
