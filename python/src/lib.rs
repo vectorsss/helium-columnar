@@ -22,9 +22,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, RecordBatch};
+use arrow::array::{Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
 use arrow::compute::concat;
-use arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema};
+use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -517,6 +517,55 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
 // Public API — Arrow / pandas interop
 // ---------------------------------------------------------------------------
 
+/// Import a `pyarrow.RecordBatch`.
+///
+/// `RecordBatch::from_pyarrow_bound` panics if a struct inside another struct has an
+/// offset, which it has in a slice of a table: arrow applies the offset twice.
+fn import_batch(batch: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
+    let schema = ArrowSchema::from_pyarrow_bound(&batch.getattr("schema")?)?;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for column in batch.getattr("columns")?.try_iter()? {
+        let mut data = ArrayData::from_pyarrow_bound(&column?)?;
+        data.align_buffers();
+        let rows = data.len();
+        columns.push(make_array(without_struct_offsets(&data, 0, rows)));
+    }
+    let rows = batch.getattr("num_rows")?.extract()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Arc::new(schema), columns, &options)
+        .map_err(|e| PyValueError::new_err(format!("reading Arrow data: {e}")))
+}
+
+/// `len` rows of `data` from `offset`, where structs have no offset but the fields in
+/// them do. Does not copy values.
+fn without_struct_offsets(data: &ArrayData, offset: usize, len: usize) -> ArrayData {
+    if data.child_data().is_empty() {
+        return data.slice(offset, len);
+    }
+    let is_struct = matches!(data.data_type(), ArrowDataType::Struct(_));
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| {
+            if is_struct {
+                without_struct_offsets(child, data.offset() + offset, len)
+            } else {
+                without_struct_offsets(child, 0, child.len())
+            }
+        })
+        .collect();
+    let builder = if is_struct {
+        ArrayData::builder(data.data_type().clone())
+            .len(len)
+            .nulls(data.nulls().map(|nulls| nulls.slice(offset, len)))
+    } else {
+        data.slice(offset, len).into_builder()
+    };
+    // SAFETY: these are the buffers of `data`, and `slice` checks that the rows are in
+    // range. The safe `build` rejects dictionaries without values, whose rows are null.
+    unsafe { builder.child_data(children).build_unchecked() }
+}
+
 /// Coerce a Python object into a pyarrow Table, then into a list of RecordBatches.
 ///
 /// Accepts a pyarrow Table, a pyarrow RecordBatch, or a pandas DataFrame
@@ -567,7 +616,7 @@ fn coerce_to_batches(
 
     let mut batches = Vec::with_capacity(batch_list.len());
     for b in batch_list.iter() {
-        batches.push(RecordBatch::from_pyarrow_bound(&b)?);
+        batches.push(import_batch(&b)?);
     }
 
     // An empty pyarrow table yields zero batches; synthesize one empty batch so
