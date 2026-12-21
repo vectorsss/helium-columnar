@@ -17,6 +17,7 @@
 //! | Parquet physical type | Logical / converted type | Helium `LogicalType` |
 //! |---|---|---|
 //! | `BOOLEAN` | — | `Bool` |
+//! | any | `DECIMAL` | `Decimal128 { precision, scale }`; `Binary` with more than 38 digits |
 //! | `INT32` | — | `Primitive(I32)` |
 //! | `INT32` | `DATE` | `Date { Days }` |
 //! | `INT32` | `TIME` | `Primitive(I32)` (time-of-day out of scope) |
@@ -28,12 +29,11 @@
 //! | `INT64` | — | `Primitive(I64)` |
 //! | `INT64` | `TIMESTAMP` | `Datetime { unit, timezone }` |
 //! | `INT64` | `Integer { bits=64, signed=false }` | `Primitive(U64)` |
-//! | `INT96` | — | `Primitive(I64)` (truncated legacy timestamp) |
+//! | `INT96` | — | `Primitive(I64)` (legacy timestamp, in milliseconds) |
 //! | `FLOAT` | — | `Primitive(F32)` |
 //! | `DOUBLE` | — | `Primitive(F64)` |
 //! | `BYTE_ARRAY` | `UTF8` / `String` | `Utf8` |
 //! | `BYTE_ARRAY` | `ENUM` / `Enum` | `Dictionary { inner: Utf8 }` |
-//! | `BYTE_ARRAY` | `DECIMAL` | `Decimal128 { precision, scale }` |
 //! | `BYTE_ARRAY` | — | `Binary` |
 //! | `FIXED_LEN_BYTE_ARRAY` | `UUID` | `Binary` |
 //! | `FIXED_LEN_BYTE_ARRAY` | — | `Binary` |
@@ -54,17 +54,25 @@
 //!   group as a `Struct`.
 //! * Recursive / self-referential Parquet schemas are not supported.
 
-use std::borrow::Cow;
 use std::path::Path;
 
 use crate::{
-    ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumError, LogicalColumn, LogicalType,
-    Result, Schema, TimeUnit,
+    ColumnSpec, DataType, DateUnit, FieldSpec, HeliumError, LogicalType, Result, Schema, TimeUnit,
 };
 use parquet::basic::{ConvertedType, LogicalType as PqLogical, Repetition, Type as PqPhysical};
 use parquet::schema::types::Type as PqType;
 
 use super::encodings::default_encodings;
+
+mod read;
+mod write;
+
+pub use read::{ParquetChunk, ParquetReader};
+pub use write::write_parquet;
+
+fn pq_error(what: &str, error: parquet::errors::ParquetError) -> HeliumError {
+    HeliumError::Format(format!("Parquet {what} error: {error}"))
+}
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -139,7 +147,7 @@ fn parquet_field_to_logical_type(field: &PqType, depth: usize) -> Result<Logical
 
     let info = field.get_basic_info();
     let optional = info.has_repetition() && info.repetition() == Repetition::OPTIONAL;
-    let repeated = info.has_repetition() && info.repetition() == Repetition::REPEATED;
+    let repeated = is_repeated(field);
 
     let lt = if field.is_primitive() {
         translate_primitive(field)?
@@ -155,12 +163,6 @@ fn parquet_field_to_logical_type(field: &PqType, depth: usize) -> Result<Logical
             translate_list_group(field, depth)?
         } else if is_map {
             translate_map_group(field, depth)?
-        } else if repeated {
-            // Bare repeated group: treat as List<Struct>.
-            let inner = translate_plain_group(field, depth)?;
-            LogicalType::List {
-                inner: Box::new(inner),
-            }
         } else {
             translate_plain_group(field, depth)?
         }
@@ -168,6 +170,11 @@ fn parquet_field_to_logical_type(field: &PqType, depth: usize) -> Result<Logical
 
     if optional {
         Ok(LogicalType::Nullable {
+            inner: Box::new(lt),
+        })
+    } else if repeated {
+        // A repeated field without the usual groups around it.
+        Ok(LogicalType::List {
             inner: Box::new(lt),
         })
     } else {
@@ -185,6 +192,22 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
     let logical = info.logical_type_ref();
     let converted = info.converted_type();
 
+    let decimal = match logical {
+        Some(PqLogical::Decimal { precision, scale }) => Some((*precision, *scale)),
+        None if converted == ConvertedType::DECIMAL => {
+            Some((field.get_precision(), field.get_scale()))
+        }
+        _ => None,
+    };
+    if let Some((precision, scale)) = decimal {
+        let small = |n: i32| u8::try_from(n).ok().filter(|&n| n <= 38);
+        return Ok(match (small(precision), small(scale)) {
+            (Some(precision), Some(scale)) => LogicalType::Decimal128 { precision, scale },
+            // More digits than Decimal128 has.
+            _ => LogicalType::Binary,
+        });
+    }
+
     let lt = match phys {
         PqPhysical::BOOLEAN => LogicalType::Bool,
         PqPhysical::INT32 => translate_int32(logical, converted),
@@ -201,7 +224,7 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
             data_type: DataType::F64,
         },
         PqPhysical::BYTE_ARRAY => translate_byte_array(logical, converted),
-        PqPhysical::FIXED_LEN_BYTE_ARRAY => translate_fixed(logical),
+        PqPhysical::FIXED_LEN_BYTE_ARRAY => LogicalType::Binary,
     };
     Ok(lt)
 }
@@ -239,16 +262,6 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
                     data_type: DataType::I32,
                 },
             },
-            PqLogical::Decimal { precision, scale } => {
-                // Parquet Decimal over INT32 — precision fits u8 (max 9 for INT32).
-                // Scale is always ≥ 0 in the Parquet spec.
-                let p = (*precision).min(38) as u8;
-                let s = (*scale).max(0).min(p as i32) as u8;
-                LogicalType::Decimal128 {
-                    precision: p,
-                    scale: s,
-                }
-            }
             _ => LogicalType::Primitive {
                 data_type: DataType::I32,
             },
@@ -276,7 +289,7 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
         ConvertedType::INT_16 => LogicalType::Primitive {
             data_type: DataType::I16,
         },
-        ConvertedType::INT_32 | ConvertedType::DECIMAL => LogicalType::Primitive {
+        ConvertedType::INT_32 => LogicalType::Primitive {
             data_type: DataType::I32,
         },
         _ => LogicalType::Primitive {
@@ -326,14 +339,6 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
                     data_type: DataType::I64,
                 },
             },
-            PqLogical::Decimal { precision, scale } => {
-                let p = (*precision).min(38) as u8;
-                let s = (*scale).max(0).min(p as i32) as u8;
-                LogicalType::Decimal128 {
-                    precision: p,
-                    scale: s,
-                }
-            }
             _ => LogicalType::Primitive {
                 data_type: DataType::I64,
             },
@@ -354,7 +359,7 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
         ConvertedType::UINT_64 => LogicalType::Primitive {
             data_type: DataType::U64,
         },
-        ConvertedType::INT_64 | ConvertedType::DECIMAL => LogicalType::Primitive {
+        ConvertedType::INT_64 => LogicalType::Primitive {
             data_type: DataType::I64,
         },
         _ => LogicalType::Primitive {
@@ -366,53 +371,31 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
 fn translate_byte_array(logical: Option<&PqLogical>, converted: ConvertedType) -> LogicalType {
     if let Some(lt) = logical {
         return match lt {
-            PqLogical::String | PqLogical::Json | PqLogical::Bson => LogicalType::Utf8,
+            PqLogical::String | PqLogical::Json => LogicalType::Utf8,
             PqLogical::Enum => LogicalType::Dictionary {
                 inner: Box::new(LogicalType::Utf8),
             },
-            PqLogical::Decimal { precision, scale } => {
-                let p = (*precision).min(38) as u8;
-                let s = (*scale).max(0).min(p as i32) as u8;
-                LogicalType::Decimal128 {
-                    precision: p,
-                    scale: s,
-                }
-            }
             PqLogical::Uuid => LogicalType::Binary,
             _ => LogicalType::Binary,
         };
     }
     match converted {
-        ConvertedType::UTF8 | ConvertedType::JSON | ConvertedType::BSON => LogicalType::Utf8,
+        ConvertedType::UTF8 | ConvertedType::JSON => LogicalType::Utf8,
         ConvertedType::ENUM => LogicalType::Dictionary {
             inner: Box::new(LogicalType::Utf8),
         },
-        ConvertedType::DECIMAL => LogicalType::Binary,
         _ => LogicalType::Binary,
     }
-}
-
-fn translate_fixed(logical: Option<&PqLogical>) -> LogicalType {
-    if let Some(lt) = logical {
-        match lt {
-            PqLogical::Uuid => return LogicalType::Binary,
-            PqLogical::Decimal { precision, scale } => {
-                let p = (*precision).min(38) as u8;
-                let s = (*scale).max(0).min(p as i32) as u8;
-                return LogicalType::Decimal128 {
-                    precision: p,
-                    scale: s,
-                };
-            }
-            _ => {}
-        }
-    }
-    LogicalType::Binary
 }
 
 // ---------------------------------------------------------------------------
 // Group type translation
 // ---------------------------------------------------------------------------
+
+fn is_repeated(field: &PqType) -> bool {
+    let info = field.get_basic_info();
+    info.has_repetition() && info.repetition() == Repetition::REPEATED
+}
 
 /// Translate a group with `LIST` annotation → [`LogicalType::List`].
 ///
@@ -426,30 +409,19 @@ fn translate_fixed(logical: Option<&PqLogical>) -> LogicalType {
 /// ```
 /// Falls back to treating the group as a `Struct` for non-standard patterns.
 fn translate_list_group(group: &PqType, depth: usize) -> Result<LogicalType> {
-    let fields = group.get_fields();
-    if fields.len() == 1 {
-        let middle = &fields[0];
-        if middle.is_group() {
-            let middle_info = middle.get_basic_info();
-            let is_repeated =
-                middle_info.has_repetition() && middle_info.repetition() == Repetition::REPEATED;
-            if is_repeated {
-                let inner_fields = middle.get_fields();
-                if inner_fields.len() == 1 {
-                    let elem = &inner_fields[0];
-                    let inner_lt = parquet_field_to_logical_type(elem, depth + 1)?;
-                    return Ok(LogicalType::List {
-                        inner: Box::new(inner_lt),
-                    });
-                }
-            }
+    if let [middle] = group.get_fields()
+        && is_repeated(middle)
+    {
+        return if middle.is_group()
+            && let [element] = middle.get_fields()
+        {
+            Ok(LogicalType::List {
+                inner: Box::new(parquet_field_to_logical_type(element, depth + 1)?),
+            })
         } else {
-            // Two-level deprecated LIST pattern.
-            let inner_lt = parquet_field_to_logical_type(middle, depth + 1)?;
-            return Ok(LogicalType::List {
-                inner: Box::new(inner_lt),
-            });
-        }
+            // Older files repeat the items themselves.
+            parquet_field_to_logical_type(middle, depth)
+        };
     }
     // Non-standard: fall back to Struct.
     translate_plain_group(group, depth)
@@ -470,7 +442,7 @@ fn translate_map_group(group: &PqType, depth: usize) -> Result<LogicalType> {
     let fields = group.get_fields();
     if fields.len() == 1 {
         let kv_group = &fields[0];
-        if kv_group.is_group() {
+        if kv_group.is_group() && is_repeated(kv_group) {
             let kv_fields = kv_group.get_fields();
             if kv_fields.len() == 2 {
                 let key_field = &kv_fields[0];
@@ -506,654 +478,6 @@ fn translate_plain_group(group: &PqType, depth: usize) -> Result<LogicalType> {
     Ok(LogicalType::Struct {
         fields: field_specs,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Parquet writer
-// ---------------------------------------------------------------------------
-
-/// Write a Helium schema + columns to a Parquet file.
-///
-/// Only flat schemas are supported: `Primitive`, `Bool`, `Utf8`, `Binary`,
-/// `Decimal128`, `Date`, `Datetime`, dictionaries of
-/// these, and their `Nullable<>` wrappers. Dictionaries are written as plain columns,
-/// for which Parquet builds its own dictionaries. Nested types (Struct, List, Map, Union) return
-/// [`HeliumError::Schema`] with a message noting the limitation.
-///
-/// Parquet has no timestamps in seconds: they are written in milliseconds. It
-/// keeps whether a `Datetime` has a time zone, but not its name. Dates are
-/// written in days.
-///
-/// # Parquet file structure
-///
-/// A single row group is written. Each Helium column maps to one Parquet
-/// leaf column. `REQUIRED` repetition is used for non-nullable columns;
-/// `OPTIONAL` for `Nullable<T>`.
-///
-/// # Errors
-///
-/// - [`HeliumError::Schema`] for unsupported types or missing columns.
-/// - [`HeliumError::Io`] / [`HeliumError::Format`] for Parquet-level errors.
-pub fn write_parquet<W: std::io::Write + Send>(
-    schema: &Schema,
-    columns: &std::collections::HashMap<String, crate::LogicalColumn>,
-    writer: W,
-) -> Result<()> {
-    use parquet::file::properties::WriterProperties;
-    use parquet::file::writer::SerializedFileWriter;
-    use std::sync::Arc;
-
-    // Build Parquet schema from Helium schema.
-    let pq_fields: Vec<Arc<PqType>> = schema
-        .columns
-        .iter()
-        .map(|spec| {
-            helium_logical_type_to_parquet_field(
-                &spec.name,
-                &without_dictionary(&spec.logical_type),
-            )
-        })
-        .collect::<Result<_>>()?;
-
-    let root = PqType::group_type_builder("schema")
-        .with_fields(pq_fields)
-        .build()
-        .map_err(|e| HeliumError::Format(format!("Parquet schema build error: {e}")))?;
-    let pq_schema = Arc::new(root);
-    let props = Arc::new(WriterProperties::builder().build());
-    let mut file_writer = SerializedFileWriter::new(writer, pq_schema, props)
-        .map_err(|e| HeliumError::Format(format!("Parquet writer init error: {e}")))?;
-
-    // Determine row count.
-    let row_count = schema
-        .columns
-        .first()
-        .and_then(|spec| columns.get(&spec.name))
-        .map(|lc| lc.row_count())
-        .unwrap_or(0);
-
-    // Write a single row group.
-    let mut rg_writer = file_writer
-        .next_row_group()
-        .map_err(|e| HeliumError::Format(format!("Parquet row group error: {e}")))?;
-
-    for spec in &schema.columns {
-        let lc = columns.get(&spec.name).ok_or_else(|| HeliumError::Schema {
-            column: spec.name.clone(),
-            reason: "column in schema but missing from data map".into(),
-        })?;
-        if lc.row_count() != row_count {
-            return Err(HeliumError::Schema {
-                column: spec.name.clone(),
-                reason: format!(
-                    "row count mismatch: expected {row_count}, got {}",
-                    lc.row_count()
-                ),
-            });
-        }
-
-        let mut col_writer = rg_writer
-            .next_column()
-            .map_err(|e| HeliumError::Format(format!("Parquet column writer error: {e}")))?
-            .ok_or_else(|| HeliumError::Format("fewer Parquet columns than schema".into()))?;
-
-        write_parquet_column(
-            &mut col_writer,
-            &without_dictionary(&spec.logical_type),
-            decode_dictionary(lc)?.as_ref(),
-            &spec.name,
-        )?;
-
-        col_writer
-            .close()
-            .map_err(|e| HeliumError::Format(format!("Parquet column close error: {e}")))?;
-    }
-
-    rg_writer
-        .close()
-        .map_err(|e| HeliumError::Format(format!("Parquet row group close error: {e}")))?;
-    file_writer
-        .close()
-        .map_err(|e| HeliumError::Format(format!("Parquet file close error: {e}")))?;
-    Ok(())
-}
-
-/// `lt` without a dictionary around its values.
-fn without_dictionary(lt: &LogicalType) -> LogicalType {
-    match lt {
-        LogicalType::Dictionary { inner } => without_dictionary(inner),
-        LogicalType::Nullable { inner } => LogicalType::Nullable {
-            inner: Box::new(without_dictionary(inner)),
-        },
-        other => other.clone(),
-    }
-}
-
-/// `lc` with one value per row in place of a dictionary.
-fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
-    fn take<T: Clone>(values: &[T], indices: &[u32]) -> Result<Vec<T>> {
-        indices
-            .iter()
-            .map(|&i| values.get(i as usize).cloned())
-            .collect::<Option<_>>()
-            .ok_or_else(|| HeliumError::Format("dictionary index out of range".into()))
-    }
-    let (dictionary, indices) = match lc {
-        LogicalColumn::Dictionary {
-            dictionary,
-            indices,
-        } => (dictionary.as_ref(), indices),
-        LogicalColumn::Nullable { present, value } => {
-            return Ok(match decode_dictionary(value)? {
-                Cow::Borrowed(_) => Cow::Borrowed(lc),
-                Cow::Owned(value) => Cow::Owned(LogicalColumn::Nullable {
-                    present: present.clone(),
-                    value: Box::new(value),
-                }),
-            });
-        }
-        _ => return Ok(Cow::Borrowed(lc)),
-    };
-    macro_rules! take_numbers {
-        ($numbers:expr, $($variant:ident),+) => {
-            match $numbers {
-                $(ColumnData::$variant(v) => ColumnData::$variant(take(v, indices)?),)+
-                ColumnData::Bytes(_) => {
-                    return Err(HeliumError::Format("dictionary of raw bytes".into()));
-                }
-            }
-        };
-    }
-    Ok(Cow::Owned(match dictionary {
-        LogicalColumn::Primitive(numbers) => LogicalColumn::Primitive(take_numbers!(
-            numbers, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64
-        )),
-        LogicalColumn::Bool(values) => LogicalColumn::Bool(take(values, indices)?),
-        LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
-        LogicalColumn::Binary(blobs) => LogicalColumn::Binary(take(blobs, indices)?),
-        LogicalColumn::Decimal128 { values } => LogicalColumn::Decimal128 {
-            values: take(values, indices)?,
-        },
-        LogicalColumn::Date32 { values } => LogicalColumn::Date32 {
-            values: take(values, indices)?,
-        },
-        LogicalColumn::Date64 { values } => LogicalColumn::Date64 {
-            values: take(values, indices)?,
-        },
-        LogicalColumn::Datetime { values } => LogicalColumn::Datetime {
-            values: take(values, indices)?,
-        },
-        // The caller reports the type as unsupported.
-        _ => return Ok(Cow::Borrowed(lc)),
-    }))
-}
-
-/// Write one Helium logical column to a Parquet `SerializedColumnWriter`.
-fn write_parquet_column(
-    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    lt: &LogicalType,
-    lc: &crate::LogicalColumn,
-    col_name: &str,
-) -> Result<()> {
-    use crate::LogicalColumn;
-    use parquet::data_type::{ByteArray, ByteArrayType};
-
-    match (lt, lc) {
-        // ── Non-nullable primitives ────────────────────────────────────────
-        (LogicalType::Primitive { .. }, LogicalColumn::Primitive(cd)) => {
-            write_column_data(col, cd, None, col_name)
-        }
-        // ── Bool (required) ───────────────────────────────────────────────
-        (LogicalType::Bool, LogicalColumn::Bool(values)) => write_bools(col, values, None),
-        // ── Utf8 (required) ───────────────────────────────────────────────
-        (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
-            let data: Vec<ByteArray> = strings
-                .iter()
-                .map(|s| ByteArray::from(s.as_bytes()))
-                .collect();
-            col.typed::<ByteArrayType>()
-                .write_batch(&data, None, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet UTF8 write error: {e}")))
-        }
-        // ── Binary (required) ─────────────────────────────────────────────
-        (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-            let data: Vec<ByteArray> = blobs
-                .iter()
-                .map(|b| ByteArray::from(b.as_slice()))
-                .collect();
-            col.typed::<ByteArrayType>()
-                .write_batch(&data, None, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet Binary write error: {e}")))
-        }
-        // ── Decimals, dates and times (required) ─────────────────────────
-        (
-            LogicalType::Decimal128 { .. }
-            | LogicalType::Date { .. }
-            | LogicalType::Datetime { .. },
-            _,
-        ) => write_semantic(col, lt, lc, None, col_name),
-        // ── recursive Nullable: dispatch by inner type ───────────────────────────
-        // This is the path real callers hit: HeliumReader returns the recursive LogicalColumn::Nullable
-        // for the recursive LogicalType::Nullable, so write_parquet from a HeliumReader → CLI flow
-        // lands here. The `value` box carries the *compacted* inner column (only the
-        // non-null rows), which is exactly what parquet's write_batch wants:
-        // `values.len() == count(def_level == max_def_level)`.
-        (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
-            let def_levels: Vec<i16> = present.iter().map(|&p| if p { 1 } else { 0 }).collect();
-            match (inner.as_ref(), value.as_ref()) {
-                (LogicalType::Primitive { .. }, LogicalColumn::Primitive(cd)) => {
-                    write_column_data(col, cd, Some(&def_levels), col_name)
-                }
-                (LogicalType::Bool, LogicalColumn::Bool(values)) => {
-                    write_bools(col, values, Some(&def_levels))
-                }
-                (LogicalType::Utf8, LogicalColumn::Utf8(strings)) => {
-                    let data: Vec<ByteArray> = strings
-                        .iter()
-                        .map(|s| ByteArray::from(s.as_bytes()))
-                        .collect();
-                    col.typed::<ByteArrayType>()
-                        .write_batch(&data, Some(&def_levels), None)
-                        .map(|_| ())
-                        .map_err(|e| {
-                            HeliumError::Format(format!("Parquet Nullable<Utf8> write error: {e}"))
-                        })
-                }
-                (LogicalType::Binary, LogicalColumn::Binary(blobs)) => {
-                    let data: Vec<ByteArray> = blobs
-                        .iter()
-                        .map(|b| ByteArray::from(b.as_slice()))
-                        .collect();
-                    col.typed::<ByteArrayType>()
-                        .write_batch(&data, Some(&def_levels), None)
-                        .map(|_| ())
-                        .map_err(|e| {
-                            HeliumError::Format(format!(
-                                "Parquet Nullable<Binary> write error: {e}"
-                            ))
-                        })
-                }
-                (
-                    LogicalType::Decimal128 { .. }
-                    | LogicalType::Date { .. }
-                    | LogicalType::Datetime { .. },
-                    _,
-                ) => write_semantic(col, inner, value, Some(&def_levels), col_name),
-                (other_inner, _) => Err(HeliumError::Schema {
-                    column: col_name.to_string(),
-                    reason: format!(
-                        "parquet writer does not yet support Nullable<{:?}> types \
-                         (only flat inner types)",
-                        other_inner
-                    ),
-                }),
-            }
-        }
-        // ── Unsupported nested types ───────────────────────────────────────
-        (lt, _) => Err(HeliumError::Schema {
-            column: col_name.to_string(),
-            reason: format!("parquet writer does not yet support {:?} types", lt),
-        }),
-    }
-}
-
-/// Write a decimal, date or time as the type that [`parquet_semantic_field`]
-/// declares for it.
-fn write_semantic(
-    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    lt: &LogicalType,
-    lc: &crate::LogicalColumn,
-    def_levels: Option<&[i16]>,
-    col_name: &str,
-) -> Result<()> {
-    use crate::LogicalColumn;
-    use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType, Int32Type, Int64Type};
-
-    let written = match (lt, lc) {
-        (LogicalType::Decimal128 { .. }, LogicalColumn::Decimal128 { values }) => {
-            let data: Vec<FixedLenByteArray> = values
-                .iter()
-                .map(|v| v.to_be_bytes().to_vec().into())
-                .collect();
-            col.typed::<FixedLenByteArrayType>()
-                .write_batch(&data, def_levels, None)
-        }
-        (LogicalType::Date { .. }, LogicalColumn::Date32 { values }) => col
-            .typed::<Int32Type>()
-            .write_batch(values, def_levels, None),
-        (LogicalType::Date { .. }, LogicalColumn::Date64 { values }) => {
-            let days = values
-                .iter()
-                .map(|ms| i32::try_from(ms.div_euclid(86_400_000)))
-                .collect::<std::result::Result<Vec<i32>, _>>()
-                .map_err(|_| out_of_range(col_name, "a date"))?;
-            col.typed::<Int32Type>()
-                .write_batch(&days, def_levels, None)
-        }
-        (
-            LogicalType::Datetime {
-                unit: TimeUnit::Seconds,
-                ..
-            },
-            LogicalColumn::Datetime { values },
-        ) => {
-            let millis = values
-                .iter()
-                .map(|s| s.checked_mul(1_000))
-                .collect::<Option<Vec<i64>>>()
-                .ok_or_else(|| out_of_range(col_name, "a time in milliseconds"))?;
-            col.typed::<Int64Type>()
-                .write_batch(&millis, def_levels, None)
-        }
-        (LogicalType::Datetime { .. }, LogicalColumn::Datetime { values }) => col
-            .typed::<Int64Type>()
-            .write_batch(values, def_levels, None),
-        _ => {
-            return Err(HeliumError::Schema {
-                column: col_name.to_string(),
-                reason: format!("data does not match type {lt:?}"),
-            });
-        }
-    };
-    written
-        .map(|_| ())
-        .map_err(|e| HeliumError::Format(format!("Parquet write error for {lt:?}: {e}")))
-}
-
-fn out_of_range(col_name: &str, what: &str) -> HeliumError {
-    HeliumError::Schema {
-        column: col_name.to_string(),
-        reason: format!("a value is too large for {what} in Parquet"),
-    }
-}
-
-fn write_bools(
-    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    values: &[bool],
-    def_levels: Option<&[i16]>,
-) -> Result<()> {
-    col.typed::<parquet::data_type::BoolType>()
-        .write_batch(values, def_levels, None)
-        .map(|_| ())
-        .map_err(|e| HeliumError::Format(format!("Parquet Bool write error: {e}")))
-}
-
-/// Write [`ColumnData`] to a Parquet column writer.
-///
-/// `def_levels` is `None` for REQUIRED columns and `Some(levels)` for OPTIONAL.
-fn write_column_data(
-    col: &mut parquet::file::writer::SerializedColumnWriter<'_>,
-    cd: &crate::ColumnData,
-    def_levels: Option<&[i16]>,
-    _col_name: &str,
-) -> Result<()> {
-    use crate::ColumnData;
-    use parquet::data_type::{
-        ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type,
-    };
-
-    match cd {
-        ColumnData::I8(v) => {
-            let data: Vec<i32> = v.iter().map(|x| *x as i32).collect();
-            col.typed::<Int32Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet I8 write error: {e}")))
-        }
-        ColumnData::I16(v) => {
-            let data: Vec<i32> = v.iter().map(|x| *x as i32).collect();
-            col.typed::<Int32Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet I16 write error: {e}")))
-        }
-        ColumnData::I32(v) => col
-            .typed::<Int32Type>()
-            .write_batch(v, def_levels, None)
-            .map(|_| ())
-            .map_err(|e| HeliumError::Format(format!("Parquet I32 write error: {e}"))),
-        ColumnData::I64(v) => col
-            .typed::<Int64Type>()
-            .write_batch(v, def_levels, None)
-            .map(|_| ())
-            .map_err(|e| HeliumError::Format(format!("Parquet I64 write error: {e}"))),
-        ColumnData::U8(v) => {
-            let data: Vec<i32> = v.iter().map(|x| *x as i32).collect();
-            col.typed::<Int32Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet U8 write error: {e}")))
-        }
-        ColumnData::U16(v) => {
-            let data: Vec<i32> = v.iter().map(|x| *x as i32).collect();
-            col.typed::<Int32Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet U16 write error: {e}")))
-        }
-        ColumnData::U32(v) => {
-            let data: Vec<i64> = v.iter().map(|x| *x as i64).collect();
-            col.typed::<Int64Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet U32 write error: {e}")))
-        }
-        ColumnData::U64(v) => {
-            // Parquet INT64 is the closest representation for U64 (values > i64::MAX wrap).
-            let data: Vec<i64> = v.iter().map(|x| *x as i64).collect();
-            col.typed::<Int64Type>()
-                .write_batch(&data, def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet U64 write error: {e}")))
-        }
-        ColumnData::F32(v) => col
-            .typed::<FloatType>()
-            .write_batch(v, def_levels, None)
-            .map(|_| ())
-            .map_err(|e| HeliumError::Format(format!("Parquet F32 write error: {e}"))),
-        ColumnData::F64(v) => col
-            .typed::<DoubleType>()
-            .write_batch(v, def_levels, None)
-            .map(|_| ())
-            .map_err(|e| HeliumError::Format(format!("Parquet F64 write error: {e}"))),
-        ColumnData::Bytes(v) => {
-            let ba = ByteArray::from(v.as_slice());
-            col.typed::<ByteArrayType>()
-                .write_batch(&[ba], def_levels, None)
-                .map(|_| ())
-                .map_err(|e| HeliumError::Format(format!("Parquet Bytes write error: {e}")))
-        }
-    }
-}
-
-/// Build a Parquet field type from a Helium [`LogicalType`].
-///
-/// Only flat types are supported; nested types return [`HeliumError::Schema`].
-fn helium_logical_type_to_parquet_field(
-    name: &str,
-    lt: &LogicalType,
-) -> Result<std::sync::Arc<PqType>> {
-    use parquet::basic::{ConvertedType, Repetition, Type as PqPhysical};
-    use std::sync::Arc;
-
-    match lt {
-        LogicalType::Primitive { data_type } => {
-            let (phys, conv) = helium_dt_to_parquet_physical(*data_type);
-            let field = PqType::primitive_type_builder(name, phys)
-                .with_repetition(Repetition::REQUIRED)
-                .with_converted_type(conv)
-                .build()
-                .map_err(|e| HeliumError::Format(format!("Parquet field build error: {e}")))?;
-            Ok(Arc::new(field))
-        }
-        LogicalType::Utf8 => {
-            let field = PqType::primitive_type_builder(name, PqPhysical::BYTE_ARRAY)
-                .with_repetition(Repetition::REQUIRED)
-                .with_converted_type(ConvertedType::UTF8)
-                .build()
-                .map_err(|e| HeliumError::Format(format!("Parquet Utf8 field build error: {e}")))?;
-            Ok(Arc::new(field))
-        }
-        LogicalType::Binary => {
-            let field = PqType::primitive_type_builder(name, PqPhysical::BYTE_ARRAY)
-                .with_repetition(Repetition::REQUIRED)
-                .build()
-                .map_err(|e| {
-                    HeliumError::Format(format!("Parquet Binary field build error: {e}"))
-                })?;
-            Ok(Arc::new(field))
-        }
-        LogicalType::Bool => parquet_bool_field(name, Repetition::REQUIRED),
-        LogicalType::Nullable { inner } if matches!(inner.as_ref(), LogicalType::Bool) => {
-            parquet_bool_field(name, Repetition::OPTIONAL)
-        }
-        // Nullable<Primitive>.
-        LogicalType::Nullable { inner }
-            if matches!(inner.as_ref(), LogicalType::Primitive { .. }) =>
-        {
-            let data_type = match inner.as_ref() {
-                LogicalType::Primitive { data_type } => *data_type,
-                _ => unreachable!(), // guarded by pattern above
-            };
-            let (phys, conv) = helium_dt_to_parquet_physical(data_type);
-            let field = PqType::primitive_type_builder(name, phys)
-                .with_repetition(Repetition::OPTIONAL)
-                .with_converted_type(conv)
-                .build()
-                .map_err(|e| {
-                    HeliumError::Format(format!("Parquet Nullable<Prim> field build error: {e}"))
-                })?;
-            Ok(Arc::new(field))
-        }
-        // Nullable<Utf8>.
-        LogicalType::Nullable { inner } if matches!(inner.as_ref(), LogicalType::Utf8) => {
-            let field = PqType::primitive_type_builder(name, PqPhysical::BYTE_ARRAY)
-                .with_repetition(Repetition::OPTIONAL)
-                .with_converted_type(ConvertedType::UTF8)
-                .build()
-                .map_err(|e| {
-                    HeliumError::Format(format!("Parquet Nullable<Utf8> field build error: {e}"))
-                })?;
-            Ok(Arc::new(field))
-        }
-        // Nullable<Binary>.
-        LogicalType::Nullable { inner } if matches!(inner.as_ref(), LogicalType::Binary) => {
-            let field = PqType::primitive_type_builder(name, PqPhysical::BYTE_ARRAY)
-                .with_repetition(Repetition::OPTIONAL)
-                .build()
-                .map_err(|e| {
-                    HeliumError::Format(format!("Parquet Nullable<Binary> field build error: {e}"))
-                })?;
-            Ok(Arc::new(field))
-        }
-        LogicalType::Decimal128 { .. }
-        | LogicalType::Date { .. }
-        | LogicalType::Datetime { .. } => parquet_semantic_field(name, lt, Repetition::REQUIRED),
-        LogicalType::Nullable { inner }
-            if matches!(
-                inner.as_ref(),
-                LogicalType::Decimal128 { .. }
-                    | LogicalType::Date { .. }
-                    | LogicalType::Datetime { .. }
-            ) =>
-        {
-            parquet_semantic_field(name, inner, Repetition::OPTIONAL)
-        }
-        // Any other Nullable<nested> is unsupported.
-        LogicalType::Nullable { inner } => Err(HeliumError::Schema {
-            column: name.to_string(),
-            reason: format!(
-                "parquet writer does not yet support Nullable<{:?}> types",
-                inner
-            ),
-        }),
-        // Unsupported nested types.
-        other => Err(HeliumError::Schema {
-            column: name.to_string(),
-            reason: format!("parquet writer does not yet support {:?} types", other),
-        }),
-    }
-}
-
-/// The Parquet field for a decimal, date or time.
-fn parquet_semantic_field(
-    name: &str,
-    lt: &LogicalType,
-    repetition: parquet::basic::Repetition,
-) -> Result<std::sync::Arc<PqType>> {
-    use parquet::basic::TimeUnit as PqTimeUnit;
-
-    let builder = match lt {
-        LogicalType::Decimal128 { precision, scale } => {
-            PqType::primitive_type_builder(name, PqPhysical::FIXED_LEN_BYTE_ARRAY)
-                .with_length(16)
-                .with_precision(i32::from(*precision))
-                .with_scale(i32::from(*scale))
-                .with_logical_type(Some(PqLogical::Decimal {
-                    precision: i32::from(*precision),
-                    scale: i32::from(*scale),
-                }))
-        }
-        LogicalType::Date { .. } => PqType::primitive_type_builder(name, PqPhysical::INT32)
-            .with_logical_type(Some(PqLogical::Date)),
-        LogicalType::Datetime { unit, timezone } => {
-            PqType::primitive_type_builder(name, PqPhysical::INT64).with_logical_type(Some(
-                PqLogical::Timestamp {
-                    is_adjusted_to_u_t_c: timezone.is_some(),
-                    unit: match unit {
-                        TimeUnit::Seconds | TimeUnit::Millis => PqTimeUnit::MILLIS,
-                        TimeUnit::Micros => PqTimeUnit::MICROS,
-                        TimeUnit::Nanos => PqTimeUnit::NANOS,
-                    },
-                },
-            ))
-        }
-        other => {
-            return Err(HeliumError::Schema {
-                column: name.to_string(),
-                reason: format!("{other:?} is not a decimal, date or time"),
-            });
-        }
-    };
-    builder
-        .with_repetition(repetition)
-        .build()
-        .map(std::sync::Arc::new)
-        .map_err(|e| HeliumError::Format(format!("Parquet field build error for {lt:?}: {e}")))
-}
-
-fn parquet_bool_field(
-    name: &str,
-    repetition: parquet::basic::Repetition,
-) -> Result<std::sync::Arc<PqType>> {
-    PqType::primitive_type_builder(name, PqPhysical::BOOLEAN)
-        .with_repetition(repetition)
-        .build()
-        .map(std::sync::Arc::new)
-        .map_err(|e| HeliumError::Format(format!("Parquet Bool field build error: {e}")))
-}
-
-/// Map a Helium [`DataType`] to a Parquet physical type + converted type.
-fn helium_dt_to_parquet_physical(
-    dt: crate::DataType,
-) -> (parquet::basic::Type, parquet::basic::ConvertedType) {
-    use crate::DataType;
-    use parquet::basic::{ConvertedType, Type as PqPhysical};
-    match dt {
-        DataType::I8 => (PqPhysical::INT32, ConvertedType::INT_8),
-        DataType::I16 => (PqPhysical::INT32, ConvertedType::INT_16),
-        DataType::I32 => (PqPhysical::INT32, ConvertedType::INT_32),
-        DataType::I64 => (PqPhysical::INT64, ConvertedType::INT_64),
-        DataType::U8 => (PqPhysical::INT32, ConvertedType::UINT_8),
-        DataType::U16 => (PqPhysical::INT32, ConvertedType::UINT_16),
-        DataType::U32 => (PqPhysical::INT64, ConvertedType::UINT_32),
-        DataType::U64 => (PqPhysical::INT64, ConvertedType::UINT_64),
-        DataType::F32 => (PqPhysical::FLOAT, ConvertedType::NONE),
-        DataType::F64 => (PqPhysical::DOUBLE, ConvertedType::NONE),
-        DataType::Bytes => (PqPhysical::BYTE_ARRAY, ConvertedType::NONE),
-    }
 }
 
 // ---------------------------------------------------------------------------

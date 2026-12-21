@@ -18,6 +18,13 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   and so can Parquet decimals.
 - Exporting decimals to Avro failed.
 - Parquet export supports decimals, dates and times, which it rejected.
+- **Importing Parquet changed the texts `""`, `NA`, `NULL` and `null` to null** in
+  columns that allow nulls. Import such files again.
+- Exporting `u32` columns to Parquet failed.
+- Parquet decimals written with the older annotation only were read as plain integers or
+  bytes, and `repeated` fields without a list around them as single values.
+- A conversion that fails leaves the output file as it was. It left an empty or
+  incomplete file, also in place of an existing one.
 - The feature `schema-json` did not compile without `schema-csv`.
 - **Avro export changed `U8` columns to booleans**, so that 5 became `true`. They are
   now exported as `int`.
@@ -84,6 +91,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- **Parquet import and export of nested columns**: lists, structs and maps in any
+  combination, with nulls at every level. Unions cannot be exported, because Parquet has
+  none. `ParquetReader` reads the files in chunks from Rust.
 - `HeliumReader::shared_bytes` returns the bytes saved by storing equal pieces once.
 - A boolean type, `LogicalType::Bool`. pyhelium can write boolean columns, which were an
   error. Arrow, SQL, DuckDB, JSON, Avro and Parquet keep the type in both directions.
@@ -118,6 +128,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- **Parquet import is 12 to 16 times as fast** and uses less memory: 1.7 s instead of
+  21 to 28 s for 1 M rows of 105 columns. The resulting files are the same.
+- Importing Parquet with `--schema` reports columns that are not in the file, unless
+  they allow nulls, and times or dates in another unit than the schema's. Both gave
+  wrong values. Fields of structs are matched by name.
 - Files are smaller when columns have nulls: 2 % for the DoNext files with 100,000 rows
   per stripe, 5 % with 2,000. The null flags take one bit per row before compression.
   Equal pieces of a file are stored once, for example the null flags of columns that are
