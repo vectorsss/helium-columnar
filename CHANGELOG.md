@@ -27,6 +27,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - CSV, JSON and Avro export of nullable and union columns is now linear in the
   row count instead of quadratic. Exporting 2.4 M rows × 32 columns to CSV takes
   ~7 s; previously it did not finish within two minutes.
+- Converting a sliced Arrow list, map or union column failed or picked up rows
+  outside the slice. pyhelium `write_table(..., stripe_rows=N)` could not write
+  list columns because of it.
 - `write_avro_data` now reports a missing first column instead of writing an
   empty file.
 

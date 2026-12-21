@@ -506,28 +506,32 @@ fn extract_valid_rows(
 // List
 // ---------------------------------------------------------------------------
 
+/// Offsets that start at 0, plus the start and length of the child values they
+/// cover. A sliced Arrow array still points into the whole child array.
+fn rebase_offsets(offsets: &[i32]) -> Result<(Vec<u32>, usize, usize)> {
+    let too_large =
+        |o: i32| HeliumError::Format(format!("Arrow offset {o} is not a valid position"));
+    let first = offsets.first().copied().unwrap_or(0);
+    let start = usize::try_from(first).map_err(|_| too_large(first))?;
+    let rebased = offsets
+        .iter()
+        .map(|&o| u32::try_from(o - first).map_err(|_| too_large(o)))
+        .collect::<Result<Vec<u32>>>()?;
+    let len = rebased.last().map_or(0, |&o| o as usize);
+    Ok((rebased, start, len))
+}
+
 fn from_arrow_list(array: &ArrayRef, inner_lt: &LogicalType) -> Result<LogicalColumn> {
     let arr = array
         .as_any()
         .downcast_ref::<ListArray>()
         .ok_or_else(|| type_err("ListArray"))?;
 
-    // Arrow offsets are i32; convert to u32
-    let offsets_i32 = arr.offsets();
-    let offsets_u32: Vec<u32> = offsets_i32
-        .iter()
-        .map(|&o| {
-            u32::try_from(o).map_err(|_| {
-                HeliumError::Format(format!("Arrow list offset {o} does not fit in u32"))
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let values_arr = arr.values();
-    let inner_col = from_arrow_inner(values_arr, inner_lt)?;
+    let (offsets, start, len) = rebase_offsets(arr.offsets())?;
+    let inner_col = from_arrow_inner(&arr.values().slice(start, len), inner_lt)?;
 
     Ok(LogicalColumn::List {
-        offsets: offsets_u32,
+        offsets,
         values: Box::new(inner_col),
     })
 }
@@ -546,26 +550,12 @@ fn from_arrow_map(
         .downcast_ref::<MapArray>()
         .ok_or_else(|| type_err("MapArray"))?;
 
-    let offsets_i32 = arr.offsets();
-    let offsets_u32: Vec<u32> = offsets_i32
-        .iter()
-        .map(|&o| {
-            u32::try_from(o).map_err(|_| {
-                HeliumError::Format(format!("Arrow map offset {o} does not fit in u32"))
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let entries = arr.entries();
-    // entries is a StructArray with 2 fields: key and value
-    let key_col_ref = entries.column(0);
-    let val_col_ref = entries.column(1);
-
-    let keys_col = from_arrow_inner(key_col_ref, key_lt)?;
-    let vals_col = from_arrow_inner(val_col_ref, val_lt)?;
+    let (offsets, start, len) = rebase_offsets(arr.offsets())?;
+    let keys_col = from_arrow_inner(&arr.keys().slice(start, len), key_lt)?;
+    let vals_col = from_arrow_inner(&arr.values().slice(start, len), val_lt)?;
 
     Ok(LogicalColumn::Map {
-        offsets: offsets_u32,
+        offsets,
         keys: Box::new(keys_col),
         values: Box::new(vals_col),
     })
@@ -624,11 +614,22 @@ fn from_arrow_union(
         })
         .collect::<Result<_>>()?;
 
-    // Each variant's child array in Arrow is already compacted (dense union)
+    // Helium stores each variant's values in row order. Arrow finds them through
+    // offsets, and the children of a sliced union still hold every row.
+    let offsets = arr.offsets().ok_or_else(|| type_err("dense UnionArray"))?;
     let mut variants = Vec::with_capacity(n_variants);
     for (v_idx, (v_name, v_lt)) in spec_variants.iter().enumerate() {
         let child = arr.child(v_idx as i8);
-        let col = from_arrow_inner(child, v_lt)?;
+        let rows: Int32Array = type_ids
+            .iter()
+            .zip(offsets.iter())
+            .filter(|(t, _)| usize::try_from(**t) == Ok(v_idx))
+            .map(|(_, &o)| o)
+            .collect::<Vec<i32>>()
+            .into();
+        let child = arrow::compute::take(child, &rows, None)
+            .map_err(|e| HeliumError::Format(format!("reading Arrow union variant: {e}")))?;
+        let col = from_arrow_inner(&child, v_lt)?;
         variants.push((v_name.clone(), col));
     }
 
@@ -1079,5 +1080,81 @@ mod tests {
         assert_eq!(arr.null_count(), 1);
         let back = from_arrow_array(&arr, &lt).unwrap();
         assert_eq!(back, col);
+    }
+
+    /// A slice of an Arrow array still points into the whole child arrays.
+    #[test]
+    fn sliced_arrays_convert_only_their_own_rows() {
+        let utf8 = || Box::new(LogicalType::Utf8);
+        let ints = |v: Vec<i64>| Box::new(LogicalColumn::Primitive(ColumnData::I64(v)));
+        let i64_type = || {
+            Box::new(LogicalType::Primitive {
+                data_type: HDataType::I64,
+            })
+        };
+        let text = |n: usize| {
+            Box::new(LogicalColumn::Utf8(
+                (0..n).map(|i| format!("v{i}")).collect(),
+            ))
+        };
+        let offsets = vec![0u32, 2, 2, 5, 6, 9, 9];
+        let list = LogicalColumn::List {
+            offsets: offsets.clone(),
+            values: text(9),
+        };
+        let list_type = LogicalType::List { inner: utf8() };
+        let cases = [
+            (list.clone(), list_type.clone()),
+            (
+                LogicalColumn::Nullable {
+                    present: vec![true; 6],
+                    value: Box::new(list.clone()),
+                },
+                LogicalType::Nullable {
+                    inner: Box::new(list_type.clone()),
+                },
+            ),
+            (
+                LogicalColumn::List {
+                    offsets: vec![0, 1, 1, 3, 4, 6, 6],
+                    values: Box::new(list),
+                },
+                LogicalType::List {
+                    inner: Box::new(list_type),
+                },
+            ),
+            (
+                LogicalColumn::Map {
+                    offsets,
+                    keys: text(9),
+                    values: ints((0..9).collect()),
+                },
+                LogicalType::Map {
+                    key: utf8(),
+                    value: i64_type(),
+                },
+            ),
+            (
+                LogicalColumn::Union {
+                    tags: vec![0, 1, 1, 0, 1, 0],
+                    variants: vec![
+                        ("int".into(), *ints(vec![1, 2, 3])),
+                        ("string".into(), *text(3)),
+                    ],
+                },
+                LogicalType::Union {
+                    variants: vec![("int".into(), *i64_type()), ("string".into(), *utf8())],
+                },
+            ),
+        ];
+        for (column, lt) in cases {
+            let array = to_arrow_array(&column, &lt).unwrap();
+            for (start, len) in [(0, 6), (0, 3), (2, 3), (4, 2), (6, 0)] {
+                let slice = array.slice(start, len);
+                let back = from_arrow_array(&slice, &lt).unwrap();
+                let again = to_arrow_array(&back, &lt).unwrap();
+                assert_eq!(&again, &slice, "{lt:?} rows {start}+{len}");
+            }
+        }
     }
 }
