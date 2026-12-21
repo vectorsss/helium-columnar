@@ -78,7 +78,7 @@ yet.
 | Tool | Minimum version | Install |
 |---|---|---|
 | Rust toolchain | 1.85 | `rustup update stable` |
-| DuckDB CLI | 1.3.0 | `brew install duckdb` (macOS) |
+| DuckDB CLI | 1.4.5 | `brew install duckdb` (macOS) |
 | `cargo-duckdb-ext-tools` | 0.5.0 | `cargo install cargo-duckdb-ext-tools` |
 
 The extension is an **independent Cargo project** inside `helium-core/duckdb/`.
@@ -171,7 +171,7 @@ bash duckdb/smoke.sh
 ```
 
 Expected output ends with `=== All smoke tests passed ===`. CI runs the script
-on Linux with DuckDB 1.3.0 and 2.0.1.
+on Linux with DuckDB 1.4.5 and 2.0.1.
 
 ## Type mapping
 
@@ -216,10 +216,10 @@ These are tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings*.
 
 ## DuckDB version compatibility
 
-The extension is compiled against the DuckDB C extension API v1.2.0 and works
-with DuckDB 1.3.0 and later. DuckDB 1.2 loads it, but `SELECT count(*)` fails
-there with "projected column index … out of range". The `-unsigned` flag is
-required for all locally-built, unsigned extensions regardless of DuckDB version.
+The extension supports DuckDB 1.4.5 and later. It is compiled against the DuckDB
+C extension API v1.2.0, so older versions load it too, but they are not tested, and
+`SELECT count(*)` fails in DuckDB 1.2. The `-unsigned` flag is required for all
+locally-built, unsigned extensions regardless of DuckDB version.
 
 The Rust crate (`duckdb` 1.10502.0) uses the C extension ABI, not the bundled
 DuckDB library, so the compiled extension works with any matching DuckDB CLI
