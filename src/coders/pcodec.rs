@@ -5,8 +5,7 @@ use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType};
 use crate::core::error::{HeliumError, Result};
 
 /// pcodec / pco. Typed-numeric block compressor for every integer width
-/// (`i8`…`i64`, `u8`…`u64`) plus `f32` / `f64`. (`pco` also supports `f16`,
-/// which Helium has no logical type for yet — see the roadmap.)
+/// (`i8`…`i64`, `u8`…`u64`) plus `f16`, `f32` and `f64`.
 pub struct Pcodec {
     data_type: DataType,
     config: ChunkConfig,
@@ -15,7 +14,7 @@ pub struct Pcodec {
 impl Pcodec {
     /// Create a new pcodec block compressor.
     ///
-    /// `data_type` must be an integer (`I8`…`I64`, `U8`…`U64`) or `F32` / `F64`.
+    /// `data_type` must be an integer (`I8`…`I64`, `U8`…`U64`) or `F16` / `F32` / `F64`.
     /// `level` is the pco compression level (0–12); `None` uses the pco default.
     pub fn new(data_type: DataType, level: Option<usize>) -> Result<Self> {
         if !matches!(
@@ -28,6 +27,7 @@ impl Pcodec {
                 | DataType::U16
                 | DataType::U32
                 | DataType::U64
+                | DataType::F16
                 | DataType::F32
                 | DataType::F64
         ) {
@@ -35,7 +35,7 @@ impl Pcodec {
                 coder: "pcodec".into(),
                 param: "<input_type>".into(),
                 reason: format!(
-                    "pcodec supports integer (i8..i64, u8..u64) and f32/f64, got {data_type:?}"
+                    "pcodec supports integer (i8..i64, u8..u64) and f16/f32/f64, got {data_type:?}"
                 ),
             });
         }
@@ -106,6 +106,9 @@ impl BlockCoder for Pcodec {
             (DataType::U64, ColumnData::U64(xs)) => {
                 simple_compress::<u64>(xs, &self.config).map_err(fail)?
             }
+            (DataType::F16, ColumnData::F16(xs)) => {
+                simple_compress::<half::f16>(xs, &self.config).map_err(fail)?
+            }
             (DataType::F32, ColumnData::F32(xs)) => {
                 simple_compress::<f32>(xs, &self.config).map_err(fail)?
             }
@@ -138,6 +141,7 @@ impl BlockCoder for Pcodec {
             DataType::U16 => ColumnData::U16(simple_decompress::<u16>(src).map_err(corrupt)?),
             DataType::U32 => ColumnData::U32(simple_decompress::<u32>(src).map_err(corrupt)?),
             DataType::U64 => ColumnData::U64(simple_decompress::<u64>(src).map_err(corrupt)?),
+            DataType::F16 => ColumnData::F16(simple_decompress::<half::f16>(src).map_err(corrupt)?),
             DataType::F32 => ColumnData::F32(simple_decompress::<f32>(src).map_err(corrupt)?),
             DataType::F64 => ColumnData::F64(simple_decompress::<f64>(src).map_err(corrupt)?),
             _ => unreachable!("validated in new()"),

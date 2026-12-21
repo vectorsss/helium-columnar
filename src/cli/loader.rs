@@ -42,7 +42,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use helium::optimizer::reshape_to_schema_type;
-use helium::{ColumnData, DataType, LogicalColumn, LogicalType, Schema, TimeUnit};
+use helium::{ColumnData, DataType, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16};
 
 /// A loaded dataset: column name, logical type, and data.
 pub type LoadedData = Vec<(String, LogicalType, LogicalColumn)>;
@@ -398,7 +398,27 @@ fn convert_column(
         (column, T::Decimal128 { scale: a, .. }, T::Decimal128 { scale: b, .. }) if a == b => {
             column
         }
-        (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. }) if a == b => column,
+        (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. })
+        | (column, T::Time { unit: a }, T::Time { unit: b })
+        | (column, T::Duration { unit: a }, T::Duration { unit: b })
+            if a == b =>
+        {
+            column
+        }
+        (column, T::Decimal256 { scale: a, .. }, T::Decimal256 { scale: b, .. }) if a == b => {
+            column
+        }
+        (column, T::Uuid, T::Uuid) => column,
+        (LogicalColumn::Uuid(values), _, T::Binary) => {
+            LogicalColumn::Binary(values.iter().map(|v| v.to_be_bytes().to_vec()).collect())
+        }
+        (LogicalColumn::Binary(blobs), _, T::Uuid) => LogicalColumn::Uuid(
+            blobs
+                .iter()
+                .map(|b| b.as_slice().try_into().map(u128::from_be_bytes))
+                .collect::<Result<_, _>>()
+                .context("a UUID must have 16 bytes")?,
+        ),
         (column, T::Dictionary { inner: a }, T::Dictionary { inner: b })
             if matches!((a.as_ref(), b.as_ref()), (T::Utf8, T::Utf8)) =>
         {
@@ -494,10 +514,24 @@ fn convert_column(
             let strings: Vec<_> = values.iter().map(|v| format!("{v}e-{scale}")).collect();
             strings_to_logical_column(&strings, to, &[])?
         }
+        (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }, to)
+            if !matches!(to, T::Utf8) =>
+        {
+            let strings: Vec<_> = values.iter().map(|v| format!("{v}e-{scale}")).collect();
+            strings_to_logical_column(&strings, to, &[])?
+        }
         (column, from, to) => {
             let strings = numbers_or_text(&column)
                 .filter(|_| {
-                    let time = |lt: &LogicalType| matches!(lt, T::Date { .. } | T::Datetime { .. });
+                    let time = |lt: &LogicalType| {
+                        matches!(
+                            lt,
+                            T::Date { .. }
+                                | T::Datetime { .. }
+                                | T::Time { .. }
+                                | T::Duration { .. }
+                        )
+                    };
                     // The numbers of other units mean something else.
                     !(time(from) && time(to))
                 })
@@ -523,6 +557,7 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
             ColumnData::U16(v) => text(v),
             ColumnData::U32(v) => text(v),
             ColumnData::U64(v) => text(v),
+            ColumnData::F16(v) => text(v),
             ColumnData::F32(v) => text(v),
             ColumnData::F64(v) => text(v),
             ColumnData::Bytes(_) => None,
@@ -534,7 +569,11 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
             .map(|b| String::from_utf8(b.clone()).ok())
             .collect(),
         LogicalColumn::Date32 { values } => text(values),
-        LogicalColumn::Date64 { values } | LogicalColumn::Datetime { values } => text(values),
+        LogicalColumn::Date64 { values }
+        | LogicalColumn::Datetime { values }
+        | LogicalColumn::Time { values }
+        | LogicalColumn::Duration { values } => text(values),
+        LogicalColumn::Uuid(v) => Some(v.iter().map(|&v| helium::format_uuid(v)).collect()),
         _ => None,
     }
 }
@@ -941,10 +980,19 @@ pub fn json_values_to_logical_column(
             // Validate that the key type is string-compatible.
             if !matches!(
                 key.as_ref(),
-                LogicalType::Utf8 | LogicalType::Primitive { .. } | LogicalType::Binary
+                LogicalType::Utf8
+                    | LogicalType::Primitive { .. }
+                    | LogicalType::Binary
+                    | LogicalType::Decimal128 { .. }
+                    | LogicalType::Decimal256 { .. }
+                    | LogicalType::Date { .. }
+                    | LogicalType::Datetime { .. }
+                    | LogicalType::Time { .. }
+                    | LogicalType::Duration { .. }
+                    | LogicalType::Uuid
             ) {
                 bail!(
-                    "JSON Map loader requires Utf8/Primitive/Binary keys; key type was {:?}",
+                    "the JSON loader does not support maps with keys of type {:?}",
                     key
                 );
             }
@@ -1069,7 +1117,11 @@ pub fn json_values_to_logical_column(
         // Semantic types: delegate to string parser.
         LogicalType::Decimal128 { .. }
         | LogicalType::Date { .. }
-        | LogicalType::Datetime { .. } => {
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. }
+        | LogicalType::Decimal256 { .. }
+        | LogicalType::Uuid => {
             let strs = json_values_to_strings(values);
             let nulls = json_null_sentinels();
             strings_to_logical_column(&strs, lt, &nulls)
@@ -1097,6 +1149,16 @@ fn pick_union_variant(
                 | (serde_json::Value::Bool(_), LogicalType::Bool)
                 | (serde_json::Value::String(_), LogicalType::Utf8)
                 | (serde_json::Value::String(_), LogicalType::Binary)
+                | (
+                    serde_json::Value::String(_),
+                    LogicalType::Decimal128 { .. }
+                        | LogicalType::Decimal256 { .. }
+                        | LogicalType::Date { .. }
+                        | LogicalType::Datetime { .. }
+                        | LogicalType::Time { .. }
+                        | LogicalType::Duration { .. }
+                        | LogicalType::Uuid
+                )
                 | (serde_json::Value::Object(_), LogicalType::Struct { .. })
                 | (serde_json::Value::Object(_), LogicalType::Map { .. })
                 | (serde_json::Value::Array(_), LogicalType::List { .. })
@@ -1204,7 +1266,7 @@ fn parse_json_records(
 /// - `Utf8`
 /// - `Binary`
 /// - `Bool`
-/// - `Decimal128`, `Date`, `Datetime`
+/// - `Decimal128`, `Decimal256`, `Date`, `Datetime`, `Time`, `Duration`, `Uuid`
 /// - `Dictionary` and `Nullable` of these
 ///
 /// Other types return an error with a clear message.
@@ -1316,6 +1378,47 @@ pub fn strings_to_logical_column(
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Datetime { values: v })
         }
+        LogicalType::Time { unit } | LogicalType::Duration { unit } => {
+            let is_time = matches!(lt, LogicalType::Time { .. });
+            let values = values
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    s.parse::<i64>()
+                        .ok()
+                        .or_else(|| parse_time(s, *unit).filter(|v| !is_time || *v >= 0))
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(if is_time {
+                LogicalColumn::Time { values }
+            } else {
+                LogicalColumn::Duration { values }
+            })
+        }
+        LogicalType::Decimal256 { scale, .. } => {
+            let values = values
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    parse_decimal256_str(s, *scale).with_context(|| {
+                        format!("row {i}: cannot parse {s:?} as a decimal with scale {scale}")
+                    })
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(LogicalColumn::Decimal256 { values })
+        }
+        LogicalType::Uuid => {
+            let values = values
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    helium::parse_uuid(s.trim())
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as a UUID"))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(LogicalColumn::Uuid(values))
+        }
     }
 }
 
@@ -1381,6 +1484,7 @@ fn parse_primitive_vec(values: &[String], dt: DataType) -> anyhow::Result<Column
         DataType::U16 => parse!(u16, U16),
         DataType::U32 => parse!(u32, U32),
         DataType::U64 => parse!(u64, U64),
+        DataType::F16 => parse!(f16, F16),
         DataType::F32 => parse!(f32, F32),
         DataType::F64 => parse!(f64, F64),
         DataType::Bytes => bail!("DataType::Bytes is an internal type and cannot be loaded"),
@@ -1417,7 +1521,12 @@ pub fn raw_bytes(lc: &LogicalColumn) -> usize {
         // Semantic types: fixed-width payloads.
         LogicalColumn::Decimal128 { values } => values.len() * 16,
         LogicalColumn::Date32 { values } => values.len() * 4,
-        LogicalColumn::Date64 { values } | LogicalColumn::Datetime { values } => values.len() * 8,
+        LogicalColumn::Date64 { values }
+        | LogicalColumn::Datetime { values }
+        | LogicalColumn::Time { values }
+        | LogicalColumn::Duration { values } => values.len() * 8,
+        LogicalColumn::Decimal256 { values } => values.len() * 32,
+        LogicalColumn::Uuid(v) => v.len() * 16,
         // Dictionary{inner}: dictionary bytes + 4 bytes per index.
         LogicalColumn::Dictionary {
             dictionary,
@@ -1431,6 +1540,7 @@ fn column_data_bytes(cd: &ColumnData) -> usize {
         ColumnData::I8(v) => v.len(),
         ColumnData::U8(v) => v.len(),
         ColumnData::I16(v) => v.len() * 2,
+        ColumnData::F16(v) => v.len() * 2,
         ColumnData::U16(v) => v.len() * 2,
         ColumnData::I32(v) => v.len() * 4,
         ColumnData::U32(v) => v.len() * 4,
@@ -1452,6 +1562,11 @@ fn column_data_bytes(cd: &ColumnData) -> usize {
 /// `None` if the text is not a number, does not fit, or has more fractional
 /// digits than `scale` that are not zero.
 fn parse_decimal128_str(s: &str, scale: u8) -> Option<i128> {
+    parse_decimal256_str(s, scale).and_then(|v| i128::try_from(v).ok())
+}
+
+/// Like [`parse_decimal128_str`], for 256 bits.
+fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
     let s = s.trim();
     let (mantissa, exponent) = match s.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
@@ -1461,18 +1576,65 @@ fn parse_decimal128_str(s: &str, scale: u8) -> Option<i128> {
     if !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let unscaled: i128 = format!("{int}{frac}").parse().ok()?;
-    if unscaled == 0 {
-        return Some(0);
+    let mut digits = format!("{int}{frac}");
+    if digits.parse::<I256>().ok()? == I256::default() {
+        return Some(I256::default());
     }
     let shift = i32::from(scale)
         .checked_add(exponent)?
         .checked_sub(i32::try_from(frac.len()).ok()?)?;
-    let factor = 10i128.checked_pow(shift.unsigned_abs())?;
+    // No 256-bit integer has more than 77 digits.
+    let zeros = usize::try_from(shift.unsigned_abs())
+        .ok()
+        .filter(|&n| n <= 100)?;
     if shift >= 0 {
-        unscaled.checked_mul(factor)
+        digits.push_str(&"0".repeat(zeros));
     } else {
-        (unscaled % factor == 0).then_some(unscaled / factor)
+        let end = digits.len().checked_sub(zeros)?;
+        if digits.split_off(end).bytes().any(|b| b != b'0') {
+            return None;
+        }
+    }
+    digits.parse().ok()
+}
+
+/// Parse a time of day or a duration (`HH:MM:SS`, optionally with a fraction and,
+/// for durations, a minus sign and more hours) as a count of `unit`s.
+///
+/// `None` if the text has another form, does not fit, or has fractional digits
+/// that `unit` cannot hold.
+fn parse_time(s: &str, unit: TimeUnit) -> Option<i64> {
+    let s = s.trim();
+    let (sign, s) = match s.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, s),
+    };
+    let mut parts = s.split(':');
+    let mut number = |max: u64| {
+        let part = parts.next()?;
+        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        part.parse::<u64>().ok().filter(|&n| digits && n <= max)
+    };
+    let (hh, mm) = (number(u64::MAX)?, number(59)?);
+    let seconds = parts.next()?;
+    let (whole, _) = seconds.split_once('.').unwrap_or((seconds, ""));
+    if parts.next().is_some() || whole.len() != 2 || whole.parse::<u64>().ok()? > 60 {
+        return None;
+    }
+    let digits = unit_digits(unit);
+    let seconds = parse_decimal128_str(seconds, digits)?;
+    let minutes = i128::from(hh) * 60 + i128::from(mm);
+    let ticks = minutes * 60 * 10i128.pow(u32::from(digits)) + seconds;
+    i64::try_from(sign * ticks).ok()
+}
+
+/// How many decimal digits `unit` has after the second.
+fn unit_digits(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Seconds => 0,
+        TimeUnit::Millis => 3,
+        TimeUnit::Micros => 6,
+        TimeUnit::Nanos => 9,
     }
 }
 
@@ -1500,12 +1662,7 @@ fn parse_date_millis(s: &str) -> Option<i64> {
 /// `None` if the text has another form, does not fit, or has fractional digits
 /// that `unit` cannot hold.
 fn parse_datetime(s: &str, unit: TimeUnit) -> Option<i64> {
-    let digits = match unit {
-        TimeUnit::Seconds => 0,
-        TimeUnit::Millis => 3,
-        TimeUnit::Micros => 6,
-        TimeUnit::Nanos => 9,
-    };
+    let digits = unit_digits(unit);
     let (date, time) = s.trim().split_once('T')?;
     let time = time.strip_suffix('Z').unwrap_or(time);
     let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));

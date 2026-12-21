@@ -1,29 +1,6 @@
-//! Decimals, dates and times as text, for CSV and JSON.
+//! Dates and times as text, for CSV and JSON.
 
 use crate::TimeUnit;
-
-/// Render an `i128` decimal value as a fixed-point string.
-///
-/// `scale` is the number of fractional digits.  If `scale == 0`, renders as an
-/// integer.  The decimal point is inserted at the correct position.
-pub(crate) fn format_decimal128(value: i128, scale: u8) -> String {
-    if scale == 0 {
-        return value.to_string();
-    }
-    let neg = value < 0;
-    let mag = value.unsigned_abs(); // u128
-    let s = mag.to_string();
-    let scale = scale as usize;
-    let result = if s.len() <= scale {
-        // Pad with leading zeros
-        let zeros = scale - s.len();
-        format!("0.{}{s}", "0".repeat(zeros))
-    } else {
-        let (int_part, frac_part) = s.split_at(s.len() - scale);
-        format!("{int_part}.{frac_part}")
-    };
-    if neg { format!("-{result}") } else { result }
-}
 
 /// Render an `i32` days-since-epoch value as ISO 8601 `YYYY-MM-DD`.
 ///
@@ -43,12 +20,7 @@ pub(crate) fn format_date64(millis: i64) -> String {
 /// `YYYY-MM-DDTHH:MM:SSZ`, with all the unit's fractional digits (3, 6 or 9)
 /// after the seconds when they are not all zero.
 pub(crate) fn format_datetime(value: i64, unit: TimeUnit) -> String {
-    let (per_second, digits) = match unit {
-        TimeUnit::Seconds => (1, 0),
-        TimeUnit::Millis => (1_000, 3),
-        TimeUnit::Micros => (1_000_000, 6),
-        TimeUnit::Nanos => (1_000_000_000, 9),
-    };
+    let (per_second, digits) = ticks(unit);
     let seconds = value.div_euclid(per_second);
     let fraction = value.rem_euclid(per_second);
     let date = days_to_date_string(seconds.div_euclid(86_400));
@@ -59,6 +31,41 @@ pub(crate) fn format_datetime(value: i64, unit: TimeUnit) -> String {
     } else {
         format!("{date}T{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}Z")
     }
+}
+
+/// Render a time of day or a duration as `HH:MM:SS`, with fractional digits like
+/// [`format_datetime`].
+///
+/// Durations may have a minus sign and more than two digits for the hours.
+pub(crate) fn format_time(value: i64, unit: TimeUnit) -> String {
+    let (per_second, digits) = ticks(unit);
+    let sign = if value < 0 { "-" } else { "" };
+    let value = value.unsigned_abs();
+    let (seconds, fraction) = (value / per_second as u64, value % per_second as u64);
+    let (hh, mm, ss) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    if fraction == 0 {
+        format!("{sign}{hh:02}:{mm:02}:{ss:02}")
+    } else {
+        format!("{sign}{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}")
+    }
+}
+
+/// How many `unit`s a second has, and with how many decimal digits.
+fn ticks(unit: TimeUnit) -> (i64, usize) {
+    match unit {
+        TimeUnit::Seconds => (1, 0),
+        TimeUnit::Millis => (1_000, 3),
+        TimeUnit::Micros => (1_000_000, 6),
+        TimeUnit::Nanos => (1_000_000_000, 9),
+    }
+}
+
+/// Whether `text` is a UUID in the form in which UUIDs are exported, so that
+/// storing it as a UUID keeps it unchanged.
+pub(crate) fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && !text.bytes().any(|b| b.is_ascii_uppercase())
+        && crate::parse_uuid(text).is_some()
 }
 
 /// Convert a count of days since 1970-01-01 (proleptic Gregorian) to
@@ -114,15 +121,26 @@ mod tests {
     }
 
     #[test]
-    fn decimals_follow_their_scale() {
-        for (value, scale, want) in [
-            (1234, 2, "12.34"),
-            (-5, 2, "-0.05"),
-            (0, 3, "0.000"),
-            (1234, 0, "1234"),
-            (-100, 2, "-1.00"),
+    fn times_and_durations_follow_their_unit() {
+        for (value, unit, want) in [
+            (0, TimeUnit::Seconds, "00:00:00"),
+            (86_399, TimeUnit::Seconds, "23:59:59"),
+            (3_723_004, TimeUnit::Millis, "01:02:03.004"),
+            (3_723_000_000, TimeUnit::Micros, "01:02:03"),
+            (-1, TimeUnit::Nanos, "-00:00:00.000000001"),
+            (360_000, TimeUnit::Seconds, "100:00:00"),
+            (i64::MIN, TimeUnit::Seconds, "-2562047788015215:30:08"),
         ] {
-            assert_eq!(format_decimal128(value, scale), want);
+            assert_eq!(format_time(value, unit), want);
         }
+    }
+
+    #[test]
+    fn only_exported_forms_are_uuids() {
+        let text = "0198c3a4-5e6f-7abc-8def-0123456789ab";
+        assert!(is_uuid(text));
+        assert!(!is_uuid(&text.to_uppercase()));
+        assert!(!is_uuid(&text.replace('-', "")));
+        assert!(!is_uuid(&text.replace('-', "0")));
     }
 }

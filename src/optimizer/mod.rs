@@ -38,9 +38,7 @@ pub mod picker;
 pub mod recursive;
 
 use crate::core::parallel;
-use crate::{
-    CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, Result, Schema,
-};
+use crate::{CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, Result, Schema};
 
 // ---------------------------------------------------------------------------
 // Schema-shape reconciliation

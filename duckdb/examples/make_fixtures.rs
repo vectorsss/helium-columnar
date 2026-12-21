@@ -11,8 +11,8 @@ use std::fs::File;
 
 use helium::schema::encodings::default_encodings;
 use helium::{
-    CoderRegistry, ColumnData, ColumnSpec, DataType, FieldSpec, HeliumWriter, LogicalColumn,
-    LogicalType, Schema, TimeUnit,
+    CoderRegistry, ColumnData, ColumnSpec, DataType, FieldSpec, HeliumWriter, I256, LogicalColumn,
+    LogicalType, Schema, TimeUnit, f16,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -204,6 +204,13 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
     let decimals = |ids: &[i64]| LogicalColumn::Decimal128 {
         values: ids.iter().map(|&id| 1_000 - i128::from(id)).collect(),
     };
+    let wide_type = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let wide = |factor: i128| LogicalColumn::Decimal256 {
+        values: ids
+            .iter()
+            .map(|&id| I256::from((1_000 - i128::from(id)) * factor))
+            .collect(),
+    };
     let time_type = |unit, zone: Option<&str>| LogicalType::Datetime {
         unit,
         timezone: zone.map(str::to_owned),
@@ -323,6 +330,66 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
             "tz_ns",
             time_type(TimeUnit::Nanos, Some("UTC")),
             times(ids.iter().map(|id| id * 1_000).collect()),
+        ),
+        (
+            "f16",
+            LogicalType::Primitive {
+                data_type: DataType::F16,
+            },
+            LogicalColumn::Primitive(ColumnData::F16(
+                ids.iter()
+                    .map(|id| f16::from_f64((id % 100) as f64 / 4.0))
+                    .collect(),
+            )),
+        ),
+        ("wide38", wide_type(38, 2), wide(1)),
+        ("wide76", wide_type(76, 30), wide(10i128.pow(30))),
+        (
+            "uuid",
+            nullable_type(LogicalType::Uuid),
+            nullable(LogicalColumn::Uuid(
+                // The highest hexadecimal digit differs, which sets and clears the top bit.
+                present_ids
+                    .iter()
+                    .map(|&id| ((id % 16) as u128) << 124 | id as u128)
+                    .collect(),
+            )),
+        ),
+        (
+            "time_s",
+            LogicalType::Time {
+                unit: TimeUnit::Seconds,
+            },
+            LogicalColumn::Time {
+                values: ids.to_vec(),
+            },
+        ),
+        (
+            "time_ns",
+            LogicalType::Time {
+                unit: TimeUnit::Nanos,
+            },
+            LogicalColumn::Time {
+                values: ids.to_vec(),
+            },
+        ),
+        (
+            "dur_ms",
+            LogicalType::Duration {
+                unit: TimeUnit::Millis,
+            },
+            LogicalColumn::Duration {
+                values: ids.iter().map(|id| 1_000 - id).collect(),
+            },
+        ),
+        (
+            "dur_ns",
+            LogicalType::Duration {
+                unit: TimeUnit::Nanos,
+            },
+            LogicalColumn::Duration {
+                values: ids.to_vec(),
+            },
         ),
     ]
 }

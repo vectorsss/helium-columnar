@@ -122,6 +122,19 @@ pub fn structural_candidates(
         "data" | "dict_data" => bytes_candidates(terminal),
 
         // -----------------------------------------------------------------------
+        // 16 bytes per UUID. The terminal coder alone is better when whole sequences
+        // of UUIDs repeat, such as the same devices in every scan.
+        // -----------------------------------------------------------------------
+        "uuid" => {
+            let mut candidates = vec![LeafCandidate::new("uuid", vec![CoderSpec::new("uuid")])];
+            // Without values there is nothing to measure, and `uuid` suits most.
+            if !data.is_empty() {
+                candidates.extend(bytes_candidates(terminal));
+            }
+            candidates
+        }
+
+        // -----------------------------------------------------------------------
         // Dictionary value columns — treat as data candidates of their type.
         // -----------------------------------------------------------------------
         _ if role.starts_with("dict_values") => data_candidates_for(data, terminal),
@@ -258,6 +271,13 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
                 LeafCandidate::new("u64:leb128", vec![CoderSpec::new("leb128"), tc()]),
                 LeafCandidate::new("u64:pcodec", vec![CoderSpec::new("pcodec")]),
             ]
+        }
+
+        ColumnData::F16(_) => {
+            vec![LeafCandidate::new(
+                "float:pcodec",
+                vec![CoderSpec::new("pcodec")],
+            )]
         }
 
         ColumnData::F32(_) | ColumnData::F64(_) => {

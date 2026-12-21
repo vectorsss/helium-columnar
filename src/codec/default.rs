@@ -9,6 +9,7 @@
 //! | I32 / I64         | delta → leb128 → zstd |
 //! | U8 / U16          | leb128 → zstd         |
 //! | U32 / U64         | delta → leb128 → zstd |
+//! | F16               | pcodec                |
 //! | F32 / F64         | gorilla → zstd        |
 //! | Bytes             | zstd                  |
 
@@ -54,6 +55,7 @@ pub(crate) fn default_specs_for(data_type: DataType) -> Vec<CoderSpec> {
         DataType::F32 | DataType::F64 => {
             vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]
         }
+        DataType::F16 => vec![CoderSpec::new("pcodec")],
         // Raw bytes: just zstd.
         DataType::Bytes => vec![CoderSpec::new("zstd")],
     }
@@ -92,6 +94,7 @@ mod tests {
             DataType::U16,
             DataType::U32,
             DataType::U64,
+            DataType::F16,
             DataType::F32,
             DataType::F64,
             DataType::Bytes,

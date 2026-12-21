@@ -9,7 +9,7 @@ Two complementary APIs:
   (`compress` / `decompress`, `write_he` / `read_he`); and
 - an **Arrow / pandas** API (`write_table` / `read_table`) that round-trips the
   full Helium type set — nullable, nested (Struct / List), and semantic
-  (Date / Datetime / Decimal) columns.
+  (Date / Datetime / Time / Duration / Decimal / UUID) columns.
 
 ## Installation (development)
 
@@ -36,7 +36,7 @@ assert (arr == out).all()
 ```
 
 Supported dtypes: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`,
-`f32`, `f64`.
+`f16`, `f32`, `f64`.
 
 ### Write and read a flat .he file (numpy / lists)
 
@@ -80,8 +80,10 @@ table = pyhelium.read_table("people.he")     # -> pyarrow.Table
 print(table.to_pandas())
 ```
 
-Nullable, `Struct`, `List`, `Date32`/`Date64`, `Timestamp`, and `Decimal128`
-columns all round-trip. Arrays cross the Rust/Python boundary via the Arrow C
+Nullable, `Struct`, `List`, `Map`, `Date32`/`Date64`, `Timestamp`,
+`Time32`/`Time64`, `Duration`, `Decimal128`/`Decimal256`, `HalfFloat` and
+`pa.uuid()` columns all round-trip. Dictionary columns, such as the categories of
+pandas, come back as their values, and `fixed_size_binary` as `binary`. Arrays cross the Rust/Python boundary via the Arrow C
 Data Interface (no IPC re-serialization).
 
 #### Encoding control

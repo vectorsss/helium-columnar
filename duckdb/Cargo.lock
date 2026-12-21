@@ -808,6 +808,7 @@ dependencies = [
  "blake3",
  "crc32c",
  "foldhash",
+ "half",
  "lz4_flex",
  "pco",
  "serde",

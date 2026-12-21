@@ -26,7 +26,7 @@
 //! | Boolean values only | `Bool` |
 //! | Integer + Boolean | `Primitive(I64)` (bool promotes to int) |
 //! | Integer + Float | `Primitive(F64)` (int promotes to float) |
-//! | Strings only | `Utf8` |
+//! | Strings only | `Utf8`; `Uuid` if all are UUIDs in lower case with hyphens |
 //! | Objects only | `Struct { fields }` (recursive) |
 //! | Arrays only | `List { inner }` (element type merged across all rows) |
 //! | `null` + one other type | `Nullable { inner: T }` |
@@ -52,6 +52,7 @@ use crate::{ColumnSpec, DataType, FieldSpec, HeliumError, LogicalType, Result, S
 
 use super::encodings::default_encodings;
 use super::row_view::RowView;
+use super::text::is_uuid;
 
 /// Maximum JSON nesting depth for type inference.
 ///
@@ -199,6 +200,8 @@ struct FieldAcc {
     seen_int: bool,
     seen_float: bool,
     seen_str: bool,
+    /// A string that is not a UUID.
+    seen_text: bool,
     seen_null: bool,
     obj_acc: Option<ObjAcc>,
     arr_acc: Option<Box<ArrAcc>>,
@@ -255,7 +258,10 @@ impl FieldAcc {
                     self.seen_float = true;
                 }
             }
-            serde_json::Value::String(_) => self.seen_str = true,
+            serde_json::Value::String(s) => {
+                self.seen_str = true;
+                self.seen_text = self.seen_text || !is_uuid(s);
+            }
             serde_json::Value::Object(obj) => {
                 if depth < JSON_MAX_DEPTH {
                     self.obj_acc
@@ -311,6 +317,8 @@ impl FieldAcc {
                 } else {
                     LogicalType::Utf8
                 }
+            } else if self.seen_str && !self.seen_text {
+                LogicalType::Uuid
             } else {
                 single_scalar_type(
                     self.seen_bool,
@@ -478,9 +486,11 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | `Primitive(float)` | JSON number (NaN → `null`) |
 /// | `Utf8` | JSON string |
 /// | `Binary` | JSON string (lowercase hex) |
-/// | `Decimal128` | JSON string with all the fractional digits of its scale |
+/// | `Decimal128`, `Decimal256` | JSON string with all the fractional digits of its scale |
 /// | `Date` | JSON string, `YYYY-MM-DD` |
 /// | `Datetime` | JSON string, `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the column's unit when there are any |
+/// | `Time`, `Duration` | JSON string, `HH:MM:SS`, with fractional seconds likewise |
+/// | `Uuid` | JSON string in lower case with hyphens |
 /// | `Nullable<T>` | `null` or T's form |
 /// | `Struct` | JSON object |
 /// | `List<T>` | JSON array |
@@ -614,7 +624,11 @@ fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<se
         LogicalColumn::Decimal128 { .. }
         | LogicalColumn::Date32 { .. }
         | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. } => view.text(row).map(Value::String),
+        | LogicalColumn::Datetime { .. }
+        | LogicalColumn::Time { .. }
+        | LogicalColumn::Duration { .. }
+        | LogicalColumn::Decimal256 { .. }
+        | LogicalColumn::Uuid(_) => view.text(row).map(Value::String),
     }
 }
 
@@ -655,6 +669,10 @@ fn column_data_to_json(cd: &crate::ColumnData, row: usize) -> serde_json::Value 
             .get(row)
             .map(|x| Value::Number((*x).into()))
             .unwrap_or(Value::Null),
+        ColumnData::F16(v) => v
+            .get(row)
+            .and_then(|x| serde_json::Number::from_f64(x.to_f64()))
+            .map_or(Value::Null, Value::Number),
         ColumnData::F32(v) => v
             .get(row)
             .map(|x| {

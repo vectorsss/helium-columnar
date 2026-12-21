@@ -552,3 +552,43 @@ def test_nested_dictionary_without_values(tmp_path):
     path = str(tmp_path / "empty_dictionary.he")
     pyhelium.write_table(path, pa.table({"l": lists}))
     assert pyhelium.read_table(path)["l"].to_pylist() == [[None], []]
+
+
+@pytest.mark.parametrize(
+    "arrow_type, values",
+    [
+        (pa.float16(), [0.5, None, -2.0]),
+        (pa.decimal256(60, 2), [decimal.Decimal("-1.25"), None, decimal.Decimal(10**57)]),
+        (pa.time32("s"), [1, None, 86_399]),
+        (pa.time64("ns"), [1_000, None, 86_399_999_999_000]),
+        (pa.duration("ms"), [-1, None, 2**60]),
+    ],
+)
+def test_types_come_back(tmp_path, arrow_type, values):
+    path = str(tmp_path / "t.he")
+    table = pa.table({"x": pa.array(values, arrow_type)})
+    pyhelium.write_table(path, table)
+    assert pyhelium.read_table(path).equals(table)
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pyarrow without a UUID type")
+def test_uuids_come_back(tmp_path):
+    path = str(tmp_path / "t.he")
+    storage = pa.array([b"0123456789abcdef", None, bytes(16)], pa.binary(16))
+    uuids = pa.ExtensionArray.from_storage(pa.uuid(), storage)
+    table = pa.table({"x": uuids, "s": pa.StructArray.from_arrays([uuids], ["id"])})
+    pyhelium.write_table(path, table)
+    assert pyhelium.read_table(path).equals(table)
+
+
+def test_categories_and_fixed_size_binary(tmp_path):
+    """They come back as strings and binary."""
+    path = str(tmp_path / "t.he")
+    table = pa.table(
+        {
+            "category": pa.array(["a", "b", None, "a"]).dictionary_encode(),
+            "fixed": pa.array([b"abc", None, b"def", b"ghi"], pa.binary(3)),
+        }
+    )
+    pyhelium.write_table(path, table)
+    assert pyhelium.read_table(path).to_pydict() == table.to_pydict()

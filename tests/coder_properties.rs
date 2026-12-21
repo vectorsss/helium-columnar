@@ -10,7 +10,7 @@ use arbtest::arbtest;
 use helium::{
     BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, DecimalFloat, Delta, DeltaMin,
     DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline, Rle, Snappy,
-    StageCoder, Zstd, compress, decompress,
+    StageCoder, UuidCoder, Zstd, compress, decompress,
 };
 
 // ---------------------------------------------------------------------------
@@ -510,6 +510,30 @@ fn pcodec_roundtrip_arbitrary_i64() {
         let encoded = pipeline.encode(ColumnData::I64(values.clone())).unwrap();
         let decoded = pipeline.decode(encoded).unwrap();
         assert_eq!(decoded, ColumnData::I64(values));
+        Ok(())
+    });
+}
+
+#[test]
+fn uuid_roundtrip_arbitrary() {
+    arbtest(|u| {
+        // Any UUIDs, and rows that repeat a few of them.
+        let mut values: Vec<[u8; 16]> = u.arbitrary()?;
+        let rows: Vec<u8> = u.arbitrary()?;
+        if !values.is_empty() {
+            let picked = rows.iter().map(|&r| values[usize::from(r) % values.len()]);
+            values = picked.collect();
+        }
+        let coder = UuidCoder::new().unwrap();
+        let values = ColumnData::Bytes(values.concat());
+        let encoded = coder.encode_block(&values).unwrap();
+        assert_eq!(coder.decode_block(&encoded).unwrap(), values);
+        // Damaged blocks may give an error or other values, but must not panic.
+        if let (ColumnData::Bytes(mut bytes), Ok(noise)) = (encoded, u.arbitrary::<[u8; 2]>()) {
+            let at = usize::from(noise[0]) % bytes.len();
+            bytes[at] ^= noise[1];
+            let _ = coder.decode_block(&ColumnData::Bytes(bytes));
+        }
         Ok(())
     });
 }

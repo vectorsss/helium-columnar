@@ -17,10 +17,10 @@
 //! | Parquet physical type | Logical / converted type | Helium `LogicalType` |
 //! |---|---|---|
 //! | `BOOLEAN` | — | `Bool` |
-//! | any | `DECIMAL` | `Decimal128 { precision, scale }`; `Binary` with more than 38 digits |
+//! | any | `DECIMAL` | `Decimal128 { precision, scale }`; `Decimal256` with more than 38 digits; `Binary` with more than 76 |
 //! | `INT32` | — | `Primitive(I32)` |
 //! | `INT32` | `DATE` | `Date { Days }` |
-//! | `INT32` | `TIME` | `Primitive(I32)` (time-of-day out of scope) |
+//! | `INT32` / `INT64` | `TIME` | `Time { unit }` |
 //! | `INT32` | `Integer { bits=8, signed=false }` | `Primitive(U8)` |
 //! | `INT32` | `Integer { bits=8, signed=true }` | `Primitive(I8)` |
 //! | `INT32` | `Integer { bits=16, signed=false }` | `Primitive(U16)` |
@@ -35,7 +35,8 @@
 //! | `BYTE_ARRAY` | `UTF8` / `String` | `Utf8` |
 //! | `BYTE_ARRAY` | `ENUM` / `Enum` | `Dictionary { inner: Utf8 }` |
 //! | `BYTE_ARRAY` | — | `Binary` |
-//! | `FIXED_LEN_BYTE_ARRAY` | `UUID` | `Binary` |
+//! | `FIXED_LEN_BYTE_ARRAY` | `UUID` | `Uuid` |
+//! | `FIXED_LEN_BYTE_ARRAY` | `FLOAT16` | `Primitive(F16)` |
 //! | `FIXED_LEN_BYTE_ARRAY` | — | `Binary` |
 //! | Group with `LIST` annotation | — | `List { inner }` |
 //! | Group with `MAP` annotation | — | `Map { key, value }` |
@@ -46,10 +47,6 @@
 //!
 //! # Limitations
 //!
-//! * `Time` (time-of-day, `INT32`/`INT64` with `TIME` logical type) is out of
-//!   scope for this version — Helium has no time-of-day type yet.  These columns
-//!   fall back to `Primitive(I32)` / `Primitive(I64)`.
-//! * `UUID` (`FIXED_LEN_BYTE_ARRAY(16)`) maps to `Binary` (no semantic hint yet).
 //! * Non-standard `LIST` / `MAP` nesting patterns fall back to treating the
 //!   group as a `Struct`.
 //! * Recursive / self-referential Parquet schemas are not supported.
@@ -200,10 +197,13 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
         _ => None,
     };
     if let Some((precision, scale)) = decimal {
-        let small = |n: i32| u8::try_from(n).ok().filter(|&n| n <= 38);
+        let small = |n: i32| u8::try_from(n).ok().filter(|&n| n <= 76);
         return Ok(match (small(precision), small(scale)) {
-            (Some(precision), Some(scale)) => LogicalType::Decimal128 { precision, scale },
-            // More digits than Decimal128 has.
+            (Some(precision), Some(scale)) if precision <= 38 => {
+                LogicalType::Decimal128 { precision, scale }
+            }
+            (Some(precision), Some(scale)) => LogicalType::Decimal256 { precision, scale },
+            // More digits than Decimal256 has.
             _ => LogicalType::Binary,
         });
     }
@@ -224,7 +224,13 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
             data_type: DataType::F64,
         },
         PqPhysical::BYTE_ARRAY => translate_byte_array(logical, converted),
-        PqPhysical::FIXED_LEN_BYTE_ARRAY => LogicalType::Binary,
+        PqPhysical::FIXED_LEN_BYTE_ARRAY => match logical {
+            Some(PqLogical::Uuid) => LogicalType::Uuid,
+            Some(PqLogical::Float16) => LogicalType::Primitive {
+                data_type: DataType::F16,
+            },
+            _ => LogicalType::Binary,
+        },
     };
     Ok(lt)
 }
@@ -235,9 +241,8 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
             PqLogical::Date => LogicalType::Date {
                 unit: DateUnit::Days,
             },
-            // Time: out of scope — no Helium Time-of-day type yet; fall back to I32.
-            PqLogical::Time { .. } => LogicalType::Primitive {
-                data_type: DataType::I32,
+            PqLogical::Time { .. } => LogicalType::Time {
+                unit: TimeUnit::Millis,
             },
             PqLogical::Integer {
                 bit_width,
@@ -271,8 +276,8 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
         ConvertedType::DATE => LogicalType::Date {
             unit: DateUnit::Days,
         },
-        ConvertedType::TIME_MILLIS => LogicalType::Primitive {
-            data_type: DataType::I32,
+        ConvertedType::TIME_MILLIS => LogicalType::Time {
+            unit: TimeUnit::Millis,
         },
         ConvertedType::UINT_8 => LogicalType::Primitive {
             data_type: DataType::U8,
@@ -324,9 +329,11 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
                     timezone,
                 }
             }
-            // Time of day: out of scope — no Helium Time-of-day type yet; fall back to I64.
-            PqLogical::Time { .. } => LogicalType::Primitive {
-                data_type: DataType::I64,
+            PqLogical::Time { unit, .. } => LogicalType::Time {
+                unit: match unit {
+                    parquet::basic::TimeUnit::NANOS => TimeUnit::Nanos,
+                    _ => TimeUnit::Micros,
+                },
             },
             PqLogical::Integer {
                 bit_width,
@@ -353,8 +360,8 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
             unit: TimeUnit::Micros,
             timezone: Some("UTC".to_string()),
         },
-        ConvertedType::TIME_MICROS => LogicalType::Primitive {
-            data_type: DataType::I64,
+        ConvertedType::TIME_MICROS => LogicalType::Time {
+            unit: TimeUnit::Micros,
         },
         ConvertedType::UINT_64 => LogicalType::Primitive {
             data_type: DataType::U64,
@@ -375,7 +382,6 @@ fn translate_byte_array(logical: Option<&PqLogical>, converted: ConvertedType) -
             PqLogical::Enum => LogicalType::Dictionary {
                 inner: Box::new(LogicalType::Utf8),
             },
-            PqLogical::Uuid => LogicalType::Binary,
             _ => LogicalType::Binary,
         };
     }

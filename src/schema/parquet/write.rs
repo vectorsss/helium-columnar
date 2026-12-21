@@ -24,9 +24,10 @@ use super::pq_error;
 /// Dictionaries are written as plain columns, for which Parquet builds its own
 /// dictionaries. Lists and maps have the standard three-level structure.
 ///
-/// Parquet has no timestamps in seconds: they are written in milliseconds. It
+/// Parquet has no times in seconds: they are written in milliseconds. It
 /// keeps whether a `Datetime` has a time zone, but not its name. Dates are
-/// written in days.
+/// written in days. Parquet has no durations: they are written as integers,
+/// without their unit.
 ///
 /// A single row group is written.
 ///
@@ -178,6 +179,11 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
             DataType::U16 => leaf(INT32, integer(16, false)),
             DataType::U32 => leaf(INT32, integer(32, false)),
             DataType::U64 => leaf(INT64, integer(64, false)),
+            DataType::F16 => PqType::primitive_type_builder(name, FIXED_LEN_BYTE_ARRAY)
+                .with_length(2)
+                .with_repetition(repetition)
+                .with_logical_type(Some(PqLogical::Float16))
+                .build(),
             DataType::F32 => leaf(FLOAT, None),
             DataType::F64 => leaf(DOUBLE, None),
             DataType::Bytes => return Err(unsupported("raw bytes")),
@@ -197,10 +203,35 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
                 },
             }),
         ),
-        LogicalType::Decimal128 { precision, scale } => {
+        LogicalType::Time { unit } => {
+            let (physical, unit) = match unit {
+                TimeUnit::Seconds | TimeUnit::Millis => (INT32, PqTimeUnit::MILLIS),
+                TimeUnit::Micros => (INT64, PqTimeUnit::MICROS),
+                TimeUnit::Nanos => (INT64, PqTimeUnit::NANOS),
+            };
+            leaf(
+                physical,
+                Some(PqLogical::Time {
+                    is_adjusted_to_u_t_c: false,
+                    unit,
+                }),
+            )
+        }
+        LogicalType::Duration { .. } => leaf(INT64, integer(64, true)),
+        LogicalType::Uuid => PqType::primitive_type_builder(name, FIXED_LEN_BYTE_ARRAY)
+            .with_length(16)
+            .with_repetition(repetition)
+            .with_logical_type(Some(PqLogical::Uuid))
+            .build(),
+        LogicalType::Decimal128 { precision, scale }
+        | LogicalType::Decimal256 { precision, scale } => {
+            let length = match lt {
+                LogicalType::Decimal128 { .. } => 16,
+                _ => 32,
+            };
             let (precision, scale) = (i32::from(*precision), i32::from(*scale));
             PqType::primitive_type_builder(name, FIXED_LEN_BYTE_ARRAY)
-                .with_length(16)
+                .with_length(length)
                 .with_precision(precision)
                 .with_scale(scale)
                 .with_repetition(repetition)
@@ -379,6 +410,7 @@ fn write_leaf<W: std::io::Write + Send>(
                 ColumnData::U16(v) => put_as!(Int32Type, v, i32),
                 ColumnData::U32(v) => put_as!(Int32Type, v, i32),
                 ColumnData::U64(v) => put_as!(Int64Type, v, i64),
+                ColumnData::F16(v) => put!(FixedLenByteArrayType, &fixed(v, |x| x.to_le_bytes())),
                 ColumnData::F32(v) => put!(FloatType, v),
                 ColumnData::F64(v) => put!(DoubleType, v),
                 ColumnData::Bytes(_) => return Err(unsupported("raw bytes")),
@@ -394,12 +426,29 @@ fn write_leaf<W: std::io::Write + Send>(
             put!(ByteArrayType, &data)
         }
         (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
-            let data: Vec<FixedLenByteArray> = values
-                .iter()
-                .map(|v| v.to_be_bytes().to_vec().into())
-                .collect();
-            put!(FixedLenByteArrayType, &data)
+            put!(FixedLenByteArrayType, &fixed(values, |v| v.to_be_bytes()))
         }
+        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { .. }) => {
+            put!(FixedLenByteArrayType, &fixed(values, |v| v.to_be_bytes()))
+        }
+        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
+            put!(FixedLenByteArrayType, &fixed(values, |v| v.to_be_bytes()))
+        }
+        (LogicalColumn::Duration { values }, LogicalType::Duration { .. }) => {
+            put!(Int64Type, values)
+        }
+        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => match unit {
+            TimeUnit::Micros | TimeUnit::Nanos => put!(Int64Type, values),
+            TimeUnit::Seconds | TimeUnit::Millis => {
+                let factor = if *unit == TimeUnit::Seconds { 1_000 } else { 1 };
+                let millis = values
+                    .iter()
+                    .map(|v| i32::try_from(v.checked_mul(factor)?).ok())
+                    .collect::<Option<Vec<i32>>>()
+                    .ok_or_else(|| out_of_range("a time in milliseconds"))?;
+                put!(Int32Type, &millis)
+            }
+        },
         (LogicalColumn::Date32 { values }, LogicalType::Date { .. }) => put!(Int32Type, values),
         (LogicalColumn::Date64 { values }, LogicalType::Date { .. }) => {
             let days = values
@@ -425,6 +474,16 @@ fn write_leaf<W: std::io::Write + Send>(
     }
     .map_err(|e| pq_error("column write", e))?;
     writer.close().map_err(|e| pq_error("column close", e))
+}
+
+fn fixed<T: Copy, const N: usize>(
+    values: &[T],
+    to_bytes: impl Fn(T) -> [u8; N],
+) -> Vec<FixedLenByteArray> {
+    values
+        .iter()
+        .map(|&v| to_bytes(v).to_vec().into())
+        .collect()
 }
 
 fn out_of_range(what: &str) -> HeliumError {
@@ -462,7 +521,7 @@ fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
     }
     Ok(Cow::Owned(match dictionary {
         LogicalColumn::Primitive(numbers) => LogicalColumn::Primitive(take_numbers!(
-            numbers, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64
+            numbers, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64
         )),
         LogicalColumn::Bool(values) => LogicalColumn::Bool(take(values, indices)?),
         LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
@@ -479,6 +538,16 @@ fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
         LogicalColumn::Datetime { values } => LogicalColumn::Datetime {
             values: take(values, indices)?,
         },
+        LogicalColumn::Time { values } => LogicalColumn::Time {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Duration { values } => LogicalColumn::Duration {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Decimal256 { values } => LogicalColumn::Decimal256 {
+            values: take(values, indices)?,
+        },
+        LogicalColumn::Uuid(values) => LogicalColumn::Uuid(take(values, indices)?),
         _ => return Err(unsupported("a Dictionary of nested or nullable values")),
     }))
 }

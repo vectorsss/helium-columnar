@@ -24,7 +24,7 @@ helium = { path = "..", package = "helium-columnar", default-features = false, f
 # (one wheel per platform instead of one per Python minor version).
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
 # numpy crate bridges PyO3 <-> ndarray <-> numpy arrays. 0.24 tracks pyo3 0.24.
-numpy = { version = "0.24" }
+numpy = { version = "0.24", features = ["half"] }
 # arrow with the `pyarrow` feature provides the Arrow C Data Interface FFI
 # (RecordBatch / Schema / ArrayData <-> pyarrow). Pinned to the same major (55)
 # the helium crate uses so the `ArrayRef` / `RecordBatch` types are identical

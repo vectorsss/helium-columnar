@@ -36,22 +36,18 @@
 //!
 //! # Avro logical types
 //!
-//! Logical types are accepted but the semantic hint is not yet propagated —
-//! `ColumnSpec::meta` does not yet exist in `helium-core`. A `// TODO(meta):`
-//! comment marks each site. Once `ColumnSpec::meta` is added, the hints
-//! should flow through.
-//!
 //! | Avro logicalType | Base Avro type | Helium `LogicalType` |
 //! |---|---|---|
-//! | `date` | `int` | `Primitive(I32)` |
-//! | `time-millis` | `int` | `Primitive(I32)` |
-//! | `time-micros` | `long` | `Primitive(I64)` |
-//! | `timestamp-millis` | `long` | `Primitive(I64)` |
-//! | `timestamp-micros` | `long` | `Primitive(I64)` |
-//! | `local-timestamp-millis` | `long` | `Primitive(I64)` |
-//! | `local-timestamp-micros` | `long` | `Primitive(I64)` |
-//! | `decimal` | `bytes` / `fixed` | `Binary` |
-//! | `uuid` | `string` | `Binary` (16-byte binary UUID) |
+//! | `date` | `int` | `Date { Days }` |
+//! | `time-millis` | `int` | `Time { Millis }` |
+//! | `time-micros` | `long` | `Time { Micros }` |
+//! | `timestamp-millis` | `long` | `Datetime { Millis }` |
+//! | `timestamp-micros` | `long` | `Datetime { Micros }` |
+//! | `local-timestamp-millis` | `long` | `Datetime { Millis }` |
+//! | `local-timestamp-micros` | `long` | `Datetime { Micros }` |
+//! | `decimal` | `bytes` / `fixed` | `Decimal128`; `Decimal256` with more than 38 digits; `Binary` with more than 76 |
+//! | `uuid` | `string` / `fixed` | `Uuid` |
+//! | `duration` | `fixed` | `Binary` (12 bytes) |
 //!
 //! # Union variant naming
 //!
@@ -370,18 +366,17 @@ fn parse_type_object(
             reason: "Avro \"null\" type is only valid inside a union".into(),
         }),
         "boolean" => Ok(LogicalType::Bool),
-        "int" => {
-            match logical_type {
-                Some("date") => Ok(LogicalType::Date {
-                    unit: DateUnit::Days,
-                }),
-                // time-millis: Helium has no Time-of-day type yet; fall back to I32.
-                // Documented limitation: see avro.rs module doc.
-                _ => Ok(LogicalType::Primitive {
-                    data_type: DataType::I32,
-                }),
-            }
-        }
+        "int" => match logical_type {
+            Some("date") => Ok(LogicalType::Date {
+                unit: DateUnit::Days,
+            }),
+            Some("time-millis") => Ok(LogicalType::Time {
+                unit: TimeUnit::Millis,
+            }),
+            _ => Ok(LogicalType::Primitive {
+                data_type: DataType::I32,
+            }),
+        },
         "long" => {
             match logical_type {
                 Some("timestamp-millis") => {
@@ -409,7 +404,9 @@ fn parse_type_object(
                     unit: TimeUnit::Micros,
                     timezone: None,
                 }),
-                // time-micros: out of scope (no Helium Time-of-day type yet); fall back.
+                Some("time-micros") => Ok(LogicalType::Time {
+                    unit: TimeUnit::Micros,
+                }),
                 _ => Ok(LogicalType::Primitive {
                     data_type: DataType::I64,
                 }),
@@ -421,38 +418,16 @@ fn parse_type_object(
         "double" => Ok(LogicalType::Primitive {
             data_type: DataType::F64,
         }),
-        "bytes" => {
-            match logical_type {
-                Some("decimal") => {
-                    // Extract precision/scale from the type object.
-                    let precision = obj
-                        .get("precision")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(38)
-                        .min(38) as u8;
-                    let scale = obj
-                        .get("scale")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0)
-                        .min(precision as u64) as u8;
-                    if precision > 38 {
-                        return Err(HeliumError::Schema {
-                            column: "<root>".into(),
-                            reason: format!(
-                                "Avro decimal precision {precision} exceeds Helium \
-                                 Decimal128 maximum of 38"
-                            ),
-                        });
-                    }
-                    Ok(LogicalType::Decimal128 { precision, scale })
-                }
-                _ => Ok(LogicalType::Binary),
+        "bytes" => match logical_type {
+            Some("decimal") => {
+                let precision = obj.get("precision").and_then(|v| v.as_u64()).unwrap_or(38);
+                let scale = obj.get("scale").and_then(|v| v.as_u64()).unwrap_or(0);
+                Ok(decimal_type(precision, scale))
             }
-        }
+            _ => Ok(LogicalType::Binary),
+        },
         "string" => match logical_type {
-            // TODO(meta): carry "uuid" semantic hint (16-byte binary UUID)
-            // once ColumnSpec::meta exists.
-            Some("uuid") => Ok(LogicalType::Binary),
+            Some("uuid") => Ok(LogicalType::Uuid),
             _ => Ok(LogicalType::Utf8),
         },
         "record" => parse_record_type(obj, ctx, depth),
@@ -596,15 +571,10 @@ fn parse_map_type(
     })
 }
 
-/// Parse an Avro `fixed` → [`LogicalType::Binary`].
+/// Parse an Avro `fixed` → [`LogicalType::Binary`], or the type of a decimal or UUID.
 ///
 /// The fixed size is validated but not stored in the `LogicalType` since there
-/// is no `Binary(size)` variant in helium-core. The size constraint would be
-/// carried as a semantic hint once `ColumnSpec::meta` is available.
-///
-/// # TODO(meta)
-/// Once `ColumnSpec::meta: Option<HashMap<String, String>>` is added to
-/// `helium-core`, carry `{"fixed_size": "<N>"}` for downstream validation.
+/// is no `Binary(size)` variant.
 fn parse_fixed_type(
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &mut ParseContext,
@@ -624,13 +594,15 @@ fn parse_fixed_type(
             .insert(name.to_string(), serde_json::Value::Object(obj.clone()));
     }
 
-    // Avro `decimal` logicalType on `fixed` → Decimal128 when precision is present.
+    if logical_type == Some("uuid") {
+        return Ok(LogicalType::Uuid);
+    }
+    // Avro `decimal` logicalType on `fixed` → a decimal when precision is present.
     if matches!(logical_type, Some("decimal"))
         && let Some(precision) = obj.get("precision").and_then(|v| v.as_u64())
     {
-        let precision = precision.min(38) as u8;
-        let scale = obj.get("scale").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-        return Ok(LogicalType::Decimal128 { precision, scale });
+        let scale = obj.get("scale").and_then(|v| v.as_u64()).unwrap_or(0);
+        return Ok(decimal_type(precision, scale));
     }
 
     Ok(LogicalType::Binary)
@@ -639,6 +611,18 @@ fn parse_fixed_type(
 // ---------------------------------------------------------------------------
 // Union parser
 // ---------------------------------------------------------------------------
+
+/// The type for decimals with `precision` digits, `Binary` if there is none.
+fn decimal_type(precision: u64, scale: u64) -> LogicalType {
+    let digits = |n: u64| u8::try_from(n).ok().filter(|&n| n <= 76);
+    match (digits(precision), digits(scale)) {
+        (Some(precision), Some(scale)) if precision <= 38 => {
+            LogicalType::Decimal128 { precision, scale }
+        }
+        (Some(precision), Some(scale)) => LogicalType::Decimal256 { precision, scale },
+        _ => LogicalType::Binary,
+    }
+}
 
 /// Parse an Avro union (JSON array of type expressions).
 ///
@@ -1091,6 +1075,14 @@ fn avro_values_to_logical_column(
                         .collect::<Result<_>>()?;
                     ColumnData::U64(v)
                 }
+                DataType::F16 => {
+                    let v = values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, val)| avro_to_f32(val, i).map(crate::f16::from_f32))
+                        .collect::<Result<_>>()?;
+                    ColumnData::F16(v)
+                }
                 DataType::F32 => {
                     let v: Vec<f32> = values
                         .iter()
@@ -1448,6 +1440,57 @@ fn avro_values_to_logical_column(
             }
             Ok(LogicalColumn::Datetime { values: out })
         }
+        LogicalType::Time { unit } => {
+            let mut out = Vec::with_capacity(values.len());
+            for (i, val) in values.iter().enumerate() {
+                out.push(match (val, unit) {
+                    (AV::TimeMillis(n), TimeUnit::Millis) => i64::from(*n),
+                    (AV::TimeMicros(n), TimeUnit::Micros) => *n,
+                    _ => avro_to_i64(val, i)?,
+                });
+            }
+            Ok(LogicalColumn::Time { values: out })
+        }
+        LogicalType::Duration { .. } => {
+            let values = values
+                .iter()
+                .enumerate()
+                .map(|(i, val)| avro_to_i64(val, i))
+                .collect::<Result<_>>()?;
+            Ok(LogicalColumn::Duration { values })
+        }
+        LogicalType::Decimal256 { .. } => {
+            let mut out = Vec::with_capacity(values.len());
+            for (i, val) in values.iter().enumerate() {
+                let bytes = match val {
+                    AV::Decimal(d) => d.try_into().map_err(|e| {
+                        HeliumError::Format(format!("row {i}: Avro Decimal→bytes failed: {e}"))
+                    })?,
+                    _ => avro_to_bytes(val, i)?,
+                };
+                out.push(crate::I256::from_be_slice(&bytes).ok_or_else(|| {
+                    HeliumError::Format(format!("row {i}: a decimal has more than 256 bits"))
+                })?);
+            }
+            Ok(LogicalColumn::Decimal256 { values: out })
+        }
+        LogicalType::Uuid => {
+            let mut out = Vec::with_capacity(values.len());
+            for (i, val) in values.iter().enumerate() {
+                let uuid = match val {
+                    AV::Uuid(uuid) => Some(uuid.as_u128()),
+                    AV::String(s) => crate::parse_uuid(s),
+                    AV::Bytes(b) | AV::Fixed(_, b) => {
+                        b.as_slice().try_into().ok().map(u128::from_be_bytes)
+                    }
+                    _ => None,
+                };
+                out.push(uuid.ok_or_else(|| {
+                    HeliumError::Format(format!("row {i}: expected a UUID, got {val:?}"))
+                })?);
+            }
+            Ok(LogicalColumn::Uuid(out))
+        }
     }
 }
 
@@ -1482,6 +1525,15 @@ fn pick_union_variant_by_shape(
                 )
                 | (LogicalType::Utf8, AV::String(_) | AV::Enum(_, _))
                 | (LogicalType::Binary, AV::Bytes(_) | AV::Fixed(_, _))
+                | (
+                    LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. },
+                    AV::Decimal(_)
+                )
+                | (
+                    LogicalType::Time { .. },
+                    AV::TimeMillis(_) | AV::TimeMicros(_)
+                )
+                | (LogicalType::Uuid, AV::Uuid(_))
                 | (LogicalType::Struct { .. }, AV::Record(_))
                 | (LogicalType::List { .. }, AV::Array(_))
                 | (LogicalType::Map { .. }, AV::Map(_))
@@ -1633,6 +1685,7 @@ fn avro_to_bytes(val: &apache_avro::types::Value, row: usize) -> Result<Vec<u8>>
         AV::Bytes(b) => Ok(b.clone()),
         AV::Fixed(_, b) => Ok(b.clone()),
         AV::String(s) => Ok(s.as_bytes().to_vec()),
+        AV::Duration(d) => Ok(<[u8; 12]>::from(*d).to_vec()),
         other => Err(HeliumError::Format(format!(
             "row {row}: expected bytes/fixed for Binary, got {other:?}"
         ))),
@@ -1755,6 +1808,24 @@ fn helium_lt_to_avro_json(lt: &LogicalType, context: &str) -> Result<serde_json:
                 TimeUnit::Seconds | TimeUnit::Nanos => Ok(serde_json::Value::String("long".into())),
             }
         }
+        LogicalType::Time { unit } => Ok(match unit {
+            TimeUnit::Seconds | TimeUnit::Millis => {
+                serde_json::json!({ "type": "int", "logicalType": "time-millis" })
+            }
+            TimeUnit::Micros => {
+                serde_json::json!({ "type": "long", "logicalType": "time-micros" })
+            }
+            TimeUnit::Nanos => serde_json::Value::String("long".into()),
+        }),
+        // An Avro `duration` counts months, days and milliseconds.
+        LogicalType::Duration { .. } => Ok(serde_json::Value::String("long".into())),
+        LogicalType::Decimal256 { precision, scale } => Ok(serde_json::json!({
+            "type": "bytes",
+            "logicalType": "decimal",
+            "precision": precision,
+            "scale": scale,
+        })),
+        LogicalType::Uuid => Ok(serde_json::json!({ "type": "string", "logicalType": "uuid" })),
     }
 }
 
@@ -1762,7 +1833,7 @@ fn helium_dt_to_avro_type_name(dt: DataType) -> &'static str {
     match dt {
         DataType::I8 | DataType::I16 | DataType::I32 | DataType::U8 | DataType::U16 => "int",
         DataType::I64 | DataType::U32 | DataType::U64 => "long",
-        DataType::F32 => "float",
+        DataType::F16 | DataType::F32 => "float",
         DataType::F64 => "double",
         DataType::Bytes => "bytes",
     }
@@ -1873,6 +1944,34 @@ fn logical_column_to_avro_value(
             let v = values.get(row_idx).copied().unwrap_or(0i64);
             Ok(AV::Long(v))
         }
+        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => {
+            let v = values.get(row_idx).copied().unwrap_or(0i64);
+            let millis = match unit {
+                TimeUnit::Seconds => v.checked_mul(1_000),
+                TimeUnit::Millis => Some(v),
+                TimeUnit::Micros => return Ok(AV::TimeMicros(v)),
+                TimeUnit::Nanos => return Ok(AV::Long(v)),
+            };
+            millis
+                .and_then(|v| i32::try_from(v).ok())
+                .map(AV::TimeMillis)
+                .ok_or_else(|| {
+                    HeliumError::Format(format!(
+                        "row {row_idx}: a time is too large for milliseconds in Avro"
+                    ))
+                })
+        }
+        (LogicalColumn::Duration { values }, LogicalType::Duration { .. }) => {
+            Ok(AV::Long(values.get(row_idx).copied().unwrap_or(0i64)))
+        }
+        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { .. }) => {
+            let v = values.get(row_idx).copied().unwrap_or_default();
+            Ok(AV::Decimal(v.to_be_bytes().into()))
+        }
+        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
+            let v = values.get(row_idx).copied().unwrap_or(0);
+            Ok(AV::Uuid(apache_avro::Uuid::from_u128(v)))
+        }
         (_, lt) => Err(HeliumError::Format(format!(
             "cannot convert column to Avro: its data does not match type {lt:?}"
         ))),
@@ -1890,6 +1989,7 @@ fn column_data_row_to_avro(cd: &ColumnData, row: usize) -> apache_avro::types::V
         ColumnData::U16(v) => AV::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::U32(v) => AV::Long(*v.get(row).unwrap_or(&0) as i64),
         ColumnData::U64(v) => AV::Long(*v.get(row).unwrap_or(&0) as i64),
+        ColumnData::F16(v) => AV::Float(v.get(row).map_or(0.0, |x| x.to_f32())),
         ColumnData::F32(v) => AV::Float(*v.get(row).unwrap_or(&0.0)),
         ColumnData::F64(v) => AV::Double(*v.get(row).unwrap_or(&0.0)),
         ColumnData::Bytes(v) => AV::Bytes(v.clone()),
@@ -1929,6 +2029,7 @@ fn logical_column_row_count(lc: &LogicalColumn) -> usize {
             ColumnData::U16(v) => v.len(),
             ColumnData::U32(v) => v.len(),
             ColumnData::U64(v) => v.len(),
+            ColumnData::F16(v) => v.len(),
             ColumnData::F32(v) => v.len(),
             ColumnData::F64(v) => v.len(),
             ColumnData::Bytes(v) => v.len(),
@@ -1949,7 +2050,11 @@ fn logical_column_row_count(lc: &LogicalColumn) -> usize {
         LogicalColumn::Decimal128 { values } => values.len(),
         LogicalColumn::Date32 { values } => values.len(),
         LogicalColumn::Date64 { values } => values.len(),
-        LogicalColumn::Datetime { values } => values.len(),
+        LogicalColumn::Datetime { values }
+        | LogicalColumn::Time { values }
+        | LogicalColumn::Duration { values } => values.len(),
+        LogicalColumn::Decimal256 { values } => values.len(),
+        LogicalColumn::Uuid(v) => v.len(),
     }
 }
 

@@ -185,6 +185,7 @@ on Linux with DuckDB 2.0.1.
 | `Primitive { U16 }` | `USMALLINT` |
 | `Primitive { U32 }` | `UINTEGER` |
 | `Primitive { U64 }` | `UBIGINT` |
+| `Primitive { F16 }` | `FLOAT` |
 | `Primitive { F32 }` | `FLOAT` |
 | `Primitive { F64 }` | `DOUBLE` |
 | `Bool` | `BOOLEAN` |
@@ -196,6 +197,10 @@ on Linux with DuckDB 2.0.1.
 | `List { inner }` | `LIST(inner)` |
 | `Map { key, value }` | `MAP(key, value)` |
 | `Decimal128 { p, s }` | `DECIMAL(p, s)` |
+| `Decimal256 { p, s }` | `DECIMAL(p, s)`; `VARCHAR` with more than 38 digits |
+| `Uuid` | `UUID` |
+| `Time { unit }` | `TIME`; `TIME_NS` for nanoseconds |
+| `Duration { unit }` | `INTERVAL`; `BIGINT` for nanoseconds |
 | `Date { Days }` | `DATE` |
 | `Date { Millis }` | `BIGINT` (ms since epoch) |
 | `Datetime { unit, tz: None }` | `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP` / `TIMESTAMP_NS` |

@@ -23,6 +23,8 @@ pub enum DataType {
     U32,
     /// Unsigned 64-bit integer.
     U64,
+    /// 16-bit float (IEEE 754 half precision).
+    F16,
     /// 32-bit float (IEEE 754 single precision).
     F32,
     /// 64-bit float (IEEE 754 double precision).
@@ -48,16 +50,16 @@ impl DataType {
         self.is_signed_integer() || self.is_unsigned_integer()
     }
 
-    /// Returns `true` if this type is a floating-point number (`F32` or `F64`).
+    /// Returns `true` if this type is a floating-point number (`F16`, `F32` or `F64`).
     pub fn is_float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
+        matches!(self, Self::F16 | Self::F32 | Self::F64)
     }
 
     /// Returns the fixed byte width of this type, or `None` for `Bytes`.
     pub fn byte_width(self) -> Option<usize> {
         Some(match self {
             Self::I8 | Self::U8 => 1,
-            Self::I16 | Self::U16 => 2,
+            Self::I16 | Self::U16 | Self::F16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::I64 | Self::U64 | Self::F64 => 8,
             Self::Bytes => return None,
@@ -130,6 +132,8 @@ pub enum ColumnData {
     U32(Vec<u32>),
     /// Unsigned 64-bit integer column.
     U64(Vec<u64>),
+    /// 16-bit float column.
+    F16(Vec<half::f16>),
     /// 32-bit float column.
     F32(Vec<f32>),
     /// 64-bit float column.
@@ -151,6 +155,7 @@ impl ColumnData {
             Self::U16(_) => DataType::U16,
             Self::U32(_) => DataType::U32,
             Self::U64(_) => DataType::U64,
+            Self::F16(_) => DataType::F16,
             Self::F32(_) => DataType::F32,
             Self::F64(_) => DataType::F64,
             Self::Bytes(_) => DataType::Bytes,
@@ -168,6 +173,7 @@ impl ColumnData {
             Self::U16(v) => v.len(),
             Self::U32(v) => v.len(),
             Self::U64(v) => v.len(),
+            Self::F16(v) => v.len(),
             Self::F32(v) => v.len(),
             Self::F64(v) => v.len(),
             Self::Bytes(v) => v.len(),

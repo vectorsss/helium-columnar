@@ -14,6 +14,7 @@ use foldhash::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::coder::ColumnData;
+use super::int256::I256;
 use super::schema::{DateUnit, LogicalColumn, LogicalType, TimeUnit};
 
 // ---------------------------------------------------------------------------
@@ -72,6 +73,8 @@ pub enum MinMaxValue {
     U64(u64),
     /// Boolean. `false` is less than `true`.
     Bool(bool),
+    /// 16-bit float, widened (NaN excluded — if all values were NaN the field is absent).
+    F16(f32),
     /// 32-bit float (NaN excluded — if all values were NaN the field is absent).
     F32(f32),
     /// 64-bit float (NaN excluded — if all values were NaN the field is absent).
@@ -116,6 +119,47 @@ pub enum MinMaxValue {
         /// Optional IANA time-zone identifier (e.g. `"UTC"`, `"America/New_York"`).
         timezone: Option<String>,
     },
+    /// Time of day.
+    Time {
+        /// Units since midnight.
+        value: i64,
+        /// Time unit.
+        unit: TimeUnit,
+    },
+    /// Length of time.
+    Duration {
+        /// Number of units.
+        value: i64,
+        /// Time unit.
+        unit: TimeUnit,
+    },
+    /// Decimal with more digits than `Decimal128`.
+    Decimal256 {
+        /// The unscaled value.
+        value: I256,
+        /// Decimal precision (number of significant digits).
+        precision: u8,
+        /// Decimal scale (digits after the decimal point).
+        scale: u8,
+    },
+    /// UUID; see [`LogicalColumn::Uuid`].
+    Uuid(#[serde(with = "uuid_text")] u128),
+}
+
+/// JSON numbers have no 128 bits, so UUIDs are written as text.
+mod uuid_text {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    use crate::core::{format_uuid, parse_uuid};
+
+    pub(super) fn serialize<S: Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_uuid(*value))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let text = String::deserialize(d)?;
+        parse_uuid(&text).ok_or_else(|| D::Error::custom("not a UUID"))
+    }
 }
 
 impl MinMaxValue {
@@ -186,7 +230,9 @@ impl PhysicalColumnStats {
 
     fn covers_all_rows(&self, v: &MinMaxValue) -> bool {
         match v {
-            MinMaxValue::F32(_) | MinMaxValue::F64(_) => self.has_non_finite == Some(false),
+            MinMaxValue::F16(_) | MinMaxValue::F32(_) | MinMaxValue::F64(_) => {
+                self.has_non_finite == Some(false)
+            }
             _ => true,
         }
     }
@@ -196,6 +242,7 @@ impl PhysicalColumnStats {
 /// `None` for leaves that are not floats.
 pub(super) fn leaf_has_non_finite(part: &ColumnData) -> Option<bool> {
     match part {
+        ColumnData::F16(v) => Some(v.iter().any(|x| !x.is_finite())),
         ColumnData::F32(v) => Some(v.iter().any(|x| !x.is_finite())),
         ColumnData::F64(v) => Some(v.iter().any(|x| !x.is_finite())),
         _ => None,
@@ -346,7 +393,7 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
         MinMaxValue::U32(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::U64(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::Bool(x) => vec![u8::from(*x)],
-        MinMaxValue::F32(x) => x.to_le_bytes().to_vec(),
+        MinMaxValue::F16(x) | MinMaxValue::F32(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::F64(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::Utf8(s) => s.as_bytes().to_vec(),
         MinMaxValue::Binary(b64) => b64.as_bytes().to_vec(),
@@ -393,6 +440,12 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
             }
             out
         }
+        // Filters hold the raw integers of these.
+        MinMaxValue::Time { value, .. } | MinMaxValue::Duration { value, .. } => {
+            value.to_le_bytes().to_vec()
+        }
+        MinMaxValue::Decimal256 { value, .. } => value.to_be_bytes().to_vec(),
+        MinMaxValue::Uuid(x) => x.to_be_bytes().to_vec(),
     }
 }
 
@@ -453,13 +506,16 @@ fn build_filter(
 /// The physical leaf that holds a column's values, for types with at most one
 /// value per row that filters can track.
 ///
-/// `None` for nested types, for `Decimal128`, whose value is split in two leaves, and
-/// for `Bool`, whose min/max already say which values occur.
+/// `None` for nested types, for decimals, whose values are split in several leaves,
+/// and for `Bool`, whose min/max already say which values occur.
 pub(crate) fn equality_leaf(lt: &LogicalType) -> Option<usize> {
     match lt {
-        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
-            Some(0)
-        }
+        LogicalType::Primitive { .. }
+        | LogicalType::Date { .. }
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. }
+        | LogicalType::Uuid => Some(0),
         // Offsets come first.
         LogicalType::Utf8 | LogicalType::Binary => Some(1),
         // The present bitmap comes first.
@@ -489,6 +545,11 @@ fn mmv_discriminant(v: &MinMaxValue) -> u8 {
         MinMaxValue::Date { .. } => 13,
         MinMaxValue::Datetime { .. } => 14,
         MinMaxValue::Bool(_) => 15,
+        MinMaxValue::F16(_) => 16,
+        MinMaxValue::Time { .. } => 17,
+        MinMaxValue::Duration { .. } => 18,
+        MinMaxValue::Decimal256 { .. } => 19,
+        MinMaxValue::Uuid(_) => 20,
     }
 }
 
@@ -517,7 +578,9 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
         (U32(x), U32(y)) => x.cmp(y),
         (U64(x), U64(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
-        (F32(x), F32(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
+        (F16(x), F16(y)) | (F32(x), F32(y)) => {
+            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+        }
         (F64(x), F64(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (Utf8(x), Utf8(y)) => x.cmp(y),
         (Binary(x), Binary(y)) => x.cmp(y),
@@ -564,6 +627,25 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
                 timezone: btz,
             },
         ) if au == bu && atz == btz => av.cmp(bv),
+        (Time { value: x, unit: ux }, Time { value: y, unit: uy })
+        | (Duration { value: x, unit: ux }, Duration { value: y, unit: uy })
+            if ux == uy =>
+        {
+            x.cmp(y)
+        }
+        (
+            Decimal256 {
+                value: x,
+                precision: px,
+                scale: sx,
+            },
+            Decimal256 {
+                value: y,
+                precision: py,
+                scale: sy,
+            },
+        ) if (px, sx) == (py, sy) => x.cmp(y),
+        (Uuid(x), Uuid(y)) => x.cmp(y),
         // Mixed variants or mismatched semantic metadata: stable ordering by discriminant.
         _ => mmv_discriminant(a).cmp(&mmv_discriminant(b)),
     }
@@ -586,7 +668,7 @@ impl std::hash::Hash for MinMaxValue {
             MinMaxValue::U64(v) => v.hash(state),
             MinMaxValue::Bool(v) => v.hash(state),
             // For floats: use bit representation so NaN==NaN and -0==+0 are distinct.
-            MinMaxValue::F32(v) => v.to_bits().hash(state),
+            MinMaxValue::F16(v) | MinMaxValue::F32(v) => v.to_bits().hash(state),
             MinMaxValue::F64(v) => v.to_bits().hash(state),
             MinMaxValue::Utf8(s) => s.hash(state),
             MinMaxValue::Binary(s) => s.hash(state),
@@ -614,6 +696,20 @@ impl std::hash::Hash for MinMaxValue {
                 unit.hash(state);
                 timezone.hash(state);
             }
+            MinMaxValue::Time { value, unit } | MinMaxValue::Duration { value, unit } => {
+                value.hash(state);
+                unit.hash(state);
+            }
+            MinMaxValue::Decimal256 {
+                value,
+                precision,
+                scale,
+            } => {
+                value.hash(state);
+                precision.hash(state);
+                scale.hash(state);
+            }
+            MinMaxValue::Uuid(v) => v.hash(state),
         }
     }
 }
@@ -637,6 +733,12 @@ fn compute_filter_for_column_data(data: &ColumnData, bloom: bool) -> Option<Cont
         ColumnData::U16(v) => build_filter(v.iter().map(|&x| MinMaxValue::U16(x)), bloom),
         ColumnData::U32(v) => build_filter(v.iter().map(|&x| MinMaxValue::U32(x)), bloom),
         ColumnData::U64(v) => build_filter(v.iter().map(|&x| MinMaxValue::U64(x)), bloom),
+        ColumnData::F16(v) => build_filter(
+            v.iter()
+                .filter(|x| x.is_finite())
+                .map(|x| MinMaxValue::F16(x.to_f32())),
+            bloom,
+        ),
         ColumnData::F32(v) => build_filter(
             v.iter()
                 .filter(|x| x.is_finite())
@@ -764,11 +866,20 @@ pub(super) fn compute_filters_for_logical_column(
             )]
         }
         // --- Datetime ---
-        (LogicalColumn::Datetime { values }, _) => {
+        (
+            LogicalColumn::Datetime { values }
+            | LogicalColumn::Time { values }
+            | LogicalColumn::Duration { values },
+            _,
+        ) => {
             vec![compute_filter_for_column_data(
                 &ColumnData::I64(values.clone()),
                 bloom,
             )]
+        }
+        (LogicalColumn::Uuid(values), _) => {
+            let values = values.iter().map(|&v| MinMaxValue::Uuid(v));
+            vec![build_filter(values, bloom)]
         }
         // Fallback: no filters.
         _ => lt.physical_fields().iter().map(|_| None).collect(),
@@ -803,6 +914,13 @@ fn compute_min_max(part: &ColumnData) -> (Option<MinMaxValue>, Option<MinMaxValu
     }
     int_min_max!(I8, I16, I32, I64, U8, U16, U32, U64);
     match part {
+        ColumnData::F16(v) => {
+            let finite = || v.iter().filter(|x| x.is_finite()).map(|x| x.to_f32());
+            (
+                finite().min_by(f32::total_cmp).map(MinMaxValue::F16),
+                finite().max_by(f32::total_cmp).map(MinMaxValue::F16),
+            )
+        }
         ColumnData::F32(v) => {
             // JSON cannot represent NaN or infinity, so they are left out here
             // and reported by `leaf_has_non_finite` instead. `total_cmp` orders
@@ -1070,6 +1188,51 @@ pub(super) fn compute_stats_for_logical_column(
                 _ => (None, None),
             };
             vec![(mn, mx, Some(0))]
+        }
+        // --- Time, Duration ---
+        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => {
+            let stat =
+                |value: Option<&i64>| value.map(|&value| MinMaxValue::Time { value, unit: *unit });
+            vec![(
+                stat(values.iter().min()),
+                stat(values.iter().max()),
+                Some(0),
+            )]
+        }
+        (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
+            let stat = |value: Option<&i64>| {
+                value.map(|&value| MinMaxValue::Duration { value, unit: *unit })
+            };
+            vec![(
+                stat(values.iter().min()),
+                stat(values.iter().max()),
+                Some(0),
+            )]
+        }
+        // --- Decimal256: the first leaf has the bounds of the whole values ---
+        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { precision, scale }) => {
+            let stat = |value: Option<&I256>| {
+                value.map(|&value| MinMaxValue::Decimal256 {
+                    value,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            };
+            let mut stats = vec![(None, None, Some(0)); 4];
+            stats[0] = (
+                stat(values.iter().min()),
+                stat(values.iter().max()),
+                Some(0),
+            );
+            stats
+        }
+        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
+            let stat = |value: Option<&u128>| value.map(|&v| MinMaxValue::Uuid(v));
+            vec![(
+                stat(values.iter().min()),
+                stat(values.iter().max()),
+                Some(0),
+            )]
         }
         // Fallback: produce None entries for each physical field.
         _ => lt

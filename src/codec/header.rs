@@ -36,6 +36,7 @@
 //! | 9    | F32      |
 //! | 10   | F64      |
 //! | 11   | Bytes    |
+//! | 12   | F16      |
 
 use crate::core::coder::DataType;
 use crate::core::error::{HeliumError, Result};
@@ -61,6 +62,7 @@ pub(crate) fn data_type_to_byte(dt: DataType) -> u8 {
         DataType::F32 => 9,
         DataType::F64 => 10,
         DataType::Bytes => 11,
+        DataType::F16 => 12,
     }
 }
 
@@ -78,6 +80,7 @@ pub(crate) fn byte_to_data_type(b: u8) -> Result<DataType> {
         9 => Ok(DataType::F32),
         10 => Ok(DataType::F64),
         11 => Ok(DataType::Bytes),
+        12 => Ok(DataType::F16),
         other => Err(HeliumError::Format(format!(
             "HEC0: unknown DataType discriminant byte {other}"
         ))),
@@ -366,6 +369,7 @@ mod tests {
             DataType::U16,
             DataType::U32,
             DataType::U64,
+            DataType::F16,
             DataType::F32,
             DataType::F64,
             DataType::Bytes,
@@ -396,7 +400,7 @@ mod tests {
     #[test]
     fn unknown_discriminant_errors() {
         assert!(byte_to_data_type(0).is_err());
-        assert!(byte_to_data_type(12).is_err());
+        assert!(byte_to_data_type(200).is_err());
         assert!(byte_to_data_type(255).is_err());
     }
 

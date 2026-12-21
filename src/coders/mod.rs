@@ -18,6 +18,7 @@ mod numeric;
 mod pcodec;
 mod rle;
 mod snappy;
+mod uuid;
 mod zstd_coder;
 
 pub use bitpack::{BitpackAuto, BitpackFixed};
@@ -32,4 +33,5 @@ pub use lz4::Lz4;
 pub use pcodec::Pcodec;
 pub use rle::Rle;
 pub use snappy::Snappy;
+pub use uuid::UuidCoder;
 pub use zstd_coder::Zstd;

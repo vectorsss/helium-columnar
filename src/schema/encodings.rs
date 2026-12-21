@@ -83,7 +83,11 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
             unit: DateUnit::Millis,
         } => vec![prim_coders(DataType::I64)],
         // Datetime: single I64 leaf.
-        LogicalType::Datetime { .. } => vec![prim_coders(DataType::I64)],
+        LogicalType::Datetime { .. } | LogicalType::Time { .. } | LogicalType::Duration { .. } => {
+            vec![prim_coders(DataType::I64)]
+        }
+        LogicalType::Decimal256 { .. } => vec![prim_coders(DataType::I64); 4],
+        LogicalType::Uuid => vec![vec![CoderSpec::new("uuid")]],
         // Dictionary{inner}: inner type encodings + one U32 indices pipeline.
         LogicalType::Dictionary { inner } => {
             let mut enc = default_encodings(inner);

@@ -19,6 +19,7 @@
 //! | `Primitive { U16 }` | `UInt16` |
 //! | `Primitive { U32 }` | `UInt32` |
 //! | `Primitive { U64 }` | `UInt64` |
+//! | `Primitive { F16 }` | `Float16` |
 //! | `Primitive { F32 }` | `Float32` |
 //! | `Primitive { F64 }` | `Float64` |
 //! | `Utf8` | `Utf8` |
@@ -30,6 +31,12 @@
 //! | `Union { variants }` | `Union(variants, dense)` — dense union |
 //! | `Dictionary { inner }` | `Dictionary(UInt32, inner)` |
 //! | `Bool` | `Boolean` |
+//! | `Decimal128`, `Decimal256` | the same |
+//! | `Date { unit }` | `Date32` or `Date64` |
+//! | `Datetime { unit, timezone }` | `Timestamp(unit, timezone)` |
+//! | `Time { unit }` | `Time32(unit)` or `Time64(unit)` |
+//! | `Duration { unit }` | `Duration(unit)` |
+//! | `Uuid` | `FixedSizeBinary(16)`, with the extension type `arrow.uuid` on the field |
 //!
 //! # Null handling
 //!
