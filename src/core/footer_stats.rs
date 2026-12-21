@@ -10,8 +10,7 @@
 //!    [`crate::HeliumWriter`] at write time to build these structures from
 //!    [`crate::LogicalColumn`] data before it is encoded.
 
-use std::collections::HashSet;
-
+use foldhash::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::coder::ColumnData;
@@ -419,7 +418,7 @@ fn build_filter(
     mut values: impl Iterator<Item = MinMaxValue>,
     bloom: bool,
 ) -> Option<ContainmentFilter> {
-    let mut set: HashSet<MinMaxValue> = HashSet::new();
+    let mut set: HashSet<MinMaxValue> = HashSet::default();
     let mut text_bytes = 0;
     while let Some(v) = values.next() {
         let len = match &v {

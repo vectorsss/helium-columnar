@@ -137,7 +137,8 @@ On the 12 DoNext files (100k rows): Helium is smaller than Parquet on 11/12
 Compares sizes on the DoNext files as flat tables (`flat`), on nested
 Measurement Reports built from the serving-cell and neighbour tables (`nested`,
 also read and write time), and on many small files with the schema inside and
-outside the file (`small`). Results are in
+outside the file (`small`). `speed` compares write times with the same number of
+threads for both formats. Results are in
 [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
 
 ```bash

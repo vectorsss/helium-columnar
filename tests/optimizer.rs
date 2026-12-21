@@ -7,10 +7,10 @@
 //! - Semantic types: Decimal128, Date32 (Date{Days}), Date64 (Date{Millis}), Datetime
 //! - Edge cases: all-null Nullable, empty Struct, single-row List, all-same-value column
 
-use helium::optimizer::{Optimizer, measure_encoding};
+use helium::optimizer::{Optimizer, data_candidates, measure_encoding, structural_candidates};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumReader,
-    HeliumWriter, LogicalColumn, LogicalType, Schema, TimeUnit,
+    HeliumWriter, LogicalColumn, LogicalType, Pipeline, Schema, TimeUnit,
 };
 
 // ---------------------------------------------------------------------------
@@ -1373,4 +1373,99 @@ fn optimize_keeps_high_cardinality_i64_plain() {
 
     let result = roundtrip_spec(spec, LogicalColumn::Primitive(ColumnData::I64(values.clone())));
     assert_eq!(result, LogicalColumn::Primitive(ColumnData::I64(values)));
+}
+
+/// A column without values in the sample may have some in the rest of the data.
+#[test]
+fn columns_without_values_get_the_default_encodings() {
+    for data in [
+        ColumnData::I32(vec![]),
+        ColumnData::I64(vec![]),
+        ColumnData::U32(vec![]),
+        ColumnData::F32(vec![]),
+        ColumnData::F64(vec![]),
+    ] {
+        let lt = LogicalType::Nullable {
+            inner: Box::new(LogicalType::Primitive {
+                data_type: data.data_type(),
+            }),
+        };
+        let only_nulls = LogicalColumn::Nullable {
+            present: vec![false; 1000],
+            value: Box::new(LogicalColumn::Primitive(data)),
+        };
+        let schema = Optimizer::new()
+            .optimize(vec![("x".into(), lt.clone(), only_nulls)])
+            .unwrap();
+        let values = &schema.columns[0].encodings[1];
+        assert_eq!(*values, helium::schema::encodings::default_encodings(&lt)[1]);
+    }
+}
+
+/// A schema is chosen on a sample and then used for other rows and other files.
+/// So an encoding must never depend on what the sample happens to contain.
+#[test]
+fn encodings_chosen_on_a_sample_accept_any_data() {
+    let registry = CoderRegistry::default();
+    let terminal = CoderSpec::new("zstd");
+    macro_rules! ints {
+        ($variant:ident, $t:ty) => {
+            (
+                ColumnData::$variant((0..100).collect()),
+                ColumnData::$variant(vec![7, 0, <$t>::MAX, <$t>::MIN, <$t>::MAX, 3, 3, 1]),
+            )
+        };
+    }
+    let floats = [0.5, f64::NAN, -0.0, f64::MAX, f64::NEG_INFINITY, 0.1 + 0.2];
+    let samples_and_data = [
+        ints!(I8, i8),
+        ints!(I16, i16),
+        ints!(I32, i32),
+        ints!(I64, i64),
+        ints!(U8, u8),
+        ints!(U16, u16),
+        ints!(U32, u32),
+        ints!(U64, u64),
+        (
+            ColumnData::F32((0..100).map(|i| i as f32 / 10.0).collect()),
+            ColumnData::F32(floats.iter().map(|&x| x as f32).collect()),
+        ),
+        (
+            ColumnData::F64((0..100).map(|i| f64::from(i) / 10.0).collect()),
+            ColumnData::F64(floats.to_vec()),
+        ),
+        (
+            ColumnData::Bytes(b"aaaa".to_vec()),
+            ColumnData::Bytes((0..=255).collect()),
+        ),
+    ];
+    for (sample, data) in samples_and_data {
+        let data_type = sample.data_type();
+        let mut candidates = data_candidates(&sample, &terminal);
+        let roles: &[&str] = match data_type {
+            DataType::U32 => &["offsets", "indices"],
+            DataType::U8 => &["present", "tag"],
+            DataType::Bytes => &["data"],
+            _ => &[],
+        };
+        for role in roles {
+            candidates.extend(structural_candidates(role, &sample, &terminal));
+        }
+        for candidate in candidates {
+            let mut input_type = data_type;
+            let mut stages = Vec::new();
+            for spec in &candidate.coders {
+                let stage = registry.build(spec, input_type).unwrap();
+                input_type = stage.produced_output_type();
+                stages.push(stage);
+            }
+            let pipeline = Pipeline::new(data_type, stages).unwrap();
+            let encoded = pipeline
+                .encode(data.clone())
+                .unwrap_or_else(|e| panic!("{} on {data_type:?}: {e}", candidate.label));
+            let decoded = pipeline.decode(encoded).unwrap();
+            // Debug output tells -0.0 from 0.0 and treats all NaN as equal.
+            assert_eq!(format!("{decoded:?}"), format!("{data:?}"));
+        }
+    }
 }

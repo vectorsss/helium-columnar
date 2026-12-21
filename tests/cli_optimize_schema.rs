@@ -64,6 +64,50 @@ fn optimize_schema_sampled_emits_valid_schema() {
         .stdout(predicate::str::contains("50 rows"));
 }
 
+/// Rows after the sample may hold values unlike any in it: here negative numbers and
+/// empty lists.
+#[test]
+fn schema_from_a_sample_fits_the_other_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let mut rows = String::new();
+    let mut state = 1u64;
+    for _ in 0..12_000 {
+        // Without a pattern, or the optimizer picks an encoding that finds it.
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let small = (state >> 33) % 1000;
+        let wide = 5_000_000_000 + small;
+        rows += &format!("{{\"small\":{small},\"wide\":{wide},\"list\":[{small}]}}\n");
+    }
+    rows += "{\"small\":-5,\"wide\":-9000000000,\"list\":[]}\n";
+    std::fs::write(path("in.json"), &rows).unwrap();
+    let run = |args: &[&str]| helium().args(args).assert().success();
+    run(&[
+        "optimize-schema",
+        &path("in.json"),
+        "--sample-rows",
+        "10000",
+        "--out",
+        &path("schema.json"),
+    ]);
+    run(&[
+        "convert",
+        &path("in.json"),
+        "-o",
+        &path("out.he"),
+        "--schema",
+        &path("schema.json"),
+    ]);
+    run(&["convert", &path("out.he"), "-o", &path("back.json")]);
+    let parse = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let back = std::fs::read_to_string(path("back.json")).unwrap();
+    assert_eq!(parse(&back), parse(&rows));
+}
+
 #[test]
 fn optimize_schema_whole_file_with_zero() {
     let dir = TempDir::new().unwrap();
@@ -147,7 +191,12 @@ fn optimize_then_convert_with_dict_promotion() {
     // And it reads back (round-trip through the dict pipeline).
     let back = dir.path().join("back.csv");
     helium()
-        .args(["convert", he.to_str().unwrap(), "-o", back.to_str().unwrap()])
+        .args([
+            "convert",
+            he.to_str().unwrap(),
+            "-o",
+            back.to_str().unwrap(),
+        ])
         .assert()
         .success();
     let back_csv = std::fs::read_to_string(&back).unwrap();
@@ -178,7 +227,12 @@ fn dictionaries_survive_every_format() {
         csv.push_str(&format!("{i},{average:?},{other},neighbor_cell_{cell}\n"));
     }
     std::fs::write(path("in.csv"), &csv).unwrap();
-    run(&["optimize-schema", &path("in.csv"), "--out", &path("schema.json")]);
+    run(&[
+        "optimize-schema",
+        &path("in.csv"),
+        "--out",
+        &path("schema.json"),
+    ]);
     let schema = std::fs::read_to_string(path("schema.json")).unwrap();
     assert_eq!(schema.matches("\"dictionary\"").count(), 3, "{schema}");
 

@@ -15,6 +15,8 @@ pub mod file;
 /// Per-stripe column statistics (`MinMaxValue`, `PhysicalColumnStats`) and
 /// containment filters (`ContainmentFilter`) stored in the `.he` footer.
 pub mod footer_stats;
+/// Runs work on several threads.
+pub(crate) mod parallel;
 /// [`Pipeline`] — validated, ordered sequence of [`StageCoder`]s.
 pub mod pipeline;
 /// [`CoderRegistry`] and [`CoderSpec`] — coder factory registry.

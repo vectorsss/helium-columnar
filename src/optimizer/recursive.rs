@@ -9,8 +9,9 @@
 //!
 //! [`optimize_column`] wraps this into a full [`ColumnSpec`].
 
-use std::collections::HashSet;
 use std::hash::Hash;
+
+use foldhash::HashSet;
 
 use crate::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DateUnit, FieldSpec, HeliumError,
@@ -500,7 +501,7 @@ fn dict_limit(row_count: usize) -> usize {
 /// dictionary to be worth measuring.
 fn few_distinct<T: Eq + Hash>(values: impl Iterator<Item = T>, row_count: usize) -> bool {
     let limit = dict_limit(row_count);
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     limit > 0
         && values.into_iter().all(|v| {
             seen.insert(v);

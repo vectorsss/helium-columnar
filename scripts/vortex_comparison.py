@@ -4,13 +4,14 @@
 Vortex's `compact` profile uses the same building blocks as Helium (pcodec for
 numbers, zstd for text), so it is the closest competitor on file size.
 
-Three parts, each run on its own:
+Four parts, each run on its own:
 
   flat     every DoNext CSV as one flat table
   nested   serving-cell rows, each with the list of neighbour cells measured in
            the same scan: the shape of a Measurement Report
   small    the nested table cut into many small files, with the schema stored in
            each file and with the schema kept outside
+  speed    write times with the same number of threads for both formats
 
 Every format gets the same Arrow table (`small` hands it to the helium CLI as
 NDJSON, because only the CLI writes files with an external schema). Every
@@ -21,6 +22,7 @@ Usage:
   scripts/vortex_comparison.py flat   <DoNext-dir> [rows_per_file=100000]
   scripts/vortex_comparison.py nested <DoNext-dir> [rows=500000]
   scripts/vortex_comparison.py small  <DoNext-dir>
+  scripts/vortex_comparison.py speed  <DoNext-dir> [rows_per_file=1000000]
 
 Requires: pip install pyarrow numpy fastavro vortex-data, plus pyhelium built
 from python/ in this repository. `small` also needs the helium CLI (cargo build
@@ -30,6 +32,7 @@ import concurrent.futures
 import glob
 import io
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -45,6 +48,7 @@ import pyarrow.parquet as pq
 import pyhelium
 import vortex
 import vortex.io
+from vortex._lib.runtime import set_worker_threads
 
 HELIUM = os.environ.get(
     "HELIUM_BIN",
@@ -172,13 +176,15 @@ def write_vortex(profile):
     return lambda table, path: options().write(table, path)
 
 
-def write_helium(optimize):
-    def write(table, path):
-        # Helium has no boolean type and stores 0 and 1.
-        fields = [f.with_type(pa.uint8()) if pa.types.is_boolean(f.type) else f for f in table.schema]
-        pyhelium.write_table(path, table.cast(pa.schema(fields)), optimize=optimize,
-                             stripe_rows=STRIPE_ROWS)
-    return write
+def without_booleans(table):
+    """Helium has no boolean type and stores 0 and 1."""
+    fields = [f.with_type(pa.uint8()) if pa.types.is_boolean(f.type) else f for f in table.schema]
+    return table.cast(pa.schema(fields))
+
+
+def write_helium(optimize, **options):
+    return lambda table, path: pyhelium.write_table(
+        path, without_booleans(table), optimize=optimize, stripe_rows=STRIPE_ROWS, **options)
 
 
 def read_vortex(path):
@@ -352,8 +358,56 @@ def small(root):
                   flush=True)
 
 
+def speed(root, rows):
+    """Wall and CPU time of writing, best of three. Both formats may use one thread, or
+    eight. `helium, schema given` uses encodings chosen beforehand."""
+    print("### Writing: seconds of wall time / CPU time\n")
+    names = ["vortex default", "vortex compact", "helium default", "helium, schema given",
+             "helium optimized"]
+    print("| table | MB in memory | threads | " + " | ".join(names) + " |")
+    print("|---|---:|---:|" + "---:|" * len(names), flush=True)
+    # A new process for each table: memory left over from others changes the times.
+    context = multiprocessing.get_context("spawn")
+    for name in ["H-Bahn/cell", "Mobile/cell", "Mobile/iperf", "Mobile/latency", REPORTS]:
+        process = context.Process(target=speed_of_table, args=(root, rows, name))
+        process.start()
+        process.join()
+        if process.exitcode != 0:
+            sys.exit(f"{name}: failed")
+
+
+REPORTS = "measurement reports"
+
+
+def speed_of_table(root, rows, name):
+    if name == REPORTS:
+        table = measurement_reports(root, rows // 2)
+    else:
+        table = read_csv(os.path.join(root, f"{name}_data.csv"), rows).combine_chunks()
+    schema = pyhelium.optimize_schema(without_booleans(table))
+    with tempfile.TemporaryDirectory(prefix="vortex_cmp_") as work:
+        out = os.path.join(work, "file")
+        for threads in [1, 8]:
+            # Vortex's workers come on top of the calling thread.
+            set_worker_threads(threads - 1)
+            writers = [
+                write_vortex("default"),
+                write_vortex("compact"),
+                write_helium(False, threads=threads),
+                write_helium(False, threads=threads, schema=schema),
+                write_helium(True, threads=threads),
+            ]
+            cells = []
+            for write in writers:
+                times = [timed(lambda: write(table, out))[1:] for _ in range(3)]
+                cells.append("{:.2f} / {:.2f}".format(*map(min, zip(*times))))
+            print(f"| {name} | {table.nbytes / 1e6:.0f} | {threads} | " + " | ".join(cells) + " |",
+                  flush=True)
+
+
 def main():
-    parts = {"flat": (flat, 100_000), "nested": (nested, 500_000), "small": (small, None)}
+    parts = {"flat": (flat, 100_000), "nested": (nested, 500_000), "small": (small, None),
+             "speed": (speed, 1_000_000)}
     if len(sys.argv) < 3 or sys.argv[1] not in parts:
         sys.exit(__doc__)
     part, rows = parts[sys.argv[1]]

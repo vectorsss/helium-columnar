@@ -9,7 +9,8 @@
 //! - `read_he(path) -> dict`
 //!
 //! Arrow / pandas interop (full recursive type set — nullable, nested, semantic):
-//! - `write_table(path, table_or_df, optimize=True, stripe_rows=None) -> None`
+//! - `write_table(path, table_or_df, optimize=True, stripe_rows=None, ...) -> None`
+//! - `optimize_schema(table_or_df) -> str`
 //! - `read_table(path, columns=None, stripe_range=None) -> pyarrow.Table`
 //!
 //! The Arrow path reuses Helium's `arrow` bridge (`LogicalColumn` <-> `ArrayRef`),
@@ -21,7 +22,8 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{Array, ArrayRef, RecordBatch};
+use arrow::compute::concat;
 use arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
@@ -35,7 +37,7 @@ use helium::arrow::{
 use helium::optimizer::{Optimizer, reshape_to_schema_type};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumReader, HeliumWriter,
-    LogicalColumn, LogicalType, Schema,
+    LogicalColumn, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -684,50 +686,105 @@ fn normalize_pa_type<'py>(
     Ok((dtype.clone(), false))
 }
 
-/// Build the Helium write `Schema` for a set of batches, given the default
-/// schema for their Arrow types.
-///
-/// When `optimize` is true, the optimizer measures candidate pipelines on the
-/// concatenated columns and picks the smallest per leaf. Otherwise the default
-/// encodings from the Arrow→Helium schema bridge are used.
-fn build_write_schema(
-    default_schema: &Schema,
-    batches: &[RecordBatch],
-    optimize: bool,
+/// How `optimize_schema` and `write_table` choose encodings.
+struct OptimizeOptions {
+    sample_rows: usize,
     zstd_level: Option<i32>,
-) -> PyResult<Schema> {
-    if !optimize || batches.is_empty() {
-        return Ok(default_schema.clone());
-    }
-
-    // Convert each column (concatenated across all batches) to a LogicalColumn,
-    // then let the optimizer pick pipelines. We feed the whole table as the
-    // sample, which gives the most accurate measurement.
-    let mut sample: Vec<(String, LogicalType, LogicalColumn)> =
-        Vec::with_capacity(default_schema.columns.len());
-
-    for (i, spec) in default_schema.columns.iter().enumerate() {
-        let lt = spec.logical_type.clone();
-        // Concatenate this column across batches via arrow::compute::concat.
-        let arrays: Vec<ArrayRef> = batches.iter().map(|b| b.column(i).clone()).collect();
-        let array_refs: Vec<&dyn arrow::array::Array> =
-            arrays.iter().map(|a| a.as_ref()).collect();
-        let concatenated: ArrayRef = if array_refs.len() == 1 {
-            arrays[0].clone()
-        } else {
-            arrow::compute::concat(&array_refs)
-                .map_err(|e| PyValueError::new_err(format!("arrow concat failed: {e}")))?
-        };
-        let lc = from_arrow_array(&concatenated, &lt).map_err(he_err)?;
-        sample.push((spec.name.clone(), lt, lc));
-    }
-
-    let mut optimizer = Optimizer::new();
-    if let Some(level) = zstd_level {
-        optimizer = optimizer.with_zstd_level(level);
-    }
-    optimizer.optimize(sample).map_err(he_err)
+    threads: Option<usize>,
 }
+
+impl OptimizeOptions {
+    /// Measure candidate pipelines on a sample of `batches` and keep the smallest for
+    /// each column of `source`.
+    fn choose(&self, source: &Schema, batches: &[RecordBatch]) -> helium::Result<Schema> {
+        if batches.is_empty() {
+            return Ok(source.clone());
+        }
+        let batches = sample(batches, self.sample_rows);
+        let mut columns = Vec::with_capacity(source.columns.len());
+        for (i, spec) in source.columns.iter().enumerate() {
+            let arrays: Vec<&dyn Array> = batches.iter().map(|b| b.column(i).as_ref()).collect();
+            let array = concat(&arrays).map_err(|e| helium::HeliumError::Schema {
+                column: spec.name.clone(),
+                reason: format!("arrow concat failed: {e}"),
+            })?;
+            let column = from_arrow_array(&array, &spec.logical_type)?;
+            columns.push((spec.name.clone(), spec.logical_type.clone(), column));
+        }
+        let mut optimizer = Optimizer::new();
+        if let Some(level) = self.zstd_level {
+            optimizer = optimizer.with_zstd_level(level);
+        }
+        if let Some(threads) = self.threads {
+            optimizer = optimizer.with_threads(threads);
+        }
+        optimizer.optimize(columns)
+    }
+}
+
+/// About `rows` rows of the table, or all if `rows` is 0.
+///
+/// They are runs of neighbouring rows, because encodings profit from what neighbours
+/// have in common, spread evenly over the table, because its start may not be typical.
+fn sample(batches: &[RecordBatch], rows: usize) -> Vec<RecordBatch> {
+    const RUNS: usize = 8;
+    let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let run = rows.div_ceil(RUNS);
+    if rows == 0 || rows >= total || run * RUNS >= total {
+        return batches.to_vec();
+    }
+    let mut out = Vec::new();
+    for i in 0..RUNS {
+        let start = i * (total - run) / (RUNS - 1);
+        let mut batch_start = 0;
+        for batch in batches {
+            let batch_end = batch_start + batch.num_rows();
+            let (from, to) = (start.max(batch_start), (start + run).min(batch_end));
+            if from < to {
+                out.push(batch.slice(from - batch_start, to - from));
+            }
+            batch_start = batch_end;
+        }
+    }
+    out
+}
+
+/// Choose the smallest encoding for each column of a table.
+///
+/// Returns a schema as JSON text for the ``schema`` argument of `write_table`. Use it
+/// to write many files of the same kind without choosing encodings for each of them.
+/// The ``helium convert --schema`` command accepts it too.
+///
+/// Parameters
+/// ----------
+/// table : pyarrow.Table | pyarrow.RecordBatch | pandas.DataFrame
+///     Typical data. Best about as large as one file or stripe.
+/// sample_rows : int, default 100_000
+///     Measure on this many rows, spread over the table. 0 uses all rows.
+/// zstd_level, threads
+///     See `write_table`.
+#[pyfunction]
+#[pyo3(signature = (table, sample_rows=DEFAULT_SAMPLE_ROWS, zstd_level=None, threads=None))]
+fn optimize_schema(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
+    sample_rows: usize,
+    zstd_level: Option<i32>,
+    threads: Option<usize>,
+) -> PyResult<String> {
+    let (arrow_schema, batches) = coerce_to_batches(py, table)?;
+    let source = schema_from_arrow(&arrow_schema).map_err(he_err)?;
+    let options = OptimizeOptions {
+        sample_rows,
+        zstd_level,
+        threads,
+    };
+    let schema = py.allow_threads(|| options.choose(&source, &batches));
+    let json = schema.and_then(|s| s.to_json()).map_err(he_err)?;
+    String::from_utf8(json).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 
 /// Write a pyarrow Table / RecordBatch / pandas DataFrame to a ``.he`` file.
 ///
@@ -740,7 +797,7 @@ fn build_write_schema(
 ///     (Date/Datetime/Decimal) columns are all supported.
 /// optimize : bool, default True
 ///     When true, run Helium's optimizer to choose the smallest per-column
-///     encoding pipeline (measured on the data). When false, use fast default
+///     encoding pipeline (measured on a sample). When false, use fast default
 ///     encodings.
 /// stripe_rows : int, optional
 ///     When set, the table is written in stripes (row groups) of at most this
@@ -749,15 +806,27 @@ fn build_write_schema(
 /// zstd_level : int, optional
 ///     Global zstd compression level (1–22) for the chosen pipelines. Omitted
 ///     uses the zstd default (3). The level is a single global setting, not
-///     picked per column. Only takes effect when ``optimize`` is True (the
+///     picked per column. Only takes effect when the optimizer runs (the
 ///     default-encoding path always uses level 3).
 /// bloom_filters : list[str], optional
 ///     Columns to write Bloom filters for, so that equality predicates can skip
 ///     stripes without the value. Worth it for columns with many distinct
 ///     values that are looked up by value; costs about 1.2 bytes per distinct
 ///     value per stripe.
+/// sample_rows : int, default 100_000
+///     The optimizer measures on this many rows, spread over the table. 0 uses all
+///     rows, which takes longer and rarely saves more than a percent.
+/// schema : str, optional
+///     Encodings chosen before, by `optimize_schema` or ``helium optimize-schema``.
+///     The optimizer does not run then.
+/// threads : int, optional
+///     Use at most this many threads. The default is one per CPU.
 #[pyfunction]
-#[pyo3(signature = (path, table, optimize=true, stripe_rows=None, zstd_level=None, bloom_filters=None))]
+#[pyo3(signature = (
+    path, table, optimize=true, stripe_rows=None, zstd_level=None, bloom_filters=None,
+    sample_rows=DEFAULT_SAMPLE_ROWS, schema=None, threads=None,
+))]
+#[allow(clippy::too_many_arguments)] // Keyword arguments in Python.
 fn write_table(
     py: Python<'_>,
     path: &str,
@@ -766,68 +835,75 @@ fn write_table(
     stripe_rows: Option<usize>,
     zstd_level: Option<i32>,
     bloom_filters: Option<Vec<String>>,
+    sample_rows: usize,
+    schema: Option<&str>,
+    threads: Option<usize>,
 ) -> PyResult<()> {
     let (arrow_schema, batches) = coerce_to_batches(py, table)?;
-    let source_schema = schema_from_arrow(&arrow_schema).map_err(he_err)?;
-    let schema = build_write_schema(&source_schema, &batches, optimize, zstd_level)?;
-    let registry = CoderRegistry::with_builtins();
+    let source = schema_from_arrow(&arrow_schema).map_err(he_err)?;
+    let options = OptimizeOptions {
+        sample_rows,
+        zstd_level,
+        threads,
+    };
+    let bloom_filters = bloom_filters.unwrap_or_default();
+    // Other Python threads can run while this one works.
+    py.allow_threads(|| {
+        let schema = match schema {
+            Some(json) => Schema::from_json(json.as_bytes()).map_err(he_err)?,
+            None if optimize => options.choose(&source, &batches).map_err(he_err)?,
+            None => source.clone(),
+        };
+        let registry = CoderRegistry::with_builtins();
+        let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
+        let mut writer = HeliumWriter::new(file, schema, &registry)
+            .and_then(|w| w.with_bloom_filters(&bloom_filters))
+            .map_err(he_err)?;
+        if let Some(threads) = threads {
+            writer = writer.with_threads(threads);
+        }
 
-    let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-    let mut writer = HeliumWriter::new(file, schema, &registry)
-        .and_then(|w| w.with_bloom_filters(&bloom_filters.unwrap_or_default()))
-        .map_err(he_err)?;
-
-    let col_names: Vec<String> = arrow_schema
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
-
-    // Plan the stripe slices. Each entry is (batch_idx, offset, len).
-    let stripe_plan = plan_stripes(&batches, stripe_rows);
-
-    if stripe_plan.is_empty() {
-        // No rows at all: write one empty stripe so the schema is recorded.
-        for (i, name) in col_names.iter().enumerate() {
-            // Build an empty LogicalColumn per column from an empty slice.
-            let lt = &writer.schema().columns[i].logical_type.clone();
-            let empty = empty_logical_column(lt)?;
-            writer.write_column(name, empty).map_err(he_err)?;
+        // Each entry is (batch_idx, offset, len).
+        let stripe_plan = plan_stripes(&batches, stripe_rows);
+        if stripe_plan.is_empty() {
+            // No rows at all: write one empty stripe.
+            let empty = RecordBatch::new_empty(arrow_schema);
+            write_stripe(&mut writer, &source, &empty).map_err(he_err)?;
+        }
+        for (s, (batch_idx, offset, len)) in stripe_plan.into_iter().enumerate() {
+            if s > 0 {
+                writer.finish_stripe().map_err(he_err)?;
+            }
+            write_stripe(&mut writer, &source, &batches[batch_idx].slice(offset, len))
+                .map_err(he_err)?;
         }
         writer.finish().map_err(he_err)?;
-        return Ok(());
-    }
-
-    let total = stripe_plan.len();
-    for (s, (batch_idx, offset, len)) in stripe_plan.into_iter().enumerate() {
-        let batch = &batches[batch_idx];
-        for (i, name) in col_names.iter().enumerate() {
-            let sliced: ArrayRef = batch.column(i).slice(offset, len);
-            // The optimizer may have turned the column into a dictionary, so
-            // convert to the Arrow column's own type first.
-            let lc = from_arrow_array(&sliced, &source_schema.columns[i].logical_type)
-                .and_then(|lc| {
-                    reshape_to_schema_type(lc, &writer.schema().columns[i].logical_type)
-                })
-                .map_err(he_err)?;
-            writer.write_column(name, lc).map_err(he_err)?;
-        }
-        if s + 1 < total {
-            writer.finish_stripe().map_err(he_err)?;
-        }
-    }
-    writer.finish().map_err(he_err)?;
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Produce an empty `LogicalColumn` matching a logical type (zero rows).
-///
-/// Used only on the all-empty-table path; built by converting an empty Arrow
-/// array of the matching DataType.
-fn empty_logical_column(lt: &LogicalType) -> PyResult<LogicalColumn> {
-    let arrow_dt = helium::arrow::schema::logical_type_to_arrow(lt);
-    let empty: ArrayRef = arrow::array::new_empty_array(&arrow_dt);
-    from_arrow_array(&empty, lt).map_err(he_err)
+/// Write one stripe. `source` has the types of the Arrow columns.
+fn write_stripe(
+    writer: &mut HeliumWriter<File>,
+    source: &Schema,
+    batch: &RecordBatch,
+) -> helium::Result<()> {
+    // The optimizer may have turned a column into a dictionary, so convert to the Arrow
+    // column's own type first.
+    let schema = writer.schema().clone();
+    let columns = source.columns.iter().zip(batch.columns());
+    let columns = columns.map(|(from, array)| {
+        let to = schema.column_index(&from.name).map(|i| &schema.columns[i]);
+        let convert = move || {
+            let column = from_arrow_array(array, &from.logical_type)?;
+            match to {
+                Some(to) => reshape_to_schema_type(column, &to.logical_type),
+                None => Ok(column),
+            }
+        };
+        (from.name.as_str(), convert)
+    });
+    writer.write_columns(columns.collect())
 }
 
 /// Split the batches into stripe slices of at most `stripe_rows` rows each.
@@ -990,6 +1066,7 @@ fn pyhelium(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_he, m)?)?;
     m.add_function(wrap_pyfunction!(read_he, m)?)?;
     m.add_function(wrap_pyfunction!(write_table, m)?)?;
+    m.add_function(wrap_pyfunction!(optimize_schema, m)?)?;
     m.add_function(wrap_pyfunction!(read_table, m)?)?;
     Ok(())
 }

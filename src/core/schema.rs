@@ -15,7 +15,7 @@
 //! - `Date { Millis }`: 1 — `[values: I64]`.
 //! - `Datetime`: 1 — `[values: I64]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
@@ -1329,7 +1329,7 @@ impl LogicalColumn {
     /// Dictionary-encode a `Vec<String>` into a `Dictionary { inner: Utf8 }` column.
     pub fn dict_encode_utf8(values: Vec<String>) -> Self {
         let mut dictionary: Vec<String> = Vec::new();
-        let mut map: HashMap<String, u32> = HashMap::new();
+        let mut map: foldhash::HashMap<String, u32> = foldhash::HashMap::default();
         let mut indices = Vec::with_capacity(values.len());
         for v in values {
             let idx = match map.get(&v) {
@@ -1360,7 +1360,7 @@ impl LogicalColumn {
             xs: &[T],
             key: impl Fn(T) -> K,
         ) -> (Vec<T>, Vec<u32>) {
-            let mut slots: HashMap<K, u32> = HashMap::new();
+            let mut slots: foldhash::HashMap<K, u32> = foldhash::HashMap::default();
             let mut distinct: Vec<(K, T, u32)> = Vec::new();
             let mut indices = Vec::with_capacity(xs.len());
             for &x in xs {

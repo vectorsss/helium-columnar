@@ -37,6 +37,7 @@ pub mod candidates;
 pub mod picker;
 pub mod recursive;
 
+use crate::core::parallel;
 use crate::{
     CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, Result, Schema,
 };
@@ -217,6 +218,7 @@ impl Default for OptimizerConfig {
 pub struct Optimizer {
     registry: CoderRegistry,
     config: OptimizerConfig,
+    threads: usize,
 }
 
 impl Default for Optimizer {
@@ -228,23 +230,17 @@ impl Default for Optimizer {
 impl Optimizer {
     /// Create a new optimizer with default settings (zstd terminal).
     pub fn new() -> Self {
-        Self {
-            registry: CoderRegistry::default(),
-            config: OptimizerConfig::default(),
-        }
+        Self::with_config(OptimizerConfig::default())
     }
 
     /// Create a new optimizer with a custom terminal compressor.
     ///
     /// `terminal` must be one of `"zstd"`, `"lz4"`, `"snappy"`.
     pub fn with_terminal(terminal: impl Into<String>) -> Self {
-        Self {
-            registry: CoderRegistry::default(),
-            config: OptimizerConfig {
-                terminal: terminal.into(),
-                ..OptimizerConfig::default()
-            },
-        }
+        Self::with_config(OptimizerConfig {
+            terminal: terminal.into(),
+            ..OptimizerConfig::default()
+        })
     }
 
     /// Create a new optimizer with a custom configuration.
@@ -252,6 +248,7 @@ impl Optimizer {
         Self {
             registry: CoderRegistry::default(),
             config,
+            threads: parallel::default_threads(),
         }
     }
 
@@ -262,6 +259,12 @@ impl Optimizer {
     /// terminal compressor is `zstd`.
     pub fn with_zstd_level(mut self, level: i32) -> Self {
         self.config.zstd_level = Some(level);
+        self
+    }
+
+    /// Limit the threads that [`Optimizer::optimize`] uses. The default is one per CPU.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
         self
     }
 
@@ -286,13 +289,13 @@ impl Optimizer {
     /// their data types); the optimizer fills in the encoding pipelines.
     ///
     /// Returns a [`Schema`] ready for use with [`crate::HeliumWriter`].
+    ///
+    /// Works on several columns at the same time; see [`Optimizer::with_threads`].
     pub fn optimize(&self, columns: Vec<(String, LogicalType, LogicalColumn)>) -> Result<Schema> {
         let terminal = self.terminal_spec();
-        let mut specs = Vec::with_capacity(columns.len());
-        for (name, lt, lc) in columns {
-            let spec = recursive::optimize_column(&name, lt, lc, &terminal, &self.registry)?;
-            specs.push(spec);
-        }
-        Ok(Schema::new(specs))
+        let specs = parallel::map(columns, self.threads, |(name, lt, lc)| {
+            recursive::optimize_column(&name, lt, lc, &terminal, &self.registry)
+        });
+        Ok(Schema::new(specs.into_iter().collect::<Result<_>>()?))
     }
 }

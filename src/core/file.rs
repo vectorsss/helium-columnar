@@ -67,9 +67,10 @@ use super::footer_stats::{
     compute_filters_for_logical_column, compute_stats_for_logical_column, equality_leaf,
     leaf_has_non_finite,
 };
+use super::parallel;
 use super::pipeline::Pipeline;
 use super::registry::CoderRegistry;
-use super::schema::{LogicalColumn, LogicalType, Schema};
+use super::schema::{ColumnSpec, LogicalColumn, LogicalType, Schema};
 
 pub use super::footer_stats::{
     bloom_might_contain, filter_might_contain_mmv, min_max_value_to_hash_bytes,
@@ -336,6 +337,92 @@ pub struct HeliumWriter<W: Write + Seek> {
     /// Per column, whether a stripe with too many distinct values for an exact
     /// set gets a Bloom filter. See [`HeliumWriter::with_bloom_filters`].
     bloom_columns: Vec<bool>,
+    /// How many threads [`HeliumWriter::write_columns`] may use.
+    threads: usize,
+}
+
+/// Everything needed to encode one column, without access to the file.
+struct ColumnEncoder<'a> {
+    spec: &'a ColumnSpec,
+    pipelines: &'a [Pipeline],
+    stats: bool,
+    filters: bool,
+    bloom: bool,
+}
+
+/// One physical column, ready to be written.
+struct EncodedLeaf {
+    bytes: Vec<u8>,
+    /// `offset` is set when the bytes are written.
+    location: PhysicalLocation,
+}
+
+impl ColumnEncoder<'_> {
+    fn encode(&self, data: LogicalColumn) -> Result<Vec<EncodedLeaf>> {
+        let error = |reason: String| HeliumError::Schema {
+            column: self.spec.name.clone(),
+            reason,
+        };
+        let logical_type = &self.spec.logical_type;
+
+        // Statistics and filters need the typed values, so compute them before
+        // decomposing the column.
+        let leaf_stats: Option<LeafStats> = self
+            .stats
+            .then(|| compute_stats_for_logical_column(&data, logical_type));
+        let leaf_filters: Option<Vec<Option<ContainmentFilter>>> = self
+            .filters
+            .then(|| compute_filters_for_logical_column(&data, logical_type, self.bloom));
+
+        let parts = data.decompose(logical_type).map_err(|e| match e {
+            HeliumError::Schema { reason, .. } => error(reason),
+            other => other,
+        })?;
+        if parts.len() != self.pipelines.len() {
+            return Err(error(format!(
+                "decomposed to {} physical parts but schema has {} pipelines",
+                parts.len(),
+                self.pipelines.len()
+            )));
+        }
+
+        let mut leaves = Vec::with_capacity(parts.len());
+        for (i, (part, pipeline)) in parts.into_iter().zip(self.pipelines).enumerate() {
+            let has_non_finite = if self.stats {
+                leaf_has_non_finite(&part)
+            } else {
+                None
+            };
+            let encoded = pipeline.encode(part).map_err(|e| error(e.to_string()))?;
+            let ColumnData::Bytes(bytes) = encoded else {
+                unreachable!("pipeline output type validated as Bytes in new()");
+            };
+            let (min, max, null_count) = leaf_stats
+                .as_ref()
+                .and_then(|s| s.get(i))
+                .cloned()
+                .unwrap_or((None, None, None));
+            let filter = leaf_filters
+                .as_ref()
+                .and_then(|f| f.get(i))
+                .and_then(|f| f.clone());
+            leaves.push(EncodedLeaf {
+                location: PhysicalLocation {
+                    offset: 0,
+                    length: bytes.len() as u64,
+                    crc32c: crc32c::crc32c(&bytes),
+                    min,
+                    max,
+                    null_count,
+                    has_non_finite,
+                    filter,
+                    bloom: None,
+                },
+                bytes,
+            });
+        }
+        Ok(leaves)
+    }
 }
 
 impl<W: Write + Seek> fmt::Debug for HeliumWriter<W> {
@@ -465,6 +552,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             stats_enabled: true,
             filters_enabled: true,
             bloom_columns: vec![false; n],
+            threads: parallel::default_threads(),
         })
     }
 
@@ -543,7 +631,15 @@ impl<W: Write + Seek> HeliumWriter<W> {
         self
     }
 
-    /// Encode and buffer one logical column for the current stripe.
+    /// Limit the threads that [`write_columns`] uses. The default is one per CPU.
+    ///
+    /// [`write_columns`]: HeliumWriter::write_columns
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
+    }
+
+    /// Encode one logical column and write it to the current stripe.
     ///
     /// Each column must be written exactly once per stripe. Call
     /// [`finish_stripe`] after all columns have been written to commit the
@@ -551,6 +647,66 @@ impl<W: Write + Seek> HeliumWriter<W> {
     ///
     /// [`finish_stripe`]: HeliumWriter::finish_stripe
     pub fn write_column(&mut self, name: &str, data: LogicalColumn) -> Result<()> {
+        let idx = self.unwritten_column(name)?;
+        self.check_row_count(name, data.row_count())?;
+        let encoded = self.column_encoder(idx).encode(data)?;
+        self.append_column(idx, encoded)
+    }
+
+    /// Encode several columns of the current stripe on several threads and write them
+    /// in the given order. The file is the same as after calling [`write_column`] for
+    /// each of them.
+    ///
+    /// Each column comes as a function that returns its data. It runs on the same
+    /// thread as the encoding, so that preparing the data is done in parallel too, and
+    /// only the columns being encoded need to be in memory.
+    ///
+    /// ```
+    /// use helium::{
+    ///     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumWriter,
+    ///     LogicalColumn, Schema,
+    /// };
+    ///
+    /// let names = ["a", "b", "c"];
+    /// let spec = |name| ColumnSpec::primitive(name, DataType::I64, vec![CoderSpec::new("pcodec")]);
+    /// let schema = Schema::new(names.map(spec).to_vec());
+    /// let file = std::io::Cursor::new(Vec::new());
+    /// let mut writer = HeliumWriter::new(file, schema, &CoderRegistry::default())?;
+    /// let column = || Ok(LogicalColumn::Primitive(ColumnData::I64((0..1000).collect())));
+    /// writer.write_columns(names.map(|name| (name, column)).into())?;
+    /// writer.finish()?;
+    /// # Ok::<(), helium::HeliumError>(())
+    /// ```
+    ///
+    /// [`write_column`]: HeliumWriter::write_column
+    pub fn write_columns<F>(&mut self, columns: Vec<(&str, F)>) -> Result<()>
+    where
+        F: FnOnce() -> Result<LogicalColumn> + Send,
+    {
+        let mut jobs = Vec::with_capacity(columns.len());
+        let mut names = Vec::with_capacity(columns.len());
+        for (name, data) in columns {
+            let idx = self.unwritten_column(name)?;
+            jobs.push((self.column_encoder(idx), data));
+            names.push((name, idx));
+        }
+        let encode = |(encoder, data): (ColumnEncoder<'_>, F)| -> Result<_> {
+            let data = data()?;
+            Ok((data.row_count(), encoder.encode(data)?))
+        };
+        let encoded = parallel::map(jobs, self.threads, encode);
+        for ((name, idx), result) in names.into_iter().zip(encoded) {
+            let (rows, encoded) = result?;
+            // A name may be in the list twice.
+            self.unwritten_column(name)?;
+            self.check_row_count(name, rows)?;
+            self.append_column(idx, encoded)?;
+        }
+        Ok(())
+    }
+
+    /// The index of a column that the current stripe does not have yet.
+    fn unwritten_column(&self, name: &str) -> Result<usize> {
         if self.finished {
             return Err(HeliumError::Format("writer already finished".into()));
         }
@@ -567,102 +723,39 @@ impl<W: Write + Seek> HeliumWriter<W> {
                 reason: "column written twice in the current stripe".into(),
             });
         }
+        Ok(idx)
+    }
 
-        let spec = &self.schema.columns[idx];
-        let row_len = data.row_count();
-        match self.current_row_count {
-            None => self.current_row_count = Some(row_len),
-            Some(n) if n != row_len => {
-                return Err(HeliumError::Schema {
-                    column: name.into(),
-                    reason: format!("row count {row_len} != first column's {n} in this stripe"),
-                });
-            }
-            _ => {}
-        }
-
-        // Compute per-leaf statistics before decompose (while we still have the
-        // typed values). We clone only when stats_enabled to avoid any overhead
-        // when the feature is turned off.
-        let leaf_stats: Option<LeafStats> = if self.stats_enabled {
-            Some(compute_stats_for_logical_column(&data, &spec.logical_type))
-        } else {
-            None
-        };
-
-        // Compute per-leaf containment filters before decompose.
-        let leaf_filters: Option<Vec<Option<ContainmentFilter>>> = if self.filters_enabled {
-            Some(compute_filters_for_logical_column(
-                &data,
-                &spec.logical_type,
-                self.bloom_columns[idx],
-            ))
-        } else {
-            None
-        };
-
-        let physical_parts = data.decompose(&spec.logical_type).map_err(|e| match e {
-            HeliumError::Schema { reason, .. } => HeliumError::Schema {
-                column: name.into(),
-                reason,
-            },
-            other => other,
-        })?;
-
-        let pipes = &self.pipelines[idx];
-        if physical_parts.len() != pipes.len() {
+    /// All columns of a stripe must have as many rows as the first.
+    fn check_row_count(&mut self, name: &str, rows: usize) -> Result<()> {
+        let expected = *self.current_row_count.get_or_insert(rows);
+        if rows != expected {
             return Err(HeliumError::Schema {
                 column: name.into(),
-                reason: format!(
-                    "decomposed to {} physical parts but schema has {} pipelines",
-                    physical_parts.len(),
-                    pipes.len()
-                ),
+                reason: format!("row count {rows} != first column's {expected} in this stripe"),
             });
         }
+        Ok(())
+    }
 
-        let mut phys_locs = Vec::with_capacity(pipes.len());
-        for (leaf_idx, (part, pipe)) in physical_parts.into_iter().zip(pipes.iter()).enumerate() {
-            let has_non_finite = if self.stats_enabled {
-                leaf_has_non_finite(&part)
-            } else {
-                None
-            };
-            let encoded = pipe.encode(part).map_err(|e| HeliumError::Schema {
-                column: name.into(),
-                reason: e.to_string(),
-            })?;
-            let ColumnData::Bytes(bytes) = encoded else {
-                unreachable!("pipeline output type validated as Bytes in new()");
-            };
-            let offset = self.inner.stream_position()? - self.body_start;
-            let length = bytes.len() as u64;
-            let crc = crc32c::crc32c(&bytes);
-            self.inner.write_all(&bytes)?;
-            let (min, max, null_count) = leaf_stats
-                .as_ref()
-                .and_then(|s| s.get(leaf_idx))
-                .cloned()
-                .unwrap_or((None, None, None));
-            let filter = leaf_filters
-                .as_ref()
-                .and_then(|f| f.get(leaf_idx))
-                .and_then(|f| f.clone());
-            phys_locs.push(PhysicalLocation {
-                offset,
-                length,
-                crc32c: crc,
-                min,
-                max,
-                null_count,
-                has_non_finite,
-                filter,
-                bloom: None,
-            });
+    fn column_encoder(&self, idx: usize) -> ColumnEncoder<'_> {
+        ColumnEncoder {
+            spec: &self.schema.columns[idx],
+            pipelines: &self.pipelines[idx],
+            stats: self.stats_enabled,
+            filters: self.filters_enabled,
+            bloom: self.bloom_columns[idx],
         }
-        self.current_written[idx] = Some(LogicalLocation {
-            physical: phys_locs,
-        });
+    }
+
+    fn append_column(&mut self, idx: usize, encoded: Vec<EncodedLeaf>) -> Result<()> {
+        let mut physical = Vec::with_capacity(encoded.len());
+        for mut leaf in encoded {
+            leaf.location.offset = self.inner.stream_position()? - self.body_start;
+            self.inner.write_all(&leaf.bytes)?;
+            physical.push(leaf.location);
+        }
+        self.current_written[idx] = Some(LogicalLocation { physical });
         Ok(())
     }
 
