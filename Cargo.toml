@@ -4,8 +4,9 @@
 # via [lib]/[[bin]] below, so `use helium::...` and the `helium` command are
 # unchanged.
 name = "helium-columnar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Columnar compression framework with a typed coder pipeline, JSON-driven schemas, a versioned .he file format, and a DataFusion TableProvider for SQL queries on .he files."
 readme = "README.md"
@@ -22,9 +23,15 @@ exclude = [
     "python/",
     "duckdb/",
     "plan_backup/",
+    ".github/",
+    "CLAUDE.md",
     "scripts/",
     "target/",
 ]
+
+# docs.rs shows the optional modules too.
+[package.metadata.docs.rs]
+all-features = true
 
 # The import name stays `helium` even though the package is `helium-columnar`.
 [lib]

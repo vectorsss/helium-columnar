@@ -35,7 +35,7 @@ const ID: &str = "decimal_float";
 /// ```
 ///
 /// Lengths are little-endian `u32`. An empty list of exceptions is one zero length.
-/// The exponents of layout 2 are stored plus [`EXPONENT_BIAS`].
+/// The exponents of layout 2 are stored plus `EXPONENT_BIAS`.
 pub struct DecimalFloat {
     data_type: DataType,
     plain: Pcodec,
