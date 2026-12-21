@@ -16,7 +16,8 @@
 //!
 //! # Type inference
 //!
-//! For each field in the sampled objects:
+//! Every record is read, so a null, a new field or a different type anywhere in
+//! the input is taken into account. For each field:
 //!
 //! | Observed JSON value(s) | Inferred [`crate::LogicalType`] |
 //! |---|---|
@@ -50,6 +51,7 @@ use std::path::Path;
 use crate::{ColumnSpec, DataType, FieldSpec, HeliumError, LogicalType, Result, Schema};
 
 use super::encodings::default_encodings;
+use super::row_view::RowView;
 
 /// Maximum JSON nesting depth for type inference.
 ///
@@ -69,7 +71,10 @@ const DEFAULT_MAX_UNION_VARIANTS: usize = 3;
 /// Options controlling JSON schema inference.
 #[derive(Debug, Clone)]
 pub struct JsonInferOptions {
-    /// Maximum number of records (objects) to sample. Default: 1 000.
+    /// Maximum number of records (objects) to look at. Default: all of them.
+    ///
+    /// With a lower limit, loading fails if a later record has a null or a type
+    /// that the first ones did not show.
     pub max_records: usize,
     /// Maximum number of distinct non-null variant types in a field before
     /// falling back from [`LogicalType::Union`] to [`LogicalType::Utf8`].
@@ -80,7 +85,7 @@ pub struct JsonInferOptions {
 impl Default for JsonInferOptions {
     fn default() -> Self {
         Self {
-            max_records: 1_000,
+            max_records: usize::MAX,
             max_union_variants: DEFAULT_MAX_UNION_VARIANTS,
         }
     }
@@ -109,14 +114,15 @@ pub fn schema_from_json_str(json: &str) -> Result<Schema> {
 
 /// Infer a Helium [`Schema`] from an in-memory JSON or NDJSON string with custom options.
 pub fn schema_from_json_str_with_options(json: &str, opts: &JsonInferOptions) -> Result<Schema> {
-    let records = parse_json_records(json, opts.max_records)?;
-    if records.is_empty() {
+    let mut acc = ObjAcc::default();
+    for_each_json_record(json, opts.max_records, |record| acc.observe(&record, 0))?;
+    if acc.total_records == 0 {
         return Err(HeliumError::Schema {
             column: "<json>".into(),
             reason: "JSON input has no objects to infer a schema from".into(),
         });
     }
-    let columns = infer_columns_from_records(&records, opts);
+    let columns = columns_from_acc(&acc, opts);
     let schema = Schema::new(columns);
     schema.validate()?;
     Ok(schema)
@@ -126,62 +132,56 @@ pub fn schema_from_json_str_with_options(json: &str, opts: &JsonInferOptions) ->
 // Record parsing
 // ---------------------------------------------------------------------------
 
-/// Parse JSON input into a list of top-level objects.
-///
-/// Accepts a JSON array of objects or NDJSON (one object per line).
-fn parse_json_records(
+/// Call `f` on up to `max_records` top-level objects of a JSON array or NDJSON
+/// input (one object per line).
+fn for_each_json_record(
     input: &str,
     max_records: usize,
-) -> Result<Vec<serde_json::Map<String, serde_json::Value>>> {
+    mut f: impl FnMut(serde_json::Map<String, serde_json::Value>),
+) -> Result<()> {
     let input = input.trim();
 
     // Try JSON array first.
     if input.starts_with('[') {
-        let arr: serde_json::Value = serde_json::from_str(input)
+        let items: Vec<serde_json::Value> = serde_json::from_str(input)
             .map_err(|e| HeliumError::Format(format!("JSON parse error: {e}")))?;
-        return match arr {
-            serde_json::Value::Array(items) => items
-                .into_iter()
-                .take(max_records)
-                .map(|v| match v {
-                    serde_json::Value::Object(m) => Ok(m),
-                    _ => Err(HeliumError::Schema {
+        for item in items.into_iter().take(max_records) {
+            match item {
+                serde_json::Value::Object(m) => f(m),
+                _ => {
+                    return Err(HeliumError::Schema {
                         column: "<json>".into(),
                         reason: "JSON array must contain only objects".into(),
-                    }),
-                })
-                .collect(),
-            _ => Err(HeliumError::Schema {
-                column: "<json>".into(),
-                reason: "top-level JSON must be an array of objects or NDJSON".into(),
-            }),
-        };
+                    });
+                }
+            }
+        }
+        return Ok(());
     }
 
     // Fall back to NDJSON.
-    let mut records = Vec::new();
-    for (line_no, line) in input.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| {
-            HeliumError::Format(format!("NDJSON parse error at line {}: {e}", line_no + 1))
-        })?;
-        match v {
-            serde_json::Value::Object(m) => records.push(m),
-            _ => {
+    let lines = input
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty());
+    for (line_no, line) in lines.take(max_records) {
+        match serde_json::from_str(line) {
+            Ok(serde_json::Value::Object(m)) => f(m),
+            Ok(_) => {
                 return Err(HeliumError::Schema {
                     column: "<json>".into(),
-                    reason: format!("NDJSON line {} is not a JSON object", line_no + 1),
+                    reason: format!("NDJSON line {line_no} is not a JSON object"),
                 });
             }
-        }
-        if records.len() >= max_records {
-            break;
+            Err(e) => {
+                return Err(HeliumError::Format(format!(
+                    "NDJSON parse error at line {line_no}: {e}"
+                )));
+            }
         }
     }
-    Ok(records)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +223,26 @@ struct ArrAcc {
     inner: Box<FieldAcc>,
 }
 
+impl ObjAcc {
+    /// Take one object into account. `depth` is the nesting depth of its values.
+    ///
+    /// A field that is missing here is nullable: its `record_count` stays below
+    /// `total_records`.
+    fn observe(&mut self, obj: &serde_json::Map<String, serde_json::Value>, depth: usize) {
+        self.total_records += 1;
+        for (key, value) in obj {
+            if !self.fields.contains_key(key) {
+                self.field_order.push(key.clone());
+                self.fields.insert(key.clone(), FieldAcc::default());
+            }
+            if let Some(field) = self.fields.get_mut(key) {
+                field.observe(value, depth);
+                field.record_count += 1;
+            }
+        }
+    }
+}
+
 impl FieldAcc {
     fn observe(&mut self, v: &serde_json::Value, depth: usize) {
         match v {
@@ -238,20 +258,9 @@ impl FieldAcc {
             serde_json::Value::String(_) => self.seen_str = true,
             serde_json::Value::Object(obj) => {
                 if depth < JSON_MAX_DEPTH {
-                    let acc = self.obj_acc.get_or_insert_with(ObjAcc::default);
-                    acc.total_records += 1;
-                    for (k, v) in obj {
-                        if acc.field_order.iter().all(|n| n != k) {
-                            // New field: record it as nullable because earlier records didn't have it.
-                            acc.field_order.push(k.clone());
-                        }
-                        // field_order and fields are always kept in sync: or_default is a no-op
-                        // for existing fields.
-                        let entry = acc.fields.entry(k.clone()).or_default();
-                        entry.observe(v, depth + 1);
-                        entry.record_count += 1;
-                    }
-                    // Any field NOT present in this record is implicitly nullable.
+                    self.obj_acc
+                        .get_or_insert_with(ObjAcc::default)
+                        .observe(obj, depth + 1);
                 }
             }
             serde_json::Value::Array(arr) => {
@@ -450,34 +459,11 @@ fn build_union(acc: &FieldAcc, max_union_variants: usize) -> LogicalType {
 // Top-level column accumulation
 // ---------------------------------------------------------------------------
 
-fn infer_columns_from_records(
-    records: &[serde_json::Map<String, serde_json::Value>],
-    opts: &JsonInferOptions,
-) -> Vec<ColumnSpec> {
-    let total = records.len();
-
-    // Accumulate field info in field_order + fields map.
-    let mut field_order: Vec<String> = Vec::new();
-    let mut fields: HashMap<String, FieldAcc> = HashMap::new();
-
-    for record in records {
-        for (key, value) in record {
-            if field_order.iter().all(|n| n != key) {
-                field_order.push(key.clone());
-            }
-            // field_order and fields are always kept in sync; or_default is a no-op for
-            // existing fields.
-            let entry = fields.entry(key.clone()).or_default();
-            entry.observe(value, 0);
-            entry.record_count += 1;
-        }
-    }
-
-    field_order
+fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
+    acc.field_order
         .iter()
         .map(|name| {
-            let acc = &fields[name];
-            let lt = acc.to_logical_type(total, opts.max_union_variants);
+            let lt = acc.fields[name].to_logical_type(acc.total_records, opts.max_union_variants);
             let enc = default_encodings(&lt);
             ColumnSpec::new(name.clone(), lt, enc)
         })
@@ -549,10 +535,15 @@ pub fn write_json<W: std::io::Write>(
         }
     }
 
+    let views: Vec<(&str, RowView<'_>)> = cols
+        .iter()
+        .map(|(name, lc)| (*name, RowView::new(lc)))
+        .collect();
     for row in 0..row_count {
         let mut obj = serde_json::Map::new();
-        for (name, lc) in &cols {
-            let val = logical_column_row_to_json_value(lc, row).unwrap_or(serde_json::Value::Null);
+        for (name, view) in &views {
+            let val =
+                logical_column_row_to_json_value(view, row).unwrap_or(serde_json::Value::Null);
             obj.insert((*name).to_string(), val);
         }
         let line = serde_json::to_string(&serde_json::Value::Object(obj))
@@ -564,74 +555,65 @@ pub fn write_json<W: std::io::Write>(
 }
 
 /// Convert a single row of a [`LogicalColumn`] to a [`serde_json::Value`].
-fn logical_column_row_to_json_value(
-    lc: &crate::LogicalColumn,
-    row: usize,
-) -> Option<serde_json::Value> {
+fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
     use crate::LogicalColumn;
     use serde_json::{Value, json};
 
-    match lc {
+    match view.col {
         LogicalColumn::Primitive(cd) => Some(column_data_to_json(cd, row)),
         LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.clone())),
         LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
-        LogicalColumn::Nullable { present, value } => {
-            if !present.get(row).copied().unwrap_or(false) {
-                return Some(Value::Null);
-            }
-            let idx = present[..row].iter().filter(|&&p| p).count();
-            logical_column_row_to_json_value(value, idx)
-        }
+        LogicalColumn::Nullable { .. } => match view.compact(row) {
+            Some(idx) => logical_column_row_to_json_value(&view.children[0], idx),
+            None => Some(Value::Null),
+        },
         LogicalColumn::Struct { fields } => {
             let mut obj = serde_json::Map::new();
-            for (name, col) in fields {
-                let val = logical_column_row_to_json_value(col, row).unwrap_or(Value::Null);
+            for ((name, _), child) in fields.iter().zip(&view.children) {
+                let val = logical_column_row_to_json_value(child, row).unwrap_or(Value::Null);
                 obj.insert(name.clone(), val);
             }
             Some(Value::Object(obj))
         }
-        LogicalColumn::List { offsets, values } => {
+        LogicalColumn::List { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let arr: Vec<Value> = (start..end)
-                .map(|i| logical_column_row_to_json_value(values, i).unwrap_or(Value::Null))
+                .map(|i| {
+                    logical_column_row_to_json_value(&view.children[0], i).unwrap_or(Value::Null)
+                })
                 .collect();
             Some(Value::Array(arr))
         }
-        LogicalColumn::Map {
-            offsets,
-            keys,
-            values,
-        } => {
+        LogicalColumn::Map { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let mut obj = serde_json::Map::new();
             for i in start..end {
-                let k = logical_column_row_to_json_value(keys, i)
+                let k = logical_column_row_to_json_value(&view.children[0], i)
                     .map(|v| match v {
                         Value::String(s) => s,
                         other => other.to_string(),
                     })
                     .unwrap_or_default();
-                let v = logical_column_row_to_json_value(values, i).unwrap_or(Value::Null);
+                let v =
+                    logical_column_row_to_json_value(&view.children[1], i).unwrap_or(Value::Null);
                 obj.insert(k, v);
             }
             Some(Value::Object(obj))
         }
         LogicalColumn::Union { tags, variants } => {
             let tag = *tags.get(row)? as usize;
-            let (vname, vcol) = variants.get(tag)?;
-            let vrow = tags[..row].iter().filter(|&&t| t as usize == tag).count();
-            let val = logical_column_row_to_json_value(vcol, vrow).unwrap_or(Value::Null);
+            let (vname, _) = variants.get(tag)?;
+            let vrow = view.compact(row)?;
+            let val =
+                logical_column_row_to_json_value(&view.children[tag], vrow).unwrap_or(Value::Null);
             Some(json!({ vname.as_str(): val }))
         }
         // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary {
-            dictionary,
-            indices,
-        } => {
+        LogicalColumn::Dictionary { indices, .. } => {
             let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json_value(dictionary, idx)
+            logical_column_row_to_json_value(&view.children[0], idx)
         }
         // Semantic types — render as JSON strings using the shared CSV formatter.
         LogicalColumn::Decimal128 { values } => values

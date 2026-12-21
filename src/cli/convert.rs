@@ -92,6 +92,7 @@ impl Fmt {
 /// Options for the `convert` subcommand.
 ///
 /// Bundled to keep [`run`]'s argument count within clippy's limit.
+#[derive(Clone, Copy)]
 pub struct ConvertOptions<'a> {
     pub input: &'a Path,
     pub schema_path: Option<&'a Path>,
@@ -103,6 +104,8 @@ pub struct ConvertOptions<'a> {
     pub csv_strict: bool,
     /// Split the output into stripes of at most this many rows (0 = single stripe).
     pub stripe_rows: Option<usize>,
+    /// Columns to write Bloom filters for (import only).
+    pub bloom: &'a [String],
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
 }
@@ -133,6 +136,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         catalog_dir,
         csv_strict,
         stripe_rows,
+        bloom,
         delimiter,
     } = opts;
 
@@ -175,19 +179,14 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
             if stripe_rows.is_some() {
                 eprintln!("warning: --stripe-rows has no effect when exporting from .he");
             }
+            if !bloom.is_empty() {
+                eprintln!("warning: --bloom has no effect when exporting from .he");
+            }
             export_he(input, to_fmt, output, catalog_dir, csv_strict, delimiter)
         }
         (from_fmt, Fmt::He) => {
             // Import: external format → .he.
-            import_to_he(
-                input,
-                from_fmt,
-                schema_path,
-                output,
-                catalog_dir,
-                stripe_rows,
-                delimiter,
-            )
+            import_to_he(opts, from_fmt)
         }
         _ => unreachable!(),
     }
@@ -197,15 +196,18 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
 // Import path (external → .he)
 // ---------------------------------------------------------------------------
 
-fn import_to_he(
-    input: &Path,
-    from_fmt: Fmt,
-    schema_path: Option<&Path>,
-    output: &Path,
-    catalog_dir: Option<&Path>,
-    stripe_rows: Option<usize>,
-    delimiter: u8,
-) -> anyhow::Result<()> {
+fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
+    let ConvertOptions {
+        input,
+        schema_path,
+        output,
+        catalog_dir,
+        stripe_rows,
+        bloom,
+        delimiter,
+        ..
+    } = opts;
+
     // Validate that the input format can be imported.
     if from_fmt == Fmt::He {
         bail!("convert: --from he with --to he is not meaningful");
@@ -230,6 +232,12 @@ fn import_to_he(
         super::loader::infer_schema_for_fmt(input, loader_fmt, &load_opts)?
     };
 
+    // Checked before the output file is created, so that a misspelled name does
+    // not replace an existing file.
+    if let Some(name) = bloom.iter().find(|n| schema.column_index(n).is_none()) {
+        bail!("convert: --bloom column '{name}' is not in the schema");
+    }
+
     let registry = CoderRegistry::default();
     let out_file = File::create(output)
         .with_context(|| format!("creating output file '{}'", output.display()))?;
@@ -244,7 +252,9 @@ fn import_to_he(
     } else {
         HeliumWriter::new(out_file, schema.clone(), &registry)
             .context("initialising HeliumWriter")?
-    };
+    }
+    .with_bloom_filters(bloom)
+    .context("--bloom")?;
 
     let chunk_rows = stripe_rows.unwrap_or(0);
     if chunk_rows == 0 {

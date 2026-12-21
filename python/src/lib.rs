@@ -29,8 +29,10 @@ use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyVal
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use helium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array};
-use helium::optimizer::Optimizer;
+use helium::arrow::{
+    decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array_as,
+};
+use helium::optimizer::{Optimizer, reshape_to_schema_type};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumReader, HeliumWriter,
     LogicalColumn, LogicalType, Schema,
@@ -682,29 +684,27 @@ fn normalize_pa_type<'py>(
     Ok((dtype.clone(), false))
 }
 
-/// Build the Helium write `Schema` for a set of batches.
+/// Build the Helium write `Schema` for a set of batches, given the default
+/// schema for their Arrow types.
 ///
 /// When `optimize` is true, the optimizer measures candidate pipelines on the
 /// concatenated columns and picks the smallest per leaf. Otherwise the default
 /// encodings from the Arrow→Helium schema bridge are used.
 fn build_write_schema(
-    arrow_schema: &ArrowSchema,
+    default_schema: &Schema,
     batches: &[RecordBatch],
     optimize: bool,
     zstd_level: Option<i32>,
 ) -> PyResult<Schema> {
-    // Default schema (logical types + default encodings) from the Arrow schema.
-    let default_schema = schema_from_arrow(arrow_schema).map_err(he_err)?;
-
     if !optimize || batches.is_empty() {
-        return Ok(default_schema);
+        return Ok(default_schema.clone());
     }
 
     // Convert each column (concatenated across all batches) to a LogicalColumn,
     // then let the optimizer pick pipelines. We feed the whole table as the
     // sample, which gives the most accurate measurement.
-    let col_count = arrow_schema.fields().len();
-    let mut sample: Vec<(String, LogicalType, LogicalColumn)> = Vec::with_capacity(col_count);
+    let mut sample: Vec<(String, LogicalType, LogicalColumn)> =
+        Vec::with_capacity(default_schema.columns.len());
 
     for (i, spec) in default_schema.columns.iter().enumerate() {
         let lt = spec.logical_type.clone();
@@ -751,8 +751,13 @@ fn build_write_schema(
 ///     uses the zstd default (3). The level is a single global setting, not
 ///     picked per column. Only takes effect when ``optimize`` is True (the
 ///     default-encoding path always uses level 3).
+/// bloom_filters : list[str], optional
+///     Columns to write Bloom filters for, so that equality predicates can skip
+///     stripes without the value. Worth it for columns with many distinct
+///     values that are looked up by value; costs about 1.2 bytes per distinct
+///     value per stripe.
 #[pyfunction]
-#[pyo3(signature = (path, table, optimize=true, stripe_rows=None, zstd_level=None))]
+#[pyo3(signature = (path, table, optimize=true, stripe_rows=None, zstd_level=None, bloom_filters=None))]
 fn write_table(
     py: Python<'_>,
     path: &str,
@@ -760,13 +765,17 @@ fn write_table(
     optimize: bool,
     stripe_rows: Option<usize>,
     zstd_level: Option<i32>,
+    bloom_filters: Option<Vec<String>>,
 ) -> PyResult<()> {
     let (arrow_schema, batches) = coerce_to_batches(py, table)?;
-    let schema = build_write_schema(&arrow_schema, &batches, optimize, zstd_level)?;
+    let source_schema = schema_from_arrow(&arrow_schema).map_err(he_err)?;
+    let schema = build_write_schema(&source_schema, &batches, optimize, zstd_level)?;
     let registry = CoderRegistry::with_builtins();
 
     let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-    let mut writer = HeliumWriter::new(file, schema, &registry).map_err(he_err)?;
+    let mut writer = HeliumWriter::new(file, schema, &registry)
+        .and_then(|w| w.with_bloom_filters(&bloom_filters.unwrap_or_default()))
+        .map_err(he_err)?;
 
     let col_names: Vec<String> = arrow_schema
         .fields()
@@ -793,9 +802,14 @@ fn write_table(
     for (s, (batch_idx, offset, len)) in stripe_plan.into_iter().enumerate() {
         let batch = &batches[batch_idx];
         for (i, name) in col_names.iter().enumerate() {
-            let lt = writer.schema().columns[i].logical_type.clone();
             let sliced: ArrayRef = batch.column(i).slice(offset, len);
-            let lc = from_arrow_array(&sliced, &lt).map_err(he_err)?;
+            // The optimizer may have turned the column into a dictionary, so
+            // convert to the Arrow column's own type first.
+            let lc = from_arrow_array(&sliced, &source_schema.columns[i].logical_type)
+                .and_then(|lc| {
+                    reshape_to_schema_type(lc, &writer.schema().columns[i].logical_type)
+                })
+                .map_err(he_err)?;
             writer.write_column(name, lc).map_err(he_err)?;
         }
         if s + 1 < total {
@@ -902,7 +916,9 @@ fn read_table(
 
     // Build the Arrow schema for the projected set.
     let proj_schema = Schema::new(projected.clone());
-    let arrow_schema = Arc::new(schema_to_arrow(&proj_schema));
+    // Whether a column is stored as a dictionary is the optimizer's choice, so
+    // callers should not see it in the types they get back.
+    let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| true));
 
     // Resolve the stripe range.
     let (start, end) = match stripe_range {
@@ -921,11 +937,12 @@ fn read_table(
     let mut batches: Vec<RecordBatch> = Vec::new();
     for stripe_idx in start..end {
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(projected.len());
-        for spec in &projected {
+        for (spec, field) in projected.iter().zip(arrow_schema.fields()) {
             let col = helium_reader
                 .read_column_at_stripe(&spec.name, stripe_idx)
                 .map_err(he_err)?;
-            let arr = to_arrow_array(&col, &spec.logical_type).map_err(he_err)?;
+            let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type())
+                .map_err(he_err)?;
             arrays.push(arr);
         }
         let batch = RecordBatch::try_new(arrow_schema.clone(), arrays)

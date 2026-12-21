@@ -40,13 +40,10 @@ randomly addressable.
 
 ## Query engine
 
-- **Parallel partition execution.** A non-pruning `WHERE col = X` that matches
-  values in every stripe currently scans the predicate column serially across
-  partitions (~6 s for 100 stripes × 10 k rows). Parallelizing partition
-  execution in `HeliumExec` is the single biggest query-latency win.
-- **Fully-pruned fast path.** Even when every stripe is pruned, ~350 ms of
-  Tokio per-partition dispatch remains; a "partition fully pruned → empty
-  result" short-circuit would remove that floor.
+- **Footer parse time.** Opening a file parses the whole footer. At 100 stripes
+  × 105 columns that is 0.6 MB and ~25 ms, and it grows with stripes × columns
+  even for queries that touch one column. A binary index that can be read one
+  column at a time would remove that, for files with thousands of stripes.
 
 ## Bindings (pyhelium / helium-duckdb)
 

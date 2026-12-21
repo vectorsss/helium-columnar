@@ -68,8 +68,16 @@ fn write_simple_self_contained() -> Vec<u8> {
 fn self_contained_header_at_both_ends() {
     let bytes = write_simple_self_contained();
     assert!(bytes.len() >= 16, "file too small");
-    assert_eq!(&bytes[..8], HEADER_SELF_CONTAINED, "start header must be self-contained");
-    assert_eq!(&bytes[bytes.len() - 8..], HEADER_SELF_CONTAINED, "end header must be self-contained");
+    assert_eq!(
+        &bytes[..8],
+        HEADER_SELF_CONTAINED,
+        "start header must be self-contained"
+    );
+    assert_eq!(
+        &bytes[bytes.len() - 8..],
+        HEADER_SELF_CONTAINED,
+        "end header must be self-contained"
+    );
 }
 
 #[test]
@@ -317,8 +325,16 @@ fn catalog_round_trip() {
 
     let bytes = buf.get_ref();
     // File must use the external-schema (catalog) header.
-    assert_eq!(&bytes[..8], HEADER_CATALOG, "catalog writer must set the external-schema flag");
-    assert_eq!(&bytes[bytes.len() - 8..], HEADER_CATALOG, "end header must match");
+    assert_eq!(
+        &bytes[..8],
+        HEADER_CATALOG,
+        "catalog writer must set the external-schema flag"
+    );
+    assert_eq!(
+        &bytes[bytes.len() - 8..],
+        HEADER_CATALOG,
+        "end header must match"
+    );
 
     buf.seek(SeekFrom::Start(0)).expect("rewind");
     let mut reader =
@@ -337,4 +353,59 @@ fn header_flags_distinguish_modes() {
     assert_eq!(&HEADER_SELF_CONTAINED[..7], &HEADER_CATALOG[..7]);
     assert_eq!(HEADER_SELF_CONTAINED[7], 0x00);
     assert_eq!(HEADER_CATALOG[7], 0x01);
+}
+
+// ---------------------------------------------------------------------------
+// Sharing parsed metadata between readers
+// ---------------------------------------------------------------------------
+
+/// `Cursor` that counts the bytes read through it.
+struct CountingReader {
+    inner: Cursor<Vec<u8>>,
+    read: usize,
+}
+
+impl std::io::Read for &mut CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for &mut CountingReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// A reader built from shared metadata must not re-read the header or footer:
+/// the only bytes it reads are those of the requested column.
+#[test]
+fn from_metadata_reads_only_column_bytes() {
+    let bytes = write_simple_self_contained();
+    let mut first = HeliumReader::new(Cursor::new(bytes.clone()), &registry()).unwrap();
+    let (name, size) = first.column_byte_sizes().remove(0);
+    let expected = first.read_column(&name).unwrap();
+
+    let mut source = CountingReader {
+        inner: Cursor::new(bytes),
+        read: 0,
+    };
+    let mut second = HeliumReader::from_metadata(&mut source, first.metadata()).unwrap();
+    assert_eq!(second.read_column(&name).unwrap(), expected);
+    drop(second);
+    assert_eq!(source.read as u64, size);
+}
+
+#[test]
+fn from_metadata_rejects_a_file_of_another_length() {
+    let bytes = write_simple_self_contained();
+    let meta = HeliumReader::new(Cursor::new(bytes.clone()), &registry())
+        .unwrap()
+        .metadata();
+    let mut longer = bytes;
+    longer.push(0);
+    let err = HeliumReader::from_metadata(Cursor::new(longer), meta).unwrap_err();
+    assert!(err.to_string().contains("file changed"), "{err}");
 }

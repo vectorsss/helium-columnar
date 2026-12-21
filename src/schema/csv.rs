@@ -28,12 +28,14 @@
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::{
     ColumnData, ColumnSpec, DataType, HeliumError, LogicalColumn, LogicalType, Result, Schema,
 };
 
 use super::encodings::default_encodings;
+use super::row_view::{PresenceIndex, RowView};
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -382,33 +384,25 @@ impl Default for CsvWriteOptions {
 struct FlatCol<'a> {
     /// Header label for this CSV column.
     header: String,
-    /// The innermost [`LogicalColumn`] that supplies data for this flat column.
-    source: &'a LogicalColumn,
-    /// When set, checked first: if it returns `true` for a given logical row
-    /// index the cell is empty (the row is null in some outer Nullable wrapper).
-    ///
-    /// Used by `Nullable<Struct>` to propagate nullability to all sub-columns.
-    is_null_fn: Option<NullFn<'a>>,
-    /// Maps a logical row index to the compacted row index inside `source`.
-    ///
-    /// For plain (non-nullable) columns this is identity.
-    /// For nullable columns it counts the number of `true` entries before `row`.
-    compacted_idx_fn: CompactedFn<'a>,
+    /// The innermost column that supplies data for this flat column.
+    source: RowView<'a>,
+    /// The `Nullable<Struct>` wrappers around `source`, outermost first. Each
+    /// one's bitmap is indexed by the rows its predecessor kept, so they are
+    /// applied in order.
+    gates: Vec<Rc<PresenceIndex<'a>>>,
 }
 
-type NullFn<'a> = Box<dyn Fn(usize) -> bool + 'a>;
-type CompactedFn<'a> = Box<dyn Fn(usize) -> usize + 'a>;
-
-impl<'a> FlatCol<'a> {
-    /// Return the CSV cell string for logical row `row`.
+impl FlatCol<'_> {
+    /// Format the cell for logical row `row`; empty if any wrapper is null.
     fn cell_at(&self, row: usize) -> String {
-        if let Some(ref null_fn) = self.is_null_fn
-            && null_fn(row)
-        {
-            return String::new();
+        let mut idx = row;
+        for gate in &self.gates {
+            match gate.compact(idx) {
+                Some(compacted) => idx = compacted,
+                None => return String::new(),
+            }
         }
-        let idx = (self.compacted_idx_fn)(row);
-        format_cell(self.source, idx)
+        format_cell(&self.source, idx)
     }
 }
 
@@ -421,13 +415,12 @@ impl<'a> FlatCol<'a> {
 /// present bitmap along so all leaf sub-columns emit empty cells when the struct
 /// row is null.  All other types produce exactly one `FlatCol`.
 ///
-/// `outer_present` is non-`None` only when we have entered a `Nullable<Struct>`
-/// wrapper; it is the `present` bitmap of that wrapper.  It is used to build
-/// the `is_null_fn` and `compacted_idx_fn` for each leaf sub-column.
+/// `gates` holds the presence index of every `Nullable<Struct>` wrapper entered
+/// so far, outermost first.
 fn flatten_column<'a>(
     prefix: &str,
     lc: &'a LogicalColumn,
-    outer_present: Option<&'a [bool]>,
+    gates: &[Rc<PresenceIndex<'a>>],
     opts: &CsvWriteOptions,
     flat: &mut Vec<FlatCol<'a>>,
 ) -> Result<()> {
@@ -436,7 +429,7 @@ fn flatten_column<'a>(
         LogicalColumn::Struct { fields } => {
             for (field_name, field_col) in fields {
                 let child_prefix = format!("{prefix}.{field_name}");
-                flatten_column(&child_prefix, field_col, outer_present, opts, flat)?;
+                flatten_column(&child_prefix, field_col, gates, opts, flat)?;
             }
         }
 
@@ -447,11 +440,12 @@ fn flatten_column<'a>(
             let LogicalColumn::Struct { fields } = value.as_ref() else {
                 unreachable!("matched above")
             };
+            // Leaf sub-columns must know when any enclosing struct row is null.
+            let mut inner_gates = gates.to_vec();
+            inner_gates.push(Rc::new(PresenceIndex::new(present)));
             for (field_name, field_col) in fields {
                 let child_prefix = format!("{prefix}.{field_name}");
-                // Pass `present` as the outer_present so leaf sub-columns know
-                // when their enclosing struct row is null.
-                flatten_column(&child_prefix, field_col, Some(present), opts, flat)?;
+                flatten_column(&child_prefix, field_col, &inner_gates, opts, flat)?;
             }
         }
 
@@ -459,7 +453,7 @@ fn flatten_column<'a>(
         // The outer Nullable stays as a single flat column; `format_cell` already
         // handles Nullable variants recursively.
         LogicalColumn::Nullable { .. } => {
-            push_simple(prefix, lc, outer_present, flat);
+            push_simple(prefix, lc, gates, flat);
         }
 
         // ── List / Map / Union → JSON-stringify or strict error ───────────────
@@ -480,50 +474,29 @@ fn flatten_column<'a>(
                     ),
                 });
             }
-            push_simple(prefix, lc, outer_present, flat);
+            push_simple(prefix, lc, gates, flat);
         }
 
         // ── Everything else → one flat column ────────────────────────────────
         _ => {
-            push_simple(prefix, lc, outer_present, flat);
+            push_simple(prefix, lc, gates, flat);
         }
     }
     Ok(())
 }
 
-/// Push a single non-struct flat column, wiring up the `outer_present` context
-/// if we are inside a `Nullable<Struct>` wrapper.
-///
-/// When `outer_present` is `Some(present)`:
-/// - `is_null_fn` checks `!present[row]`.
-/// - `compacted_idx_fn` counts trues in `present[..row]` (the row index inside
-///   the struct value is the compacted index, since struct fields are stored
-///   without nulls — only the outer Nullable bitmap introduces the gap).
+/// Push a single non-struct flat column that sits inside `gates`.
 fn push_simple<'a>(
     header: &str,
     source: &'a LogicalColumn,
-    outer_present: Option<&'a [bool]>,
+    gates: &[Rc<PresenceIndex<'a>>],
     flat: &mut Vec<FlatCol<'a>>,
 ) {
-    if let Some(present) = outer_present {
-        let is_null_fn: NullFn<'a> =
-            Box::new(move |row| !present.get(row).copied().unwrap_or(false));
-        let compacted_idx_fn: CompactedFn<'a> =
-            Box::new(move |row| present[..row].iter().filter(|&&p| p).count());
-        flat.push(FlatCol {
-            header: header.to_string(),
-            source,
-            is_null_fn: Some(is_null_fn),
-            compacted_idx_fn,
-        });
-    } else {
-        flat.push(FlatCol {
-            header: header.to_string(),
-            source,
-            is_null_fn: None,
-            compacted_idx_fn: Box::new(|row| row),
-        });
-    }
+    flat.push(FlatCol {
+        header: header.to_string(),
+        source: RowView::new(source),
+        gates: gates.to_vec(),
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -615,7 +588,7 @@ pub fn write_csv_with_options<W: std::io::Write>(
     // Flatten all top-level columns into a list of FlatCol entries.
     let mut flat: Vec<FlatCol<'_>> = Vec::new();
     for (col_name, lc) in &top_cols {
-        flatten_column(col_name, lc, None, options, &mut flat)?;
+        flatten_column(col_name, lc, &[], options, &mut flat)?;
     }
 
     // Build a csv::Writer wrapping our writer.
@@ -647,20 +620,16 @@ pub fn write_csv_with_options<W: std::io::Write>(
 /// Format a single cell for the given column at the given row index.
 ///
 /// This is called from [`FlatCol::cell_at`] after null-checks and compaction
-/// have already been applied — `row` is the compacted index into `lc`.
-fn format_cell(lc: &LogicalColumn, row: usize) -> String {
-    match lc {
+/// have already been applied — `row` indexes the view's own column.
+fn format_cell(view: &RowView<'_>, row: usize) -> String {
+    match view.col {
         LogicalColumn::Primitive(cd) => format_column_data_cell(cd, row),
         LogicalColumn::Utf8(v) => v.get(row).cloned().unwrap_or_default(),
         LogicalColumn::Binary(v) => v.get(row).map(|b| hex_encode(b)).unwrap_or_default(),
-        LogicalColumn::Nullable { present, value } => {
-            if !present.get(row).copied().unwrap_or(false) {
-                return String::new();
-            }
-            // Count how many `true` entries are before `row` to get the compacted index.
-            let compacted_idx = present[..row].iter().filter(|&&p| p).count();
-            format_cell(value, compacted_idx)
-        }
+        LogicalColumn::Nullable { .. } => view
+            .compact(row)
+            .map(|idx| format_cell(&view.children[0], idx))
+            .unwrap_or_default(),
         // Semantic types — render as human-readable strings.
         LogicalColumn::Decimal128 { values } => values
             .get(row)
@@ -679,18 +648,15 @@ fn format_cell(lc: &LogicalColumn, row: usize) -> String {
             .map(|&v| format_datetime(v))
             .unwrap_or_default(),
         // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary {
-            dictionary,
-            indices,
-        } => {
+        LogicalColumn::Dictionary { indices, .. } => {
             let idx = indices.get(row).copied().unwrap_or(0) as usize;
-            format_cell(dictionary, idx)
+            format_cell(&view.children[0], idx)
         }
         // Nested / complex types: stringify as compact JSON.
         LogicalColumn::Struct { .. }
         | LogicalColumn::List { .. }
         | LogicalColumn::Map { .. }
-        | LogicalColumn::Union { .. } => logical_column_row_to_json(lc, row)
+        | LogicalColumn::Union { .. } => logical_column_row_to_json(view, row)
             .map(|v| v.to_string())
             .unwrap_or_default(),
     }
@@ -797,70 +763,60 @@ fn hex_encode(b: &[u8]) -> String {
 
 /// Attempt to convert a single row of a [`LogicalColumn`] to a
 /// [`serde_json::Value`] for use as a CSV cell.
-fn logical_column_row_to_json(lc: &LogicalColumn, row: usize) -> Option<serde_json::Value> {
+fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
     use serde_json::{Value, json};
-    match lc {
+    match view.col {
         LogicalColumn::Primitive(cd) => Some(column_data_row_to_json(cd, row)),
         LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.clone())),
         LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
         LogicalColumn::Struct { fields } => {
             let mut obj = serde_json::Map::new();
-            for (name, col) in fields {
-                if let Some(val) = logical_column_row_to_json(col, row) {
+            for ((name, _), child) in fields.iter().zip(&view.children) {
+                if let Some(val) = logical_column_row_to_json(child, row) {
                     obj.insert(name.clone(), val);
                 }
             }
             Some(Value::Object(obj))
         }
-        LogicalColumn::List { offsets, values } => {
+        LogicalColumn::List { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let arr: Vec<Value> = (start..end)
-                .filter_map(|i| logical_column_row_to_json(values, i))
+                .filter_map(|i| logical_column_row_to_json(&view.children[0], i))
                 .collect();
             Some(Value::Array(arr))
         }
-        LogicalColumn::Map {
-            offsets,
-            keys,
-            values,
-        } => {
+        LogicalColumn::Map { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let mut obj = serde_json::Map::new();
             for i in start..end {
-                let k = logical_column_row_to_json(keys, i)
+                let k = logical_column_row_to_json(&view.children[0], i)
                     .map(|v| match v {
                         Value::String(s) => s,
                         other => other.to_string(),
                     })
                     .unwrap_or_default();
-                let v = logical_column_row_to_json(values, i).unwrap_or(Value::Null);
+                let v = logical_column_row_to_json(&view.children[1], i).unwrap_or(Value::Null);
                 obj.insert(k, v);
             }
             Some(Value::Object(obj))
         }
-        LogicalColumn::Nullable { present, value } => {
-            if !present.get(row).copied().unwrap_or(false) {
-                return Some(Value::Null);
-            }
-            let idx = present[..row].iter().filter(|&&p| p).count();
-            logical_column_row_to_json(value, idx)
-        }
+        LogicalColumn::Nullable { .. } => match view.compact(row) {
+            Some(idx) => logical_column_row_to_json(&view.children[0], idx),
+            None => Some(Value::Null),
+        },
         LogicalColumn::Union { tags, variants } => {
             let tag = *tags.get(row)? as usize;
-            let (vname, vcol) = variants.get(tag)?;
-            let vrow = tags[..row].iter().filter(|&&t| t as usize == tag).count();
-            let val = logical_column_row_to_json(vcol, vrow).unwrap_or(Value::Null);
+            let (vname, _) = variants.get(tag)?;
+            let vrow = view.compact(row)?;
+            let val = logical_column_row_to_json(&view.children[tag], vrow).unwrap_or(Value::Null);
             Some(json!({ vname.as_str(): val }))
         }
         // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary {
-            dictionary,
-            indices,
-        } => {
+        LogicalColumn::Dictionary { indices, .. } => {
             let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json(dictionary, idx)
+            logical_column_row_to_json(&view.children[0], idx)
         }
         // Semantic types — render as JSON strings.
         LogicalColumn::Decimal128 { values } => values

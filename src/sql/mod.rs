@@ -82,12 +82,13 @@ use ::datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use ::datafusion::physical_expr::create_physical_expr;
 use ::datafusion::physical_optimizer::pruning::PruningPredicate;
 use ::datafusion::physical_plan::ExecutionPlan;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 
-use crate::arrow::schema_to_arrow;
+use crate::arrow::{decode_dictionaries, schema_to_arrow};
+use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as HeliumSchema;
-use crate::sql::pruning::min_max_to_scalar;
+use crate::sql::pruning::{FilterCache, min_max_to_scalar};
 
 /// DataFusion [`TableProvider`] for a Helium `.he` file.
 ///
@@ -108,8 +109,8 @@ pub struct HeliumTableProvider {
     path: PathBuf,
     /// Arrow schema derived from the Helium schema (all columns).
     arrow_schema: SchemaRef,
-    /// Cached Helium schema for metadata access and as in-memory resolver for catalog-mode files.
-    helium_schema: Arc<HeliumSchema>,
+    /// Parsed header and footer, shared with every partition of every scan.
+    metadata: FileMetadata,
     /// Number of stripes in the file.
     stripe_count: usize,
     /// Total row count across all stripes.
@@ -196,36 +197,33 @@ impl HeliumTableProvider {
         path: PathBuf,
         reader: crate::HeliumReader<std::fs::File>,
     ) -> crate::Result<Self> {
-        let helium_schema = Arc::new(reader.schema().clone());
+        let metadata = reader.metadata();
+        let helium_schema = metadata.schema();
         let stripe_count = reader.stripe_count();
         let total_rows = reader.row_count();
         let stripe_row_counts = reader.stripe_row_counts();
-        let arrow_schema = Arc::new(schema_to_arrow(&helium_schema));
+        // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
+        // dictionaries of numbers. Dictionaries of strings speed up GROUP BY.
+        let arrow_schema = Arc::new(decode_dictionaries(
+            &schema_to_arrow(helium_schema),
+            DataType::is_primitive,
+        ));
 
         let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
             HashMap::new();
         let mut column_types: HashMap<String, crate::LogicalType> = HashMap::new();
-        let mut column_filters: HashMap<String, Vec<Vec<Option<crate::ContainmentFilter>>>> =
-            HashMap::new();
 
         for col_spec in &helium_schema.columns {
             let mut per_stripe_stats: Vec<Vec<crate::PhysicalColumnStats>> =
-                Vec::with_capacity(stripe_count);
-            let mut per_stripe_filters: Vec<Vec<Option<crate::ContainmentFilter>>> =
                 Vec::with_capacity(stripe_count);
             for stripe_idx in 0..stripe_count {
                 let leaves = reader
                     .stripe_column_stats(stripe_idx, &col_spec.name)
                     .unwrap_or_default();
                 per_stripe_stats.push(leaves);
-                let filters = reader
-                    .stripe_column_filter(stripe_idx, &col_spec.name)
-                    .unwrap_or_default();
-                per_stripe_filters.push(filters);
             }
             column_stats.insert(col_spec.name.clone(), per_stripe_stats);
             column_types.insert(col_spec.name.clone(), col_spec.logical_type.clone());
-            column_filters.insert(col_spec.name.clone(), per_stripe_filters);
         }
 
         let pruning_stats = HeliumPruningStatistics {
@@ -233,7 +231,7 @@ impl HeliumTableProvider {
             stripe_row_counts: stripe_row_counts.clone(),
             column_stats,
             column_types,
-            column_filters,
+            filters: FilterCache::new(path.clone(), metadata.clone()),
         };
 
         // ----------------------------------------------------------------
@@ -266,7 +264,7 @@ impl HeliumTableProvider {
         Ok(Self {
             path,
             arrow_schema,
-            helium_schema,
+            metadata,
             stripe_count,
             total_rows,
             stripe_row_counts,
@@ -277,7 +275,7 @@ impl HeliumTableProvider {
 
     /// The Helium schema as read from the `.he` file header.
     pub fn helium_schema(&self) -> &HeliumSchema {
-        &self.helium_schema
+        self.metadata.schema()
     }
 
     /// The Arrow schema (all columns, pre-computed at open time).
@@ -411,7 +409,7 @@ impl TableProvider for HeliumTableProvider {
             self.stripe_count,
             self.stripe_row_counts.clone(),
             Some(keep_stripes),
-            Arc::clone(&self.helium_schema),
+            self.metadata.clone(),
             self.helium_statistics.clone(),
         );
 
@@ -475,7 +473,8 @@ fn build_column_statistics(
     use datafusion::common::ScalarValue;
 
     // Determine which physical leaf holds meaningful min/max data.
-    // This mirrors `LeafSelection::leaf_indices` in `pruning.rs`.
+    // This is `LeafSelection::leaf_indices` in `pruning.rs` without dictionaries:
+    // they may hold values that no row uses, so their bounds are not exact.
     let (data_leaf_idx, null_count_leaf_idx): (usize, Option<usize>) = match logical_type {
         LogicalType::Primitive { .. } => (0, None),
         LogicalType::Utf8 | LogicalType::Binary => (1, None),
@@ -519,7 +518,7 @@ fn build_column_statistics(
         };
 
         // Min value for this stripe.
-        match &data_leaf.min {
+        match data_leaf.exact_min() {
             None => return ColumnStatistics::new_unknown(),
             Some(mmv) => {
                 let sv = match min_max_to_scalar_typed(mmv, logical_type, data_leaf_idx) {
@@ -534,7 +533,7 @@ fn build_column_statistics(
         }
 
         // Max value for this stripe.
-        match &data_leaf.max {
+        match data_leaf.exact_max() {
             None => return ColumnStatistics::new_unknown(),
             Some(mmv) => {
                 let sv = match min_max_to_scalar_typed(mmv, logical_type, data_leaf_idx) {

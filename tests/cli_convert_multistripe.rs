@@ -373,3 +373,140 @@ fn verify_multistripe_file() {
             "OK: 3 column(s)",
         ));
 }
+
+// ---------------------------------------------------------------------------
+// --bloom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bloom_flag_writes_filters_for_the_named_columns() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_n_rows(&dir, "data.csv", 1200);
+    let he = dir.path().join("out.he");
+    helium()
+        .arg("convert")
+        .arg(&csv)
+        .arg("-o")
+        .arg(&he)
+        .args(["--stripe-rows", "400", "--bloom", "label,id"])
+        .assert()
+        .success();
+
+    let registry = CoderRegistry::default();
+    let mut reader = HeliumReader::new(fs::File::open(&he).unwrap(), &registry).unwrap();
+    let mut has_filter = |column: &str| {
+        let filters = reader.stripe_column_filter(1, column).unwrap();
+        filters.iter().any(Option::is_some)
+    };
+    assert!(has_filter("label"));
+    assert!(has_filter("id"));
+    assert!(!has_filter("value"));
+    let (_, _, footer) = reader.region_sizes();
+
+    helium()
+        .args(["stats", "--no-values"])
+        .arg(&he)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Bloom filters:"));
+    helium().arg("verify").arg(&he).assert().success();
+
+    // `verify` covers the filters too. They end where the footer starts.
+    let mut bytes = fs::read(&he).unwrap();
+    let last = bytes.len() - footer as usize - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&he, &bytes).unwrap();
+    helium()
+        .arg("verify")
+        .arg(&he)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("filters of column"));
+}
+
+#[test]
+fn unknown_bloom_column_leaves_the_output_alone() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_n_rows(&dir, "data.csv", 5);
+    let he = dir.path().join("out.he");
+    fs::write(&he, "keep me").unwrap();
+    helium()
+        .arg("convert")
+        .arg(&csv)
+        .arg("-o")
+        .arg(&he)
+        .args(["--bloom", "lable"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("'lable' is not in the schema"));
+    assert_eq!(fs::read_to_string(&he).unwrap(), "keep me");
+}
+
+// ---------------------------------------------------------------------------
+// Optimized schema with dictionary columns, several stripes, and back
+// ---------------------------------------------------------------------------
+
+/// The optimizer stores low-cardinality columns as dictionaries, and every
+/// stripe has its own. Exporting must join them.
+#[test]
+fn optimized_multistripe_file_exports() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (csv, schema, he, back) = (
+        path("in.csv"),
+        path("schema.json"),
+        path("out.he"),
+        path("back.csv"),
+    );
+    // Each stripe of 1000 rows sees a different part of the network list.
+    let networks = [
+        "operator-north",
+        "operator-south",
+        "operator-east",
+        "roaming",
+    ];
+    let mut text = String::from("id,network,tac\n");
+    for i in 0..4000 {
+        let network = networks[(i / 700 + i % 2) % networks.len()];
+        let tac = if i % 7 == 0 {
+            String::new()
+        } else {
+            format!("{}", 40_000 + (i / 900) * 10 + i % 3)
+        };
+        text.push_str(&format!("{i},{network},{tac}\n"));
+    }
+    fs::write(&csv, &text).unwrap();
+
+    let run = |args: &[&std::ffi::OsStr]| {
+        helium().args(args).assert().success();
+    };
+    run(&[
+        "optimize-schema".as_ref(),
+        csv.as_ref(),
+        "--out".as_ref(),
+        schema.as_ref(),
+    ]);
+    assert!(
+        fs::read_to_string(&schema).unwrap().contains("dictionary"),
+        "the optimizer should choose a dictionary for this data"
+    );
+    run(&[
+        "convert".as_ref(),
+        csv.as_ref(),
+        "-o".as_ref(),
+        he.as_ref(),
+        "--schema".as_ref(),
+        schema.as_ref(),
+        "--stripe-rows".as_ref(),
+        "1000".as_ref(),
+    ]);
+    assert_eq!(he_meta(&he), (4, 4000));
+    run(&["verify".as_ref(), he.as_ref()]);
+    run(&[
+        "convert".as_ref(),
+        he.as_ref(),
+        "-o".as_ref(),
+        back.as_ref(),
+    ]);
+    assert_eq!(fs::read_to_string(&back).unwrap(), text);
+}

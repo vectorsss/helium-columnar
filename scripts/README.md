@@ -132,6 +132,21 @@ column uses Apache ORC's default level (the Parquet comparison is the exact one)
 On the 12 DoNext files (100k rows): Helium is smaller than Parquet on 11/12
 (median ~13%, up to 58%) and smaller than ORC on 10/12 (median ~9%).
 
+## `vortex_comparison.py` — helium vs Vortex, Parquet and Avro
+
+Compares sizes on the DoNext files as flat tables (`flat`), on nested
+Measurement Reports built from the serving-cell and neighbour tables (`nested`,
+also read and write time), and on many small files with the schema inside and
+outside the file (`small`). Results are in
+[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
+
+```bash
+cargo build --release --features cli
+pip install pyarrow numpy fastavro vortex-data maturin
+(cd python && maturin develop --release)       # pyhelium from this repository
+python3 scripts/vortex_comparison.py nested /path/to/DoNext
+```
+
 ## `csv_to_avro.py`
 
 Helper used by the benchmark to encode a CSV as Avro, mirroring a

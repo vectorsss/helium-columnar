@@ -115,9 +115,8 @@ fn decode<T: CountLike>(xs: &[T], coder_id: &'static str) -> Result<Vec<T>> {
         });
     }
     let mut out = Vec::new();
-    for chunk in xs.chunks_exact(2) {
-        let value = chunk[0];
-        let count = chunk[1];
+    let (runs, _) = xs.as_chunks::<2>();
+    for &[value, count] in runs {
         if !count.is_positive() {
             return Err(HeliumError::Corrupted {
                 coder: coder_id.into(),

@@ -7,7 +7,97 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 
 ## [Unreleased]
 
+### Fixed
+- Floating-point numbers of 17 digits, such as the average -125.61538461538461,
+  could be read with a different last bit from JSON. Importing NDJSON changed such
+  values: regenerate files imported from JSON where that matters. SQL queries that
+  compare a float column missed rows, because the footer keeps its bounds and
+  distinct values as JSON; existing files answer correctly now.
+- SQL queries could silently miss rows because whole stripes were skipped when
+  they should not have been. Affected were `<>` and `NOT IN` on any column with
+  an equality filter; `IN` lists containing NaN, infinity or NULL; range filters
+  and `min`/`max` on float columns containing NaN or infinity; and string columns
+  with values of 253 bytes or more. Existing files do not record whether a float
+  column holds NaN or infinity, so range filters on their float columns now read
+  every stripe; rewrite the file to get skipping back.
+- SQL scans no longer re-parse the file footer for every stripe, which made
+  them quadratic in the stripe count. A filter query over 100 stripes × 105
+  columns drops from ~7 s to 0.4 s.
+- `read_column` and `read_all` now work for dictionary columns in multi-stripe
+  files, by merging the stripes' dictionaries. Files written with an optimized
+  schema and `--stripe-rows` could not be exported before.
+- CSV export wrote values into the wrong rows for a nullable struct nested in
+  another nullable struct: the inner null bitmap was read with the outer row
+  number. CSV files exported from such columns should be regenerated.
+- CSV, JSON and Avro export of nullable and union columns is now linear in the
+  row count instead of quadratic. Exporting 2.4 M rows × 32 columns to CSV takes
+  ~7 s; previously it did not finish within two minutes.
+- Converting a sliced Arrow list, map or union column failed or picked up rows
+  outside the slice. pyhelium `write_table(..., stripe_rows=N)` could not write
+  list columns because of it.
+- pyhelium `write_table` failed with its default settings when the optimizer chose
+  a dictionary for a column. `read_table` now returns such columns with the type
+  they were written with.
+- Files with dictionary columns, which the optimizer creates, could not be exported
+  to Avro or Parquet, and `convert --schema` could not fill such columns from Avro.
+- Schema inference for JSON reads all records instead of the first 1,000. A null, a
+  new field or a different number type further down made loading fail.
+- `write_avro_data` now reports a missing first column instead of writing an
+  empty file.
+
+### Added
+- `decimal_float`, a coder for floats that come from decimal text. It stores their
+  digits as integers and compresses those with `pcodec`. It recognises a fixed number
+  of decimal places (`%.3f`) and a fixed number of significant digits (`%g`, the
+  default of C++ streams), and falls back to `pcodec` for anything else. The idea is
+  that of ALP, with an exact division instead of a multiplication. It is now the
+  default for float columns and a candidate for the optimizer. Reading is about as
+  fast as with `pcodec`. Writing a float column takes up to twice as long, and three
+  to five times as long in stripes of 1,000 rows. Together with the dictionaries for
+  floats (see below) the 11 DoNext files shrink by 15 % (first 100,000 rows) and 18 %
+  (first 1 M rows). Older builds cannot read files that use it.
+- `PhysicalColumnStats::lower_bound`, `upper_bound`, `exact_min` and `exact_max`
+  return a statistic only when it really bounds the data; `min` and `max` leave
+  out NaN and infinity and shorten long strings. `has_non_finite` reports the
+  former.
+- `HeliumWriter::with_bloom_filters`, `helium convert --bloom COLUMNS` and
+  pyhelium `write_table(..., bloom_filters=[...])` write Bloom filters for the
+  named columns.
+- `=` and `IN` on dictionary and binary columns can skip stripes.
+- `HeliumReader::bloom_filter_bytes`; `helium stats` shows the size of the Bloom
+  filters, and `helium verify` checks them.
+- `FileMetadata`, `HeliumReader::metadata` and `HeliumReader::from_metadata`:
+  open several readers over one file while parsing its header and footer once.
+
 ### Changed
+- The optimizer also builds dictionaries for floating-point columns. Averages repeat
+  often, but have too many digits for `pcodec`. The 11 DoNext files (first 100,000
+  rows) shrink by 9 % in total, `Mobile/iperf_data` by 18 % at 1 M rows.
+- `LogicalColumn::dict_encode_primitive` accepts floats and sorts the dictionary,
+  which makes the indices of slowly changing columns compress better.
+- SQL sees dictionary columns of numbers as plain numbers, so that functions such as
+  `abs` and `median` work on them. Range filters can skip stripes of dictionary
+  columns.
+- `arrow::decode_dictionaries` and `arrow::to_arrow_array_as` do the same for users
+  of the Arrow bridge.
+- **Bloom filters are no longer written by default.** They were up to 22 % of a
+  file, and every query had to load them. Files now keep only small sets of
+  distinct values (at most 256 values and 8 KB of text per column and stripe) in
+  the footer; Bloom filters are opt-in per column, stored outside the footer, and
+  read only by queries that compare the column. `=` on a column with many
+  distinct values reads every stripe that min/max cannot rule out, unless the
+  file was written with a Bloom filter for it. On the DoNext `cell_data` set with
+  24 stripes the footer shrinks from 16.0 MB to 46 KB; opening a file with 100
+  stripes × 105 columns takes 0.04 s instead of 0.39 s. Filters in existing files
+  still work, and older builds can read new files.
+- `HeliumReader::stripe_column_filter` takes `&mut self` and returns a `Result`,
+  because it may read from the file.
+- `HeliumPruningStatistics::column_filters` is gone; filters are loaded on demand.
+- `pco` upgraded from 1.0 to 1.1, which recognises more decimal-like floating
+  point data. On the DoNext `cell_data` set the column data shrinks 28 % (55.2 MB
+  to 39.9 MB). Builds using either
+  version read that file from the other.
+- `HeliumExec::new` takes a `FileMetadata` instead of a schema.
 - The optimizer no longer searches the zstd compression level per column (it
   used to also try level 6 on byte buffers). The zstd level is now a single
   **global** setting, defaulting to the zstd default (3). Set it via

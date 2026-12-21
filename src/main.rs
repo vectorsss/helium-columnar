@@ -110,6 +110,13 @@ enum Commands {
         /// Defaults to 0 (single stripe). Has no effect when exporting from .he.
         #[arg(long, value_name = "N")]
         stripe_rows: Option<usize>,
+        /// Columns to write Bloom filters for, comma-separated. SQL queries of the
+        /// form `WHERE col = x` then skip stripes without the value. Worth it for
+        /// columns with many distinct values that are looked up by value, such as
+        /// subscriber IDs; costs about 1.2 bytes per distinct value per stripe.
+        /// Only useful together with --stripe-rows, and only when converting TO .he.
+        #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
+        bloom: Vec<String>,
         /// CSV field delimiter (single ASCII character). Default: ','.
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
@@ -303,6 +310,7 @@ fn main() {
             catalog,
             csv_strict,
             stripe_rows,
+            bloom,
             delimiter,
         } => parse_delimiter(&delimiter).and_then(|delim| {
             cli::convert::run(cli::convert::ConvertOptions {
@@ -314,6 +322,7 @@ fn main() {
                 catalog_dir: catalog.as_deref(),
                 csv_strict,
                 stripe_rows,
+                bloom: &bloom,
                 delimiter: delim,
             })
         }),

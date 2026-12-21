@@ -7,11 +7,9 @@
 #
 # Prerequisites (auto-resolved below):
 #   - duckdb CLI in PATH            (brew install duckdb)
-#   - helium CLI built              (cargo build --release --features cli)
 #   - cargo-duckdb-ext-tools        (cargo install cargo-duckdb-ext-tools)
 #
-# The script will rebuild the extension if the .duckdb_extension file is
-# missing or if the source library is newer than the packaged file.
+# The script builds both, and packages the extension again when it changed.
 set -euo pipefail
 
 # ---- Paths -----------------------------------------------------------------
@@ -44,17 +42,15 @@ if ! command -v duckdb &>/dev/null; then
 fi
 echo "duckdb:    $(duckdb --version)"
 
-# ---- 2. Build helium CLI if needed -----------------------------------------
-if [ ! -f "${HELIUM_CLI}" ]; then
-    echo "--- Building helium CLI..."
-    (cd "${REPO_ROOT}" && cargo build --release --features cli)
-fi
+# ---- 2. Build helium CLI ----------------------------------------------------
+# Always run cargo: it returns at once when nothing changed, and testing an old
+# binary would hide failures.
+echo "--- Building helium CLI and extension (may take a minute on first run)..."
+(cd "${REPO_ROOT}" && cargo build --release --features cli)
+(cd "${DUCKDB_DIR}" && cargo build --release)
 
-# ---- 3. Build + package extension if needed --------------------------------
+# ---- 3. Package the extension if it changed ---------------------------------
 if [ ! -f "${EXT}" ] || [ "${DYLIB}" -nt "${EXT}" ]; then
-    echo "--- Building extension (this may take a minute on first run)..."
-    (cd "${DUCKDB_DIR}" && cargo build --release)
-
     if ! command -v cargo-duckdb-ext &>/dev/null; then
         echo "--- Installing cargo-duckdb-ext-tools..."
         cargo install cargo-duckdb-ext-tools

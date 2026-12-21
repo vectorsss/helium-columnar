@@ -1296,7 +1296,8 @@ pub enum LogicalColumn {
     ///
     /// This is the recursive dictionary-encoded column variant.
     Dictionary {
-        /// The distinct values in insertion order.
+        /// The distinct values. [`Self::dict_encode_utf8`] keeps the order of first
+        /// appearance, [`Self::dict_encode_primitive`] sorts them.
         dictionary: Box<LogicalColumn>,
         /// Per-row index into `dictionary` (0-based). Length equals the logical row count.
         indices: Vec<u32>,
@@ -1348,68 +1349,70 @@ impl LogicalColumn {
         }
     }
 
-    /// Dictionary-encode a primitive `ColumnData` (integer types only) into a
-    /// `Dictionary { inner: Primitive(T) }` column. Returns an error for float or bytes inputs.
+    /// Dictionary-encode numbers into a `Dictionary { inner: Primitive(T) }` column.
+    /// Returns an error for bytes.
+    ///
+    /// The dictionary is in ascending order: neighbouring values get neighbouring
+    /// indices, which compress better when a column changes slowly. Floats are told
+    /// apart by their bits, so both zeros and every NaN come back unchanged.
     pub fn dict_encode_primitive(values: ColumnData) -> Result<Self> {
-        fn encode<T: Copy + Eq + Hash>(xs: Vec<T>) -> (Vec<T>, Vec<u32>) {
-            let mut dict = Vec::new();
-            let mut map: HashMap<T, u32> = HashMap::new();
+        fn encode<T: Copy, K: Copy + Ord + Hash>(
+            xs: &[T],
+            key: impl Fn(T) -> K,
+        ) -> (Vec<T>, Vec<u32>) {
+            let mut slots: HashMap<K, u32> = HashMap::new();
+            let mut distinct: Vec<(K, T, u32)> = Vec::new();
             let mut indices = Vec::with_capacity(xs.len());
-            for v in xs {
-                let idx = match map.get(&v) {
-                    Some(&i) => i,
-                    None => {
-                        let i = dict.len() as u32;
-                        map.insert(v, i);
-                        dict.push(v);
-                        i
-                    }
-                };
-                indices.push(idx);
+            for &x in xs {
+                let k = key(x);
+                indices.push(*slots.entry(k).or_insert_with(|| {
+                    let slot = distinct.len() as u32;
+                    distinct.push((k, x, slot));
+                    slot
+                }));
             }
-            (dict, indices)
+            distinct.sort_unstable_by_key(|&(k, ..)| k);
+            let mut rank = vec![0u32; distinct.len()];
+            for (r, &(.., slot)) in distinct.iter().enumerate() {
+                rank[slot as usize] = r as u32;
+            }
+            for i in &mut indices {
+                *i = rank[*i as usize];
+            }
+            (distinct.into_iter().map(|(_, x, _)| x).collect(), indices)
         }
-        let (dictionary_data, indices) = match values {
-            ColumnData::I8(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::I8(d), i)
-            }
-            ColumnData::I16(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::I16(d), i)
-            }
-            ColumnData::I32(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::I32(d), i)
-            }
-            ColumnData::I64(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::I64(d), i)
-            }
-            ColumnData::U8(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::U8(d), i)
-            }
-            ColumnData::U16(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::U16(d), i)
-            }
-            ColumnData::U32(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::U32(d), i)
-            }
-            ColumnData::U64(xs) => {
-                let (d, i) = encode(xs);
-                (ColumnData::U64(d), i)
-            }
-            ColumnData::F32(_) | ColumnData::F64(_) | ColumnData::Bytes(_) => {
-                return Err(schema_error(
-                    "dict_encode_primitive only supports integer types",
-                ));
+        // Integers that order like `total_cmp` on the floats.
+        let f32_key = |x: f32| {
+            let bits = x.to_bits() as i32;
+            bits ^ (((bits >> 31) as u32) >> 1) as i32
+        };
+        let f64_key = |x: f64| {
+            let bits = x.to_bits() as i64;
+            bits ^ (((bits >> 63) as u64) >> 1) as i64
+        };
+        macro_rules! encode_as {
+            ($variant:ident, $xs:expr, $key:expr) => {{
+                let (dictionary, indices) = encode(&$xs, $key);
+                (ColumnData::$variant(dictionary), indices)
+            }};
+        }
+        let (dictionary, indices) = match values {
+            ColumnData::I8(xs) => encode_as!(I8, xs, |x| x),
+            ColumnData::I16(xs) => encode_as!(I16, xs, |x| x),
+            ColumnData::I32(xs) => encode_as!(I32, xs, |x| x),
+            ColumnData::I64(xs) => encode_as!(I64, xs, |x| x),
+            ColumnData::U8(xs) => encode_as!(U8, xs, |x| x),
+            ColumnData::U16(xs) => encode_as!(U16, xs, |x| x),
+            ColumnData::U32(xs) => encode_as!(U32, xs, |x| x),
+            ColumnData::U64(xs) => encode_as!(U64, xs, |x| x),
+            ColumnData::F32(xs) => encode_as!(F32, xs, f32_key),
+            ColumnData::F64(xs) => encode_as!(F64, xs, f64_key),
+            ColumnData::Bytes(_) => {
+                return Err(schema_error("dict_encode_primitive only supports numbers"));
             }
         };
         Ok(Self::Dictionary {
-            dictionary: Box::new(LogicalColumn::Primitive(dictionary_data)),
+            dictionary: Box::new(LogicalColumn::Primitive(dictionary)),
             indices,
         })
     }

@@ -154,3 +154,60 @@ fn optimize_then_convert_with_dict_promotion() {
     assert_eq!(back_csv.lines().count(), 20001, "header + 20000 rows");
     assert!(back_csv.contains("neighbor_cell_region_charlie"));
 }
+
+/// Repeating averages and strings become dictionaries, which every output format and every
+/// input format has to handle.
+#[test]
+fn dictionaries_survive_every_format() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        helium().args(args).assert().success();
+    };
+    let mut csv = String::from("id,rsrp,rsrq,cell\n");
+    for i in 0u64..20_000 {
+        let pick = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        let average = -((pick % 499 + 1200) as f64) / 13.0;
+        // Every seventh rsrq is missing.
+        let other = if i % 7 == 0 {
+            String::new()
+        } else {
+            format!("{:?}", average / 11.0)
+        };
+        let cell = pick % 7;
+        csv.push_str(&format!("{i},{average:?},{other},neighbor_cell_{cell}\n"));
+    }
+    std::fs::write(path("in.csv"), &csv).unwrap();
+    run(&["optimize-schema", &path("in.csv"), "--out", &path("schema.json")]);
+    let schema = std::fs::read_to_string(path("schema.json")).unwrap();
+    assert_eq!(schema.matches("\"dictionary\"").count(), 3, "{schema}");
+
+    let to_he = |input: &str, output: &str| {
+        run(&[
+            "convert",
+            &path(input),
+            "-o",
+            &path(output),
+            "--schema",
+            &path("schema.json"),
+            "--stripe-rows",
+            "7000",
+        ]);
+    };
+    to_he("in.csv", "csv.he");
+    let expected = std::fs::read(path("csv.he")).unwrap();
+    for format in ["csv", "ndjson", "avro", "parquet"] {
+        let exported = format!("out.{format}");
+        run(&["convert", &path("csv.he"), "-o", &path(&exported)]);
+        if format == "csv" {
+            let text = std::fs::read_to_string(path(&exported)).unwrap();
+            assert_eq!(text, csv.replace(".0,", ",").replace(".0\n", "\n"));
+        }
+        // The file must not depend on where the rows came from.
+        to_he(&exported, "back.he");
+        assert!(
+            std::fs::read(path("back.he")).unwrap() == expected,
+            "{format} changed the data"
+        );
+    }
+}

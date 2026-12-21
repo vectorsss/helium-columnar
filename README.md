@@ -11,7 +11,7 @@ built-in bench suite.
 **On ClickBench (100 k rows × 105 cols)**: a Helium catalog-mode
 optimized file is **7.46 MB** vs Parquet+zstd's **8.93 MB** (~**16% smaller**)
 and beats pure-zstd-on-raw-bytes (7.56 MB) by ~1%. **`SELECT count(*)`
-answers in 28 ms** (metadata-only) and stripe-level filter pushdown skips
+answers from metadata alone** (~40 ms on a 1 M-row, single-stripe file) and stripe-level filter pushdown skips
 non-matching stripes without reading them. See
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for the full breakdown
 including 10 k / 1 M scaling, pure zstd / lz4 baselines, and
@@ -72,11 +72,13 @@ That's the end-to-end path. A few things worth knowing:
   imported from Parquet typically carry PascalCase column names.
 - **Pruning kicks in for free** when stripes are present: `WHERE EventTime >
   X` reads only the stripes whose `[min, max]` overlaps the predicate.
-  `WHERE col = 'foo'` likewise consults a per-stripe DistinctSet (≤ 256
-  cardinality) or Bloom filter.
+  `WHERE col = 'foo'` also skips stripes where the column has at most 256
+  distinct values and `'foo'` is not among them. For columns with more values
+  that you look up by value, such as subscriber IDs, ask for Bloom filters when
+  writing: `helium convert … --stripe-rows 100000 --bloom imsi,cell_id`.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
-  constant-fold (no scan, ~28 ms).
+  constant-fold (no scan; the cost is parsing the footer).
 - **Library use**: `helium-columnar = { version = "0.2", features = ["arrow",
   "datafusion"] }` then (as `use helium::...`) build a
   `HeliumTableProvider::try_new(path)?` and register it in your own
@@ -323,7 +325,7 @@ registers every coder in this crate:
 ```
 delta        leb128        rle          deltamin     bitpack_fixed {width: u32}
 bitpack_auto zstd {level}  lz4          pcodec {level}
-gorilla      elias_fano    delta_of_delta
+gorilla      elias_fano    delta_of_delta  decimal_float
 ```
 
 Factories auto-specialize from the column's physical type — writing
@@ -507,8 +509,7 @@ let all = reader.read_all()?;  // HashMap<String, LogicalColumn>
 ```
 
 For multi-stripe files (see below), `read_column` concatenates across
-stripes automatically for primitive/utf8/binary/array/nullable types. For
-dict columns it errors — use `read_column_at_stripe(name, idx)` instead.
+stripes automatically.
 
 ---
 
@@ -529,6 +530,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `zstd` | block | `Bytes` | `Bytes` | `level: i32` (default 3) | general-purpose compressor |
 | `lz4` | block | `Bytes` | `Bytes` | — | faster than zstd, lower ratio |
 | `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
+| `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
 | `elias_fano` | block | `U32 / U64` | `Bytes` | — | strictly-increasing sequences only |
 
@@ -537,7 +539,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 - **Timestamps, monotone IDs**: `delta → leb128 → zstd` or `delta → pcodec`.
 - **Uniformly sampled timestamps**: `delta_of_delta → leb128 → zstd` — collapses to almost nothing.
 - **Measurements with tight range around non-zero center**: `deltamin → bitpack_auto → zstd`.
-- **Floats / time-series metrics**: `gorilla → zstd` or `pcodec`.
+- **Floats**: `decimal_float`. Averages and other repeating values with many digits: dict-encode.
 - **Low-cardinality strings/enums**: dict-encode (`LogicalType::Dictionary { inner: Utf8 }`) then `bitpack_auto → zstd` on the indices.
 - **Low-cardinality integers**: `rle → leb128 → zstd` or `bitpack_auto → zstd`.
 - **Inverted-index postings (sorted unique)**: `elias_fano`.
@@ -759,9 +761,9 @@ logical column. Header and footer are always read on open, but the body
 bytes of unselected columns are never loaded. Verified by the test suite's
 counted-reader check.
 
-**Dictionary columns in multi-stripe**: `read_column("dict_col")` errors,
-because different stripes may have different dictionaries. Use
-`read_column_at_stripe` and handle each stripe's dictionary explicitly.
+**Dictionary columns in multi-stripe**: every stripe has its own dictionary.
+`read_column("dict_col")` merges them into one and adjusts the indices;
+`read_column_at_stripe` returns a stripe with the dictionary it was written with.
 
 ---
 
@@ -770,8 +772,8 @@ because different stripes may have different dictionaries. Use
 To write a new `.he` file containing only a subset of an existing file's
 columns, use `HeliumReader::project_to` (or the `helium slice` CLI). This is
 a **zero-copy** operation: the already-encoded leaf bytes are copied
-verbatim and each leaf's stored CRC, min/max, null-count and containment
-filter are reused from the footer — no coder runs, no stats are recomputed.
+verbatim and each leaf's stored CRC, min/max, null-count and equality
+filters are reused — no coder runs, no stats are recomputed.
 Stripe boundaries are preserved, every logical type is supported (including
 `Dictionary`), and the output is a fresh self-contained file.
 
@@ -1042,6 +1044,9 @@ body_start = 12 + S
 
 [body_start..]  per-stripe runs of physical-column encoded bytes
 
+[..footer]      Bloom filters of the columns that asked for them, if any: one bit
+                array per stripe, those of one column next to each other
+
 [..tail-20]     zstd-compressed footer JSON; decompressed contents:
                 {
                   "stripes": [
@@ -1059,6 +1064,10 @@ body_start = 12 + S
 [tail-12..-8]   footer_crc32c: u32 LE       (CRC32C of the compressed footer bytes)
 [tail-8..]      the 8-byte header, echoed as a completeness sentinel
 ```
+
+A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
+`has_non_finite`), the leaf's distinct values (`filter`), and the place of its
+Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
 
 Footer-compression savings on a wide schema (50 columns × 3 stripes):
 9.6 KB raw → 0.7 KB on disk (~92%).
@@ -1080,6 +1089,8 @@ body_start = 44
 
 [body_start..]  per-stripe runs of physical-column encoded bytes
                 (identical to self-contained)
+
+[..footer]      Bloom filters, if any (identical to self-contained)
 
 [..tail-20]     zstd-compressed footer JSON (identical to self-contained)
 [tail-20..-12]  footer_len: u64 LE          (compressed footer length)

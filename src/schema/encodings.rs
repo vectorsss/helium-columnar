@@ -9,12 +9,14 @@
 //! | Physical column type | Default pipeline |
 //! |---|---|
 //! | `U8` — booleans, present bitmaps, union tags | `leb128 → zstd` |
-//! | `I8`–`I64`, `U16`–`U64`, `F32`, `F64` — numeric **data** | `pcodec` |
+//! | `I8`–`I64`, `U16`–`U64` — integer **data** | `pcodec` |
+//! | `F32`, `F64` — floating-point **data** | `decimal_float` |
 //! | `Bytes` — string/binary data payloads | `zstd` |
 //! | `U32` offsets (list, map, utf8, binary) | `delta → leb128 → zstd` |
 //!
-//! Numeric data columns default to `pcodec`, which adapts per chunk internally
-//! (no monotonic/time-series assumption); monotonic `offsets` keep `delta`.
+//! Integer data columns default to `pcodec`, which adapts per chunk internally
+//! (no monotonic/time-series assumption); monotonic `offsets` keep `delta`. Floats
+//! default to `decimal_float`, which is `pcodec` with a better layout for decimals.
 //!
 //! Composite types prepend one header encoding (offsets/present/tag) then
 //! extend with the inner type's encodings.  [`crate::LogicalType::Struct`] always
@@ -92,10 +94,12 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
 
 /// Pipeline for a primitive integer or float **data** physical type.
 ///
-/// Numeric data columns default to `pcodec`. pcodec adapts internally per chunk
+/// Integer data columns default to `pcodec`. pcodec adapts internally per chunk
 /// (choosing mode/bit-width itself, with no monotonic or time-series
 /// assumption), which is a far better blanket default than blindly `delta`-coding
 /// every integer (harmful on non-sorted data) or `gorilla`-coding every float.
+/// Floats default to `decimal_float`, which falls back to pcodec at the cost of one
+/// byte when the values are not decimals.
 /// The optimizer can still pick a different per-column pipeline when measured.
 ///
 /// Note: this is for *data* leaves only — monotonic `offsets` keep `delta`
@@ -105,7 +109,7 @@ pub(crate) fn prim_coders(dt: DataType) -> Vec<CoderSpec> {
         // present bitmaps / union tags / booleans surface as U8; they don't
         // benefit from pcodec's numeric modes — keep the light boolean pipeline.
         DataType::U8 => u8_coders(),
-        // I8/I16/I32/I64/U16/U32/U64 + F32/F64 — pcodec handles them all.
+        DataType::F32 | DataType::F64 => vec![CoderSpec::new("decimal_float")],
         _ => vec![CoderSpec::new("pcodec")],
     }
 }

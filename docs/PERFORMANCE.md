@@ -2,7 +2,7 @@
 
 Numbers measured on the `helium-columnar` **v0.1.0** release. Methodology + reproduction commands below each table — paste them at your shell, get matching results within ±10% on similar hardware.
 
-> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices.
+> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices. Newer measurements against Vortex are in §1.7: Helium is smaller than its `compact` profile on all 11 files (median 16.5 %).
 
 ## Test environment
 
@@ -91,6 +91,11 @@ The reason: each stripe carries fixed footer overhead (per-physical-column entry
 Reproduce with `HELIUM_REPORT_MAX_ROWS=1000000` — takes >1 hour on Apple Silicon (the optimizer's measure-encoding path is O(rows × candidates)). For a faster estimate of full-scale numbers, extrapolate from 100 k: the pipeline-amortization effect is non-decreasing past ~100 k rows, so the 16.5 % advantage over parquet+zstd is approximately the floor.
 
 ## 1.5 Real-data — DoNext 5G/4G, vs csv.zst and the Avro+zstd anchor
+
+> §1.5 and §1.6 were measured with `pco` 1.0 and before the `decimal_float` coder.
+> Helium's files are considerably smaller now (`H-Bahn/cell_data`: 1.63 MB instead of
+> 2.94 MB); §1.7 has
+> current numbers.
 
 The ClickBench numbers above are web-analytics data. This section uses real
 **telecom** data — the workload helium's "Avro+zstd 5G MR replacement" anchor
@@ -185,6 +190,93 @@ cargo build --release --features cli
 python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 ```
 
+## 1.7 DoNext — vs Vortex
+
+[Vortex](https://github.com/vortex-data/vortex) is the closest competitor on
+file size: its `compact` profile, like Helium, uses pcodec for numbers and zstd
+for text. Measured with `vortex-data` 0.98.0, Helium with `pco` 1.1, 100 k rows
+per Helium stripe and Parquet row group. All formats get the same Arrow table,
+and every file is read back and compared with it. Booleans are the exception:
+Helium has no boolean type and stores 0 and 1.
+
+**Helium is smaller on all 11 files.** First 100 k rows of each file, sizes
+in MB:
+
+| file | parquet zstd-3 | vortex default | vortex compact | helium default | helium optimized | optimized vs compact |
+|---|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.703 | 1.633 | +8.3% |
+| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.873 | 2.807 | +5.3% |
+| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.876 | 2.823 | +4.8% |
+| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.034 | 0.991 | +37.2% |
+| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.353 | 1.335 | +16.5% |
+| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.112 | 1.062 | +22.8% |
+| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.955 | 3.496 | +15.5% |
+| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.809 | 1.446 | +25.8% |
+| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.713 | 0.678 | +35.2% |
+| static/cell_data | 0.716 | 0.776 | 0.156 | 0.120 | 0.106 | +31.9% |
+| static/latency_data | 2.350 | 2.136 | 1.050 | 0.989 | 0.961 | +8.5% |
+
+Median +16.5 %. With the first 1 M rows of each file the median is +18.0 % (range
++4.8 % to +31.3 %).
+
+Most of the lead comes from floating-point columns. Loggers print numbers as decimal
+text, often with six significant digits, and `decimal_float` stores those digits
+instead of the binary fraction. Averages repeat, so they go into dictionaries. Before
+Helium had either, the two formats were about equal (median +2.7 %).
+
+The price is writing time: with the optimizer, Helium needs 3 to 5 times the CPU
+time of Vortex.
+
+**Measurement Reports** (nested): 500,000 serving-cell rows from `Mobile`, each
+with the list of neighbour cells from the same scan (413,546 in total):
+
+| format | MB | vs vortex compact | write CPU s | read CPU s | read wall s |
+|---|---:|---:|---:|---:|---:|
+| avro + zstd-3 | 23.79 | +162.1% |  |  |  |
+| parquet zstd-3 | 20.70 | +128.0% | 0.58 | 0.12 | 0.02 |
+| vortex default | 17.49 | +92.6% | 0.63 | 0.09 | 0.01 |
+| vortex compact | 9.08 | +0.0% | 0.88 | 0.14 | 0.02 |
+| helium default | 7.18 | -20.9% | 0.90 | 0.27 | 0.27 |
+| helium optimized | 6.93 | -23.6% | 3.01 | 0.16 | 0.16 |
+
+"Avro + zstd-3" is how such reports are commonly stored; Helium needs 71 % less
+space. Vortex reads with several threads, Helium with one, so compare the CPU
+time for the work done and the wall time for the wait.
+
+**Many small files**, average bytes per file, each written with default options. The same nested table is cut into
+files of the given number of rows. The last three columns keep the schema outside
+the file:
+
+| rows per file | avro + zstd-3 | parquet zstd-3 | vortex compact | helium | avro records + zstd-3 | vortex compact, no schema | helium, shared schema |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 6,261 | 19,199 | 25,407 | 10,352 | 5,752 | 24,343 | 9,617 |
+| 1,000 | 59,741 | 65,574 | 45,110 | 26,536 | 59,214 | 44,046 | 25,801 |
+| 10,000 | 524,095 | 475,782 | 208,371 | 159,758 | 523,550 | 207,307 | 159,023 |
+| 100,000 | 4,745,459 | 4,036,805 | 1,735,336 | 1,336,956 | 4,743,313 | 1,734,272 | 1,336,220 |
+
+- With 100,000 rows per file Helium is 23 % smaller than Vortex, with 1,000 rows
+  41 %, with 100 rows 59 %. The growing difference is per-file overhead.
+- The encodings here were chosen on a sample of 100,000 rows. For small files, give
+  `optimize-schema` a sample of about the size of one file: dictionaries that pay off
+  in a large file cost space in a small one. With a sample of 100 rows, files of 100
+  rows are 10 % smaller; with a sample of 1,000 rows, files of 1,000 rows are 3 %
+  smaller.
+- Keeping the schema outside saves only about 735 bytes per file, because the
+  embedded schema is compressed. It is also not unique to Helium: Vortex can leave
+  its schema out too (`exclude_dtype` in Rust). Its Python package cannot, so that
+  column subtracts the size of the schema from the file.
+- With 100 rows per file, Avro + zstd is smaller than every columnar format.
+
+Reproduce (each part takes less than a minute):
+```bash
+cargo build --release --features cli
+pip install pyarrow numpy fastavro vortex-data maturin
+(cd python && maturin develop --release)
+python3 scripts/vortex_comparison.py flat   /path/to/DoNext
+python3 scripts/vortex_comparison.py nested /path/to/DoNext
+python3 scripts/vortex_comparison.py small  /path/to/DoNext
+```
+
 ## 2. SQL query latency — DataFusion via `helium sql`
 
 Build a multi-stripe fixture once (4 stripes for a 1 M-row file):
@@ -204,21 +296,23 @@ cargo run --release --features cli,datafusion -- sql "<QUERY>" /tmp/hits_1_ms.he
 
 Steady-state numbers (after one warmup run; cold-start adds ~1 s for Tokio runtime + file open):
 
-| Query | Wall-clock | Cost driver |
-|---|---:|---|
-| `SELECT count(*) FROM hits_1_ms` | **28 ms** | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
-| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | **31 ms** | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
-| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 90 ms | reads only the projected columns × first stripe |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 30 ms | all 100 stripes pruned by min/max — body bytes never read |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 210 ms | matches ~22 % of rows; reads only EventTime per stripe (column pruning) |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 360 ms | impossible value, all stripes pruned — but 100 partitions × Tokio dispatch ~3.5 ms ≈ floor |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 6.2 s | matches ~20 % of rows; filter can't help — column scan dominates |
+| Query | 100 stripes | 1 stripe | What it reads |
+|---|---:|---:|---|
+| `SELECT count(*) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
+| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
+| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.04 s | 0.03 s | reads only the projected columns |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.04 s | 0.01 s | all stripes pruned by min/max — body bytes never read |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.04 s | 0.02 s | matches ~22 % of rows; reads only EventTime (column pruning) |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.04 s | 0.01 s | impossible value, all stripes pruned |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.04 s | 0.03 s | matches ~20 % of rows; no stripe can be skipped |
+| `SELECT URL, Title FROM hits_1_ms WHERE WatchID = <one row>` | 0.12 s | 0.40 s | every stripe's range covers the value, so all are read |
+| same, written with `--bloom WatchID,UserID,URLHash` | 0.04 s | — | reads the one stripe that holds the value |
 
 Takeaways:
 - **`COUNT(*)` / `MIN` / `MAX` are O(1)** — they read footer bytes only. No data scan.
-- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped. All-pruned case is ~30 ms vs 210 ms for partial-prune.
-- **Equality pushdown works for impossible values** via the per-stripe DistinctSet / Bloom filter; 360 ms is the 100-partition Tokio overhead floor, not actual data scan.
-- **Filter that doesn't prune anything** (`RegionID = 229` matches values inside every stripe's range) falls back to full scan of the predicate column — ~6 s for 100 stripes × 10 k rows. Not currently parallel across stripes; partition-scheduling optimization is a future task.
+- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped.
+- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.2 MB to a 102.6 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
+- Opening the 100-stripe file parses a 0.6 MB footer, which is most of the 0.04 s. Up to v0.2.0 the footer held a Bloom filter for every column with many values; it was 23.6 MB and took ~0.37 s to parse.
 
 ## 3. Memory profile — `convert` with chunked I/O
 
@@ -279,12 +373,13 @@ For a 1 M-row × 105-column `.he` file with default writer settings:
 |---|---:|---:|---|
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `SCHEMA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | ~93 MB | ~99.6 % | Per-column pipeline output |
-| Footer (zstd-compressed JSON) | ~2.3 KB single-stripe / ~340 KB at 100 stripes | < 0.5 % | Per-stripe per-column index entries |
+| Footer (zstd-compressed JSON) | 17 KB single-stripe / 0.6 MB at 100 stripes | < 0.6 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
 | Per-stripe min/max stats | included in footer | — | ~3 bytes per leaf after zstd |
-| Per-stripe Bloom / DistinctSet | included in footer | — | ~10 % of file size on bloom-heavy schemas |
+| Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
+| Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |
 
 On `hits_1.he` with `--stripe-rows 10000`:
-- `helium stats hits_1_ms.he --no-values` reports actual layout in ~400 ms (no body bytes read).
+- `helium stats hits_1_ms.he --no-values` reports actual layout in ~40 ms (no body bytes read).
 - `helium stats hits_1_ms.he` (with min/max scan) reports the same plus per-column min/max — uses footer stats first, falls back to scan if stats absent. ~1.5 s on 1 M rows.
 
 ## 6. Reproducing this document
@@ -328,8 +423,7 @@ done
 
 Honest accounting of where the current implementation underperforms:
 
-- **`WHERE col = X` where X exists in many stripes**: column scan is per-partition serial inside DataFusion's `SerializedFileWriter`-style execution. ~6 s for 100 stripes × 10 k rows on a single column. Adding parallel partition execution would help; not yet done.
-- **`COUNT(*) WHERE filter`**: even when all stripes are prunable, the 100-partition × Tokio dispatch adds up to ~350 ms floor. Below that requires a fast-path in `HeliumExec::execute` for "this partition is fully pruned, return PlaceholderRow with row_count=0".
+- **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, ~370 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
 - **Convert peak RSS still ~322 MB** on 1 M rows × 105 cols: the chunk's intermediate string representation (Parquet row API) is the bulk. A typed-array Parquet reader integration would drop this another 5-10 ×.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.

@@ -288,6 +288,7 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
             vec![
                 LeafCandidate::new("f32:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
                 LeafCandidate::new("f32:pcodec", vec![CoderSpec::new("pcodec")]),
+                LeafCandidate::new("f32:decimal_float", vec![CoderSpec::new("decimal_float")]),
             ]
         }
 
@@ -295,6 +296,7 @@ fn data_candidates_for(data: &ColumnData, terminal: &CoderSpec) -> Vec<LeafCandi
             vec![
                 LeafCandidate::new("f64:gorilla", vec![CoderSpec::new("gorilla"), tc()]),
                 LeafCandidate::new("f64:pcodec", vec![CoderSpec::new("pcodec")]),
+                LeafCandidate::new("f64:decimal_float", vec![CoderSpec::new("decimal_float")]),
             ]
         }
 
@@ -316,44 +318,4 @@ fn bytes_candidates(terminal: &CoderSpec) -> Vec<LeafCandidate> {
 
 fn is_monotonic_u32(v: &[u32]) -> bool {
     v.windows(2).all(|w| w[1] >= w[0])
-}
-
-// ---------------------------------------------------------------------------
-// Cardinality helpers (used by the optimizer for dict promotion decisions)
-// ---------------------------------------------------------------------------
-
-/// Returns the number of distinct I32 values if ≤ `limit`, else `None`.
-pub fn distinct_i32(values: &[i32], limit: usize) -> Option<usize> {
-    let mut set = std::collections::HashSet::new();
-    for &v in values {
-        set.insert(v);
-        if set.len() > limit {
-            return None;
-        }
-    }
-    Some(set.len())
-}
-
-/// Returns the number of distinct I64 values if ≤ `limit`, else `None`.
-pub fn distinct_i64(values: &[i64], limit: usize) -> Option<usize> {
-    let mut set = std::collections::HashSet::new();
-    for &v in values {
-        set.insert(v);
-        if set.len() > limit {
-            return None;
-        }
-    }
-    Some(set.len())
-}
-
-/// Returns the number of distinct `&str` values if ≤ `limit`, else `None`.
-pub fn distinct_str(values: &[String], limit: usize) -> Option<usize> {
-    let mut set = std::collections::HashSet::new();
-    for v in values {
-        set.insert(v.as_str());
-        if set.len() > limit {
-            return None;
-        }
-    }
-    Some(set.len())
 }

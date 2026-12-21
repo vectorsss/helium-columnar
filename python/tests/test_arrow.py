@@ -258,6 +258,39 @@ def test_streaming_multistripe(tmp_path):
     assert out.combine_chunks().equals(tab.combine_chunks())
 
 
+def test_bloom_filters(tmp_path):
+    n = 2000
+    tab = pa.table({"imsi": pa.array(np.arange(n, dtype=np.int64) * 7919)})
+    plain, bloom = str(tmp_path / "plain.he"), str(tmp_path / "bloom.he")
+    pyhelium.write_table(plain, tab, stripe_rows=1000)
+    pyhelium.write_table(bloom, tab, stripe_rows=1000, bloom_filters=["imsi"])
+    # About 1.2 bytes per distinct value.
+    assert os.path.getsize(bloom) - os.path.getsize(plain) > n
+    assert pyhelium.read_table(bloom).combine_chunks().equals(tab.combine_chunks())
+    with pytest.raises(Exception, match="not in schema"):
+        pyhelium.write_table(bloom, tab, bloom_filters=["nope"])
+
+
+def test_optimizer_dictionary_columns(tmp_path):
+    """Repeated values make the optimizer store a dictionary; the caller still
+    gets back the column type they wrote."""
+    n = 5000
+    cells = [f"cell-{i % 7}-with-a-long-common-name" for i in range(n)]
+    tab = pa.table({
+        "cell": pa.array(cells),
+        "nullable": pa.array([None if i % 5 == 0 else c for i, c in enumerate(cells)]),
+        "nested": pa.array([[{"cell": c}] * (i % 3) for i, c in enumerate(cells)]),
+        "wide_int": pa.array([(i * 2654435761 % 11) * 10**15 for i in range(n)]),
+        "average": pa.array([-(i * 2654435761 % 97 + 1200) / 13 for i in range(n)]),
+        "nested_average": pa.array([[-(i * 2654435761 % 97) / 7] * (i % 3) for i in range(n)]),
+    })
+    path = str(tmp_path / "dict.he")
+    pyhelium.write_table(path, tab, stripe_rows=2000)
+    back = pyhelium.read_table(path).combine_chunks()
+    assert back.schema.types == tab.schema.types
+    assert back.to_pydict() == tab.to_pydict()
+
+
 def test_projection(tmp_path):
     tab = pa.table({
         "a": pa.array(np.arange(300, dtype=np.int64)),

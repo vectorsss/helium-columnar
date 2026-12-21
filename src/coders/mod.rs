@@ -6,6 +6,7 @@
 
 mod bitpack;
 mod bitstream;
+mod decimal_float;
 mod delta;
 mod delta_of_delta;
 mod deltamin;
@@ -20,6 +21,7 @@ mod snappy;
 mod zstd_coder;
 
 pub use bitpack::{BitpackAuto, BitpackFixed};
+pub use decimal_float::DecimalFloat;
 pub use delta::Delta;
 pub use delta_of_delta::DeltaOfDelta;
 pub use deltamin::DeltaMin;

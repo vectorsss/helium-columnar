@@ -6,8 +6,8 @@
 //!
 //! # Supported column types
 //!
-//! Primitives (`I8`..`U64`, `F32`, `F64`), `Utf8`, `Binary`, `Nullable` (of a
-//! single-leaf inner type), `Date`, `Datetime`, and `Decimal128`.
+//! Primitives (`I8`..`U64`, `F32`, `F64`), `Utf8`, `Binary`, `Date`, `Datetime`,
+//! `Decimal128`, and `Dictionary` and `Nullable` of these.
 //! For every supported type the "meaningful" physical leaf is selected:
 //!
 //! | Logical type | Leaf used for min/max |
@@ -18,13 +18,22 @@
 //! | `Nullable<Utf8>` / `Nullable<Binary>` | `data` leaf |
 //! | `Date` / `Datetime` | `values` leaf |
 //! | `Decimal128` | `high` leaf (upper 64 bits) |
-//! | `List`, `Map`, `Struct`, `Union`, `Dictionary` | unsupported → `None` |
+//! | `Dictionary<T>` | the leaf of `T` in the dictionary |
+//! | `List`, `Map`, `Struct`, `Union` | unsupported → `None` |
 //!
 //! Unsupported types simply return `None` from `min_values` / `max_values`,
 //! which causes `PruningPredicate::prune` to conservatively keep those stripes.
+//!
+//! # Equality filters
+//!
+//! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
+//! supported type except `Decimal128`. They are read from the
+//! file the first time a query compares the column and kept for later queries.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::{
     ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -36,6 +45,8 @@ use datafusion::common::Column;
 use datafusion::common::ScalarValue;
 use datafusion::physical_optimizer::pruning::PruningStatistics;
 
+use crate::core::file::{FileMetadata, HeliumReader};
+use crate::core::footer_stats::{encode_binary_stat, equality_leaf};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
 
@@ -127,11 +138,42 @@ pub struct HeliumPruningStatistics {
     /// Logical type per column — used to pick the right leaf and build the
     /// correct Arrow array type.
     pub column_types: HashMap<String, LogicalType>,
-    /// `column_name → per-stripe per-physical-leaf containment filters`.
-    ///
-    /// Same shape as `column_stats`.  `None` at the inner level means no
-    /// filter was written for that leaf (disabled, unsupported type, or empty).
-    pub column_filters: HashMap<String, Vec<Vec<Option<ContainmentFilter>>>>,
+    /// Equality filters, loaded per column on first use.
+    pub(super) filters: FilterCache,
+}
+
+/// One filter per stripe; `None` where the stripe has none.
+type StripeFilters = Arc<Vec<Option<ContainmentFilter>>>;
+
+/// Loads the equality filters of the columns that queries compare.
+#[derive(Debug)]
+pub(super) struct FilterCache {
+    path: PathBuf,
+    metadata: FileMetadata,
+    loaded: Mutex<HashMap<String, StripeFilters>>,
+}
+
+impl FilterCache {
+    pub(super) fn new(path: PathBuf, metadata: FileMetadata) -> Self {
+        Self {
+            path,
+            metadata,
+            loaded: Mutex::default(),
+        }
+    }
+
+    /// The filters of `column`, whose values are in physical leaf `leaf`.
+    fn get(&self, column: &str, leaf: usize) -> crate::Result<StripeFilters> {
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(filters) = loaded.get(column) {
+            return Ok(Arc::clone(filters));
+        }
+        let file = File::open(&self.path)?;
+        let mut reader = HeliumReader::from_metadata(file, self.metadata.clone())?;
+        let filters = Arc::new(reader.leaf_filters(column, leaf)?);
+        loaded.insert(column.to_owned(), Arc::clone(&filters));
+        Ok(filters)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +461,7 @@ fn build_timestamp_array(
 /// as whether this column is nullable (for null_count extraction).
 ///
 /// Returns `None` for leaf selection if the logical type is unsupported for
-/// pruning (nested types, dict, union, array-of-x, etc.).
+/// pruning (nested types, union, etc.).
 struct LeafSelection<'a> {
     logical_type: &'a LogicalType,
     stripe_stats: &'a Vec<Vec<PhysicalColumnStats>>,
@@ -441,42 +483,9 @@ impl<'a> LeafSelection<'a> {
     /// of the "present" leaf to use for null_count (or `None` if not nullable).
     fn leaf_indices(&self) -> Option<(usize, Option<usize>)> {
         match self.logical_type {
-            // Primitive: single leaf (index 0)
-            LogicalType::Primitive { .. } => Some((0, None)),
-            // Utf8 / Binary: offsets at 0, data at 1
-            LogicalType::Utf8 | LogicalType::Binary => Some((1, None)),
-            // recursive Nullable wrapping a single-leaf type: present at 0, leaf at 1
-            LogicalType::Nullable { inner } => {
-                match inner.as_ref() {
-                    LogicalType::Primitive { .. } => Some((1, Some(0))),
-                    LogicalType::Utf8 | LogicalType::Binary => {
-                        // Nullable(Utf8): present(0) + offsets(1) + data(2)
-                        Some((2, Some(0)))
-                    }
-                    LogicalType::Date {
-                        unit: DateUnit::Days,
-                    } => Some((1, Some(0))),
-                    LogicalType::Date {
-                        unit: DateUnit::Millis,
-                    } => Some((1, Some(0))),
-                    LogicalType::Datetime { .. } => Some((1, Some(0))),
-                    LogicalType::Decimal128 { .. } => {
-                        // Nullable(Decimal128): present(0) + high(1) + low(2)
-                        Some((1, Some(0)))
-                    }
-                    _ => None,
-                }
-            }
-            // Date / Datetime: single values leaf
-            LogicalType::Date { .. } | LogicalType::Datetime { .. } => Some((0, None)),
-            // Decimal128: high leaf (0), low leaf (1) — use high for pruning
-            LogicalType::Decimal128 { .. } => Some((0, None)),
-            // Unsupported — nested types, dicts, unions, etc.
-            LogicalType::Struct { .. }
-            | LogicalType::List { .. }
-            | LogicalType::Map { .. }
-            | LogicalType::Union { .. }
-            | LogicalType::Dictionary { .. } => None,
+            // The present bitmap comes first.
+            LogicalType::Nullable { inner } => Some((value_leaf(inner)? + 1, Some(0))),
+            other => Some((value_leaf(other)?, None)),
         }
     }
 
@@ -489,7 +498,7 @@ impl<'a> LeafSelection<'a> {
             .map(|stripe_leaves| {
                 stripe_leaves
                     .get(data_idx)
-                    .and_then(|leaf| leaf.min.clone())
+                    .and_then(|leaf| leaf.lower_bound().cloned())
             })
             .collect();
         self.build_array_for_type(&mins)
@@ -504,7 +513,7 @@ impl<'a> LeafSelection<'a> {
             .map(|stripe_leaves| {
                 stripe_leaves
                     .get(data_idx)
-                    .and_then(|leaf| leaf.max.clone())
+                    .and_then(|leaf| leaf.upper_bound().cloned())
             })
             .collect();
         self.build_array_for_type(&maxes)
@@ -530,8 +539,13 @@ impl<'a> LeafSelection<'a> {
     /// Build an Arrow array from `MinMaxValue`s, choosing the right type
     /// based on `self.logical_type`.
     fn build_array_for_type(&self, values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
+        // Nullability and dictionaries do not change the type of the values.
+        let mut value_type = self.logical_type;
+        while let LogicalType::Nullable { inner } | LogicalType::Dictionary { inner } = value_type {
+            value_type = inner;
+        }
         // For date / datetime, we need to produce the correctly typed array.
-        match self.logical_type {
+        match value_type {
             LogicalType::Date {
                 unit: DateUnit::Days,
             } => build_date32_array(values),
@@ -541,23 +555,30 @@ impl<'a> LeafSelection<'a> {
             LogicalType::Datetime { unit, timezone } => {
                 build_timestamp_array(values, *unit, timezone.as_deref())
             }
-            LogicalType::Nullable { inner } => match inner.as_ref() {
-                LogicalType::Date {
-                    unit: DateUnit::Days,
-                } => build_date32_array(values),
-                LogicalType::Date {
-                    unit: DateUnit::Millis,
-                } => build_date64_array(values),
-                LogicalType::Datetime { unit, timezone } => {
-                    build_timestamp_array(values, *unit, timezone.as_deref())
-                }
-                _ => build_numeric_array(values),
-            },
-            // For Decimal128 we use the I64 high leaf — DataFusion doesn't have
-            // great support for Decimal128 pruning so we let build_numeric_array
-            // produce Int64Array; pruning will be approximate (upper 64 bits).
             _ => build_numeric_array(values),
         }
+    }
+}
+
+/// The leaf that holds the values of a type that is not nullable.
+/// `None` for types whose min/max cannot be used for pruning.
+fn value_leaf(lt: &LogicalType) -> Option<usize> {
+    match lt {
+        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
+            Some(0)
+        }
+        // The offsets come first.
+        LogicalType::Utf8 | LogicalType::Binary => Some(1),
+        // The upper half comes first, and has the bounds of the whole value.
+        LogicalType::Decimal128 { .. } => Some(0),
+        // The dictionary comes first. Its bounds hold for the rows too, even if it
+        // has values that no row uses.
+        LogicalType::Dictionary { inner } => value_leaf(inner),
+        LogicalType::Nullable { .. }
+        | LogicalType::Struct { .. }
+        | LogicalType::List { .. }
+        | LogicalType::Map { .. }
+        | LogicalType::Union { .. } => None,
     }
 }
 
@@ -603,51 +624,35 @@ impl PruningStatistics for HeliumPruningStatistics {
     fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         let col_name = &column.name;
         let lt = self.column_types.get(col_name.as_str())?;
-        let per_stripe_filters = self.column_filters.get(col_name.as_str())?;
+        let leaf = equality_leaf(lt)?;
 
-        // Determine which physical leaf is the one carrying data values (same
-        // leaf index used for min/max in `LeafSelection`).
-        let (data_leaf_idx, _) = LeafSelection::new(lt, &Vec::new(), 0).leaf_indices()?;
-
-        // Convert the incoming `ScalarValue`s to `MinMaxValue`s (for DistinctSet
-        // lookup) and to raw byte sequences (for Bloom lookup).
-        // We build both representations up front once.
-        let mmvs: Vec<MinMaxValue> = values.iter().filter_map(scalar_to_min_max_value).collect();
+        // `MinMaxValue`s for the DistinctSet lookup, raw bytes for the Bloom
+        // lookup. A value the filters cannot represent might be in any stripe,
+        // so one of them makes the whole question unanswerable.
+        let mmvs: Vec<MinMaxValue> = values
+            .iter()
+            .map(scalar_to_min_max_value)
+            .collect::<Option<_>>()?;
         let byte_keys: Vec<Vec<u8>> = mmvs
             .iter()
             .map(crate::min_max_value_to_hash_bytes)
             .collect();
 
-        // If we can't convert any value to MinMaxValue, fall back to None
-        // (DataFusion will keep all stripes conservatively).
-        if mmvs.is_empty() && !values.is_empty() {
-            return None;
-        }
-
-        // Check whether at least one stripe has a filter for this leaf.
-        let any_filter = per_stripe_filters.iter().any(|stripe_leaves| {
-            stripe_leaves
-                .get(data_leaf_idx)
-                .and_then(|f| f.as_ref())
-                .is_some()
-        });
-        if !any_filter {
-            // No filter available for any stripe — return None so DataFusion
-            // treats this path as "stat unavailable" and keeps all stripes.
-            return None;
-        }
-
-        let mut result = Vec::with_capacity(self.stripe_count);
-        for stripe_leaves in per_stripe_filters {
-            let filter = stripe_leaves.get(data_leaf_idx).and_then(|f| f.as_ref());
-            let might_contain = match filter {
-                // No filter for this stripe — conservative: keep it.
-                None => true,
-                Some(f) => filter_might_contain_any(f, &mmvs, &byte_keys),
-            };
-            result.push(might_contain);
-        }
-
+        // `false` means the stripe holds none of `values`. A possible match is
+        // reported as null, never as `true`: `true` would claim the stripe holds
+        // nothing *but* `values`, and DataFusion would then skip it for
+        // `<>` and `NOT IN`.
+        //
+        // Filters only save work, so one that cannot be read means "unknown"
+        // rather than a failed query.
+        let filters = self.filters.get(col_name, leaf).ok()?;
+        let result: Vec<Option<bool>> = filters
+            .iter()
+            .map(|filter| {
+                let filter = filter.as_ref()?;
+                (!filter_might_contain_any(filter, &mmvs, &byte_keys)).then_some(false)
+            })
+            .collect();
         Some(BooleanArray::from(result))
     }
 }
@@ -683,9 +688,13 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
                 None
             }
         }
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            Some(MinMaxValue::Utf8(s.clone()))
-        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(MinMaxValue::Utf8(s.clone())),
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(encode_binary_stat(b))),
+        ScalarValue::Dictionary(_, value) => scalar_to_min_max_value(value),
         // Date32: days since epoch stored as i32
         ScalarValue::Date32(Some(v)) => Some(MinMaxValue::I32(*v)),
         // Date64: millis since epoch stored as i64

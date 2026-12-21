@@ -96,6 +96,15 @@ pyhelium.write_table("events.he", table)                  # optimized (default)
 pyhelium.write_table("events.he", table, optimize=False)  # fast defaults
 ```
 
+#### Bloom filters
+
+Name the columns that will be looked up by value and have many distinct values
+(subscriber or session IDs, say). Equality queries on them can then skip stripes:
+
+```python
+pyhelium.write_table("calls.he", table, stripe_rows=100_000, bloom_filters=["imsi"])
+```
+
 #### Streaming + projection (bounded memory)
 
 Write large tables in stripes (row groups) and read back only the columns /
@@ -120,6 +129,7 @@ window = pyhelium.read_table("big.he", stripe_range=(2, 5))
   paired with the key column on read). This is a limitation in the main crate's
   Map/Arrow composition, not the binding; `Struct` and `List` nesting work. The
   corresponding test is marked `xfail`.
+- **Boolean** columns are not supported; cast them to `uint8` first.
 - **Dictionary** columns are written/read through their decoded form; the
   binding does not yet expose dictionary encoding as a Python-level option.
 - `read_he` / `write_he` remain numpy/flat only by design; use `read_table` /

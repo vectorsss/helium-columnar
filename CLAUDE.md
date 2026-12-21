@@ -62,6 +62,7 @@ cargo run --release --features cli -- convert events.json -o events.he          
 cargo run --release --features cli -- convert in.txt --from csv -o out.he                    # --from/--to override extension
 cargo run --release --features cli -- convert euro.csv -o euro.he --delimiter ';'            # non-comma CSV (European-style)
 cargo run --release --features cli -- convert events.csv -o events.he --stripe-rows 10000    # multi-stripe + streaming (bounded memory)
+cargo run --release --features cli -- convert events.csv -o events.he --stripe-rows 10000 --bloom user_id  # Bloom filters for lookups by user_id
 cargo run --release --features cli -- convert events.csv -o events.he --catalog ./catalog    # write catalog mode
 cargo run --release --features cli -- verify file.he                                          # self-contained
 cargo run --release --features cli -- verify file.he --catalog ./catalog                     # catalog mode
@@ -115,7 +116,7 @@ These supersede the parent file where they conflict.
 ### Coder catalog (built-ins registered by `CoderRegistry::default()`)
 
 `src/coders/`:
-`delta`, `delta_of_delta`, `leb128`, `rle`, `deltamin`, `bitpack_fixed` (param: `width`), `bitpack_auto`, `zstd` (param: `level`), `lz4`, `snappy`, `pcodec` (param: `level`; integer i8..i64 / u8..u64 + f32/f64), `gorilla`, `elias_fano`. All scalar — SIMD (TurboPFor family) is a future direction (see `docs/ROADMAP.md`).
+`delta`, `delta_of_delta`, `leb128`, `rle`, `deltamin`, `bitpack_fixed` (param: `width`), `bitpack_auto`, `zstd` (param: `level`), `lz4`, `snappy`, `pcodec` (param: `level`; integer i8..i64 / u8..u64 + f32/f64), `decimal_float` (f32/f64 that come from decimal text; picks its layout per block and falls back to pcodec; default for floats), `gorilla`, `elias_fano`. All scalar — SIMD (TurboPFor family) is a future direction (see `docs/ROADMAP.md`).
 
 When adding a coder: stable string ID (frozen the moment any `.he` ships with it), specialize on `input_type: DataType` in the factory, **new ID for new parameter shapes** (`bitpack_fixed` vs `bitpack_auto` is the canonical split — don't add boolean switches to one ID).
 
@@ -123,9 +124,19 @@ When adding a coder: stable string ID (frozen the moment any `.he` ships with it
 
 The schema vocabulary is fully recursive: nullability, lists, and dictionaries compose via `Nullable`, `List`, `Map`, `Union`, and `Dictionary` rather than dedicated flat variants. (Earlier revisions carried flat `NullablePrim` / `ArrayOf` / `DictPrim` etc.; these were removed before 1.0 — the format makes no on-disk stability promise at 0.x, so regenerate any old files from source.) All recursive variants ship as **struct variants** (`Variant { field: Box<LogicalType> }`), not newtype, because `#[serde(tag = "kind")]` cannot wrap newtypes. The `"kind"` value and inner field names are wire-format-frozen the same way coder IDs are — they appear in every `.he` schema JSON.
 
-### Dict columns + multi-stripe gotcha
+### Dict columns in multi-stripe files
 
-`HeliumReader::read_column("dict_col")` errors on multi-stripe files because each stripe carries its own dictionary. Use `read_column_at_stripe(name, stripe_idx)` and handle each stripe's dictionary explicitly. Tests covering this live in `tests/file_format.rs` / `file_format_modes.rs`.
+Each stripe carries its own dictionary. `HeliumReader::read_column` merges them into one and remaps the indices (duplicates are removed for `Utf8` and all numbers, floats by their bits; `Binary` keeps the stripes' dictionaries back to back). `read_column_at_stripe` returns a stripe's own dictionary.
+
+### Stripe skipping must never lose rows
+
+- `PhysicalColumnStats::min`/`max` are not bounds: they leave out NaN and infinity and shorten long strings. Use `lower_bound()` / `upper_bound()` to skip data and `exact_min()` / `exact_max()` to answer a query.
+- `PruningStatistics::contained` must return null for "might contain". `true` means "contains nothing else" and makes DataFusion skip the stripe for `<>`.
+- `tests/datafusion_pruning_equivalence.rs` compares every predicate against a file without statistics. Extend it when a new type or predicate becomes prunable.
+
+### Equality filters
+
+A stripe's distinct values go in the footer when there are at most 256 (and 8 KB of text). Bloom filters are opt-in per column (`HeliumWriter::with_bloom_filters`, `convert --bloom`), stored between the body and the footer, and read by `stripe_column_filter` on demand. Do not put per-stripe data that grows with the row count in the footer: every reader parses all of it.
 
 ## Anti-patterns (do not propose without new evidence)
 

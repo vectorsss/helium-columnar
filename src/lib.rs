@@ -76,14 +76,15 @@ pub use codec::{
     decompress_with_pipeline,
 };
 pub use coders::{
-    BitpackAuto, BitpackFixed, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4,
-    Pcodec, Rle, Snappy, Zstd,
+    BitpackAuto, BitpackFixed, DecimalFloat, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor,
+    Leb128, Lz4, Pcodec, Rle, Snappy, Zstd,
 };
 pub use core::{
     AccessPattern, BlockCoder, CATALOG_SCHEMA_SLOT_LEN, CURRENT_SCHEMA_VERSION, Coder, CoderKind,
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, DateUnit,
-    FORMAT_VERSION, FieldSpec, HeliumError, HeliumReader, HeliumWriter, LogicalColumn, LogicalType,
-    MAGIC, MAX_NESTED_DEPTH, MinMaxValue, NonBlockCoder, PhysicalColumnStats,
-    PhysicalField, Pipeline, Result, Schema, StageCoder, TimeUnit, bloom_might_contain,
-    canonicalize_json, filter_might_contain_mmv, min_max_value_to_hash_bytes, schema_hash,
+    FORMAT_VERSION, FieldSpec, FileMetadata, HeliumError, HeliumReader, HeliumWriter,
+    LogicalColumn, LogicalType, MAGIC, MAX_NESTED_DEPTH, MinMaxValue, NonBlockCoder,
+    PhysicalColumnStats, PhysicalField, Pipeline, Result, Schema, StageCoder, TimeUnit,
+    bloom_might_contain, canonicalize_json, filter_might_contain_mmv, min_max_value_to_hash_bytes,
+    schema_hash,
 };

@@ -56,6 +56,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +64,8 @@ use super::coder::{ColumnData, DataType};
 use super::error::{HeliumError, Result};
 use super::footer_stats::{
     ContainmentFilter, LeafStats, MinMaxValue, PhysicalColumnStats,
-    compute_filters_for_logical_column, compute_stats_for_logical_column,
+    compute_filters_for_logical_column, compute_stats_for_logical_column, equality_leaf,
+    leaf_has_non_finite,
 };
 use super::pipeline::Pipeline;
 use super::registry::CoderRegistry;
@@ -170,15 +172,102 @@ struct PhysicalLocation {
     /// were disabled. Zero for non-nullable columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     null_count: Option<u64>,
-    /// Per-column containment filter for equality pushdown. `None` when
-    /// filters were disabled, the column type is unsupported (nested /
-    /// Decimal128), or the column was empty.
-    ///
-    /// Additive field — old files without this field deserialise with
-    /// `filter = None` via `serde(default)`, giving conservative "keep all
-    /// stripes" behaviour for equality predicates.
+    /// Whether a float leaf holds NaN or infinities, which `min`/`max` leave
+    /// out. `None` for other types, or if stats were disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_non_finite: Option<bool>,
+    /// The leaf's distinct values, if there are few enough. While a file is
+    /// being written this also holds Bloom filters, which [`write_tail`] moves
+    /// out of the footer. Files written before Bloom filters had their own
+    /// section keep them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filter: Option<ContainmentFilter>,
+    /// Where the leaf's Bloom filter is stored, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bloom: Option<BloomLocation>,
+}
+
+/// A Bloom filter in the section between the column data and the footer.
+///
+/// The stored bytes are the bit array; its length gives the number of bits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BloomLocation {
+    /// Relative to the start of the body, like [`PhysicalLocation::offset`].
+    offset: u64,
+    length: u64,
+    crc32c: u32,
+    /// Number of hash functions.
+    k: u8,
+}
+
+impl BloomLocation {
+    fn read<R: Read + Seek>(&self, inner: &mut R, body_start: u64) -> Result<ContainmentFilter> {
+        let corrupted = |reason: String| HeliumError::Corrupted {
+            coder: "<bloom filter>".into(),
+            reason,
+        };
+        let m = u32::try_from(self.length.saturating_mul(8))
+            .ok()
+            .filter(|&m| m > 0)
+            .ok_or_else(|| corrupted(format!("invalid length {}", self.length)))?;
+        inner.seek(SeekFrom::Start(body_start + self.offset))?;
+        let mut bits = vec![0u8; self.length as usize];
+        inner.read_exact(&mut bits)?;
+        let actual = crc32c::crc32c(&bits);
+        if actual != self.crc32c {
+            return Err(corrupted(format!(
+                "CRC32C mismatch: stored {:#x}, computed {actual:#x}",
+                self.crc32c
+            )));
+        }
+        Ok(ContainmentFilter::Bloom { bits, m, k: self.k })
+    }
+}
+
+/// Write everything that follows the column data: the Bloom filters held in
+/// `stripes`, the footer, and the trailer that echoes `header`.
+///
+/// The Bloom filters of one column are adjacent across stripes, because a query
+/// needs all of them for the few columns it compares.
+fn write_tail<W: Write + Seek>(
+    dst: &mut W,
+    body_start: u64,
+    mut stripes: Vec<StripeIndex>,
+    header: &[u8; 8],
+) -> Result<()> {
+    let leaf_counts: Vec<usize> = stripes.first().map_or_else(Vec::new, |s| {
+        s.columns.iter().map(|c| c.physical.len()).collect()
+    });
+    for (col, &leaves) in leaf_counts.iter().enumerate() {
+        for leaf in 0..leaves {
+            for stripe in &mut stripes {
+                let loc = &mut stripe.columns[col].physical[leaf];
+                if let Some(ContainmentFilter::Bloom { bits, k, .. }) = &loc.filter {
+                    loc.bloom = Some(BloomLocation {
+                        offset: dst.stream_position()? - body_start,
+                        length: bits.len() as u64,
+                        crc32c: crc32c::crc32c(bits),
+                        k: *k,
+                    });
+                    dst.write_all(bits)?;
+                    loc.filter = None;
+                }
+            }
+        }
+    }
+
+    let footer_json = serde_json::to_vec(&Footer { stripes })?;
+    let footer_bytes = zstd::encode_all(&footer_json[..], FOOTER_ZSTD_LEVEL)
+        .map_err(|e| HeliumError::Format(format!("zstd compress footer: {e}")))?;
+    // The CRC is over the compressed bytes, so corruption is detected before
+    // decompression.
+    let footer_crc = crc32c::crc32c(&footer_bytes);
+    dst.write_all(&footer_bytes)?;
+    dst.write_all(&(footer_bytes.len() as u64).to_le_bytes())?;
+    dst.write_all(&footer_crc.to_le_bytes())?;
+    dst.write_all(header)?;
+    dst.flush()?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -241,9 +330,12 @@ pub struct HeliumWriter<W: Write + Seek> {
     /// Whether to compute and embed per-column min/max statistics in the
     /// footer. Defaults to `true`. Disable via [`HeliumWriter::with_stats_disabled`].
     stats_enabled: bool,
-    /// Whether to compute and embed per-column containment filters in the
-    /// footer. Defaults to `true`. Disable via [`HeliumWriter::with_filters_disabled`].
+    /// Whether to write equality filters at all. Defaults to `true`. Disable via
+    /// [`HeliumWriter::with_filters_disabled`].
     filters_enabled: bool,
+    /// Per column, whether a stripe with too many distinct values for an exact
+    /// set gets a Bloom filter. See [`HeliumWriter::with_bloom_filters`].
+    bloom_columns: Vec<bool>,
 }
 
 impl<W: Write + Seek> fmt::Debug for HeliumWriter<W> {
@@ -372,6 +464,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             end_magic,
             stats_enabled: true,
             filters_enabled: true,
+            bloom_columns: vec![false; n],
         })
     }
 
@@ -393,15 +486,54 @@ impl<W: Write + Seek> HeliumWriter<W> {
         self
     }
 
-    /// Disable per-column containment-filter writing.
+    /// Write Bloom filters for `columns`, so `WHERE col = x` and
+    /// `WHERE col IN (...)` can skip stripes that do not contain the value.
     ///
-    /// When disabled the footer contains no equality-pushdown information and
-    /// `WHERE col = x` / `WHERE col IN (...)` predicates cannot prune stripes.
-    /// Min/max range pushdown (`WHERE col > x`) is **not** affected.
+    /// Ask for this on columns with many distinct values that are looked up by
+    /// value, such as subscriber or session IDs. Columns with few distinct
+    /// values do not need it: any stripe where a column has at most 256 gets an
+    /// exact set by default. Range predicates use min/max and do not need it
+    /// either.
     ///
-    /// Useful for files where the footer size overhead of Bloom filters is
-    /// unacceptable (e.g. very wide schemas × many stripes). Default is
-    /// filters-on.
+    /// A filter costs about 1.2 bytes per distinct value per stripe, which on a
+    /// well-compressed column can exceed the column itself. It is stored outside
+    /// the footer and read only by queries that compare the column.
+    ///
+    /// Must be called before the first [`write_column`] call to take effect, and
+    /// has no effect together with [`with_filters_disabled`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeliumError::Schema`] if a column is not in the schema, or if
+    /// its type has no single value per row to compare: nested types other than
+    /// `Nullable` and `Dictionary`, and `Decimal128`.
+    ///
+    /// [`write_column`]: HeliumWriter::write_column
+    /// [`with_filters_disabled`]: HeliumWriter::with_filters_disabled
+    pub fn with_bloom_filters<S: AsRef<str>>(mut self, columns: &[S]) -> Result<Self> {
+        for name in columns {
+            let name = name.as_ref();
+            let err = |reason: &str| HeliumError::Schema {
+                column: name.into(),
+                reason: reason.into(),
+            };
+            let &idx = self
+                .column_index
+                .get(name)
+                .ok_or_else(|| err("column not in schema"))?;
+            if equality_leaf(&self.schema.columns[idx].logical_type).is_none() {
+                return Err(err("columns of this type cannot have a Bloom filter"));
+            }
+            self.bloom_columns[idx] = true;
+        }
+        Ok(self)
+    }
+
+    /// Write no equality filters: neither the sets of distinct values that
+    /// columns get by default, nor Bloom filters.
+    ///
+    /// `WHERE col = x` / `WHERE col IN (...)` can then skip stripes only by
+    /// min/max. Range pushdown (`WHERE col > x`) is **not** affected.
     ///
     /// Must be called before the first [`write_column`] call to take effect.
     ///
@@ -463,6 +595,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             Some(compute_filters_for_logical_column(
                 &data,
                 &spec.logical_type,
+                self.bloom_columns[idx],
             ))
         } else {
             None
@@ -490,6 +623,11 @@ impl<W: Write + Seek> HeliumWriter<W> {
 
         let mut phys_locs = Vec::with_capacity(pipes.len());
         for (leaf_idx, (part, pipe)) in physical_parts.into_iter().zip(pipes.iter()).enumerate() {
+            let has_non_finite = if self.stats_enabled {
+                leaf_has_non_finite(&part)
+            } else {
+                None
+            };
             let encoded = pipe.encode(part).map_err(|e| HeliumError::Schema {
                 column: name.into(),
                 reason: e.to_string(),
@@ -517,7 +655,9 @@ impl<W: Write + Seek> HeliumWriter<W> {
                 min,
                 max,
                 null_count,
+                has_non_finite,
                 filter,
+                bloom: None,
             });
         }
         self.current_written[idx] = Some(LogicalLocation {
@@ -545,11 +685,10 @@ impl<W: Write + Seek> HeliumWriter<W> {
         // All entries are Some — verified by the loop above.
         let columns: Vec<LogicalLocation> = self
             .current_written
-            .iter()
-            .filter_map(|w| w.clone())
+            .iter_mut()
+            .filter_map(Option::take)
             .collect();
         self.stripes.push(StripeIndex { row_count, columns });
-        self.current_written = vec![None; self.schema.columns.len()];
         self.current_row_count = None;
         Ok(())
     }
@@ -562,22 +701,8 @@ impl<W: Write + Seek> HeliumWriter<W> {
             self.finish_stripe()?;
         }
 
-        let footer = Footer {
-            stripes: std::mem::take(&mut self.stripes),
-        };
-        let footer_json = serde_json::to_vec(&footer)?;
-        // Both writer outputs zstd-compress the footer JSON. The CRC
-        // is over the compressed bytes so corruption is detected before
-        // decompression (mirrors the schema header).
-        let footer_bytes = zstd::encode_all(&footer_json[..], FOOTER_ZSTD_LEVEL)
-            .map_err(|e| HeliumError::Format(format!("zstd compress footer: {e}")))?;
-        let footer_len = footer_bytes.len() as u64;
-        let footer_crc = crc32c::crc32c(&footer_bytes);
-        self.inner.write_all(&footer_bytes)?;
-        self.inner.write_all(&footer_len.to_le_bytes())?;
-        self.inner.write_all(&footer_crc.to_le_bytes())?;
-        self.inner.write_all(&self.end_magic)?;
-        self.inner.flush()?;
+        let stripes = std::mem::take(&mut self.stripes);
+        write_tail(&mut self.inner, self.body_start, stripes, &self.end_magic)?;
         self.finished = true;
         Ok(self.inner)
     }
@@ -590,24 +715,54 @@ impl<W: Write + Seek> HeliumWriter<W> {
 /// Reads a Helium `.he` file column-by-column, stripe-by-stripe.
 ///
 /// Obtain one via [`HeliumReader::new`]. Call [`read_column`] to decode a
-/// full logical column across all stripes, or [`read_column_at_stripe`] for
-/// single-stripe access (required for dict columns in multi-stripe files).
+/// full logical column across all stripes, or [`read_column_at_stripe`] for a
+/// single stripe.
 ///
 /// [`read_column`]: HeliumReader::read_column
 /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
 pub struct HeliumReader<R: Read + Seek> {
     inner: R,
+    meta: Arc<MetadataInner>,
+}
+
+/// The parsed header and footer of a `.he` file.
+///
+/// Parsing them dominates the cost of opening a file: the footer holds an entry
+/// per stripe per physical column, including statistics and filters. A caller
+/// that needs several readers over one file (for example one per stripe, on
+/// different threads) should open it once, take [`HeliumReader::metadata`], and
+/// build the others with [`HeliumReader::from_metadata`].
+///
+/// Cloning only bumps a reference count.
+#[derive(Clone)]
+pub struct FileMetadata(Arc<MetadataInner>);
+
+impl FileMetadata {
+    /// The file's schema.
+    pub fn schema(&self) -> &Schema {
+        &self.0.schema
+    }
+}
+
+impl fmt::Debug for FileMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileMetadata")
+            .field("columns", &self.0.schema.columns.len())
+            .field("stripes", &self.0.stripes.len())
+            .field("file_len", &self.0.file_len)
+            .finish_non_exhaustive()
+    }
+}
+
+struct MetadataInner {
     schema: Schema,
     pipelines: Vec<Vec<Pipeline>>,
     body_start: u64,
-    /// Total file size in bytes (cached at open time for [`region_sizes`]).
-    ///
-    /// [`region_sizes`]: HeliumReader::region_sizes
+    /// Total file size in bytes at open time. Used by
+    /// [`HeliumReader::region_sizes`] and to detect a replaced file in
+    /// [`HeliumReader::from_metadata`].
     file_len: u64,
-    /// On-disk byte length of the (zstd-compressed) footer payload. Cached at
-    /// open time for [`region_sizes`].
-    ///
-    /// [`region_sizes`]: HeliumReader::region_sizes
+    /// On-disk byte length of the (zstd-compressed) footer payload.
     footer_len: u64,
     stripes: Vec<StripeIndex>,
     /// On-disk format generation (header byte 6).
@@ -619,9 +774,9 @@ pub struct HeliumReader<R: Read + Seek> {
 impl<R: Read + Seek> fmt::Debug for HeliumReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeliumReader")
-            .field("schema", &self.schema)
-            .field("version", &self.version)
-            .field("stripes", &self.stripes.len())
+            .field("schema", &self.meta.schema)
+            .field("version", &self.meta.version)
+            .field("stripes", &self.meta.stripes.len())
             .field("total_rows", &self.row_count())
             .finish_non_exhaustive()
     }
@@ -802,42 +957,75 @@ impl<R: Read + Seek> HeliumReader<R> {
 
         Ok(Self {
             inner,
-            schema,
-            pipelines,
-            body_start,
-            file_len,
-            footer_len,
-            stripes: footer.stripes,
-            version,
-            external_schema,
+            meta: Arc::new(MetadataInner {
+                schema,
+                pipelines,
+                body_start,
+                file_len,
+                footer_len,
+                stripes: footer.stripes,
+                version,
+                external_schema,
+            }),
+        })
+    }
+
+    /// The parsed header and footer, for sharing with other readers of the
+    /// same file via [`from_metadata`](HeliumReader::from_metadata).
+    pub fn metadata(&self) -> FileMetadata {
+        FileMetadata(Arc::clone(&self.meta))
+    }
+
+    /// Open another reader over a file whose metadata is already parsed.
+    ///
+    /// `inner` must be the file `metadata` came from. No header or footer bytes
+    /// are read; only the length is checked, so a file that was replaced by one
+    /// of a different size is rejected here. Changed column data of the same
+    /// size is caught by the per-column CRC32C when it is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HeliumError::Format`] if the length of `inner` differs from
+    /// the length recorded in `metadata`.
+    pub fn from_metadata(mut inner: R, metadata: FileMetadata) -> Result<Self> {
+        let len = inner.seek(SeekFrom::End(0))?;
+        let expected = metadata.0.file_len;
+        if len != expected {
+            return Err(HeliumError::Format(format!(
+                "file changed since its metadata was read: expected {expected} bytes, found {len}"
+            )));
+        }
+        Ok(Self {
+            inner,
+            meta: metadata.0,
         })
     }
 
     /// Returns the schema embedded in this file.
     pub fn schema(&self) -> &Schema {
-        &self.schema
+        &self.meta.schema
     }
 
     /// Total row count across all stripes.
     pub fn row_count(&self) -> u64 {
-        self.stripes.iter().map(|s| s.row_count).sum()
+        self.meta.stripes.iter().map(|s| s.row_count).sum()
     }
 
     /// Number of stripes in this file.
     pub fn stripe_count(&self) -> usize {
-        self.stripes.len()
+        self.meta.stripes.len()
     }
 
     /// Row count for a specific stripe (0-indexed).
     ///
     /// Returns `None` if `stripe_idx` is out of range.
     pub fn stripe_row_count(&self, stripe_idx: usize) -> Option<u64> {
-        self.stripes.get(stripe_idx).map(|s| s.row_count)
+        self.meta.stripes.get(stripe_idx).map(|s| s.row_count)
     }
 
     /// Per-stripe row counts, in order.
     pub fn stripe_row_counts(&self) -> Vec<u64> {
-        self.stripes.iter().map(|s| s.row_count).collect()
+        self.meta.stripes.iter().map(|s| s.row_count).collect()
     }
 
     /// Per-stripe per-physical-column statistics for a logical column.
@@ -855,8 +1043,8 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
         column_name: &str,
     ) -> Option<Vec<PhysicalColumnStats>> {
-        let col_idx = self.schema.column_index(column_name)?;
-        let stripe = self.stripes.get(stripe_idx)?;
+        let col_idx = self.meta.schema.column_index(column_name)?;
+        let stripe = self.meta.stripes.get(stripe_idx)?;
         let locs = &stripe.columns[col_idx].physical;
         Some(
             locs.iter()
@@ -864,35 +1052,101 @@ impl<R: Read + Seek> HeliumReader<R> {
                     min: loc.min.clone(),
                     max: loc.max.clone(),
                     null_count: loc.null_count,
+                    has_non_finite: loc.has_non_finite,
                 })
                 .collect(),
         )
     }
 
-    /// Per-stripe per-physical-column containment filter for a logical column.
+    /// The equality filters of a logical column in one stripe.
     ///
     /// Returns one `Option<ContainmentFilter>` per **physical** leaf of the
     /// logical column, in the same order as
-    /// `Schema::column().logical_type.physical_fields()`. Returns `None`
-    /// if `stripe_idx` is out of range or `column_name` is not in the schema.
+    /// `Schema::column().logical_type.physical_fields()`. `None` means the leaf
+    /// has no filter, so any value might be present.
     ///
-    /// `None` at the inner level means no filter was computed for that leaf
-    /// (disabled, unsupported type, or empty column). The caller should treat
-    /// a missing filter as "might contain" (conservative).
+    /// Sets of distinct values come from the footer; Bloom filters are read from
+    /// the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column or stripe does not exist, or if a Bloom
+    /// filter cannot be read or fails its CRC32C check.
     pub fn stripe_column_filter(
-        &self,
+        &mut self,
         stripe_idx: usize,
         column_name: &str,
-    ) -> Option<Vec<Option<ContainmentFilter>>> {
-        let col_idx = self.schema.column_index(column_name)?;
-        let stripe = self.stripes.get(stripe_idx)?;
-        let locs = &stripe.columns[col_idx].physical;
-        Some(locs.iter().map(|loc| loc.filter.clone()).collect())
+    ) -> Result<Vec<Option<ContainmentFilter>>> {
+        let col_idx = self.locate(column_name, stripe_idx)?;
+        let leaves = self.meta.stripes[stripe_idx].columns[col_idx]
+            .physical
+            .len();
+        (0..leaves)
+            .map(|leaf| self.leaf_filter(stripe_idx, col_idx, leaf))
+            .collect()
+    }
+
+    /// The filters of one physical leaf across all stripes.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn leaf_filters(
+        &mut self,
+        column_name: &str,
+        leaf: usize,
+    ) -> Result<Vec<Option<ContainmentFilter>>> {
+        let col_idx = self.locate(column_name, 0)?;
+        (0..self.meta.stripes.len())
+            .map(|stripe_idx| self.leaf_filter(stripe_idx, col_idx, leaf))
+            .collect()
+    }
+
+    fn leaf_filter(
+        &mut self,
+        stripe_idx: usize,
+        col_idx: usize,
+        leaf: usize,
+    ) -> Result<Option<ContainmentFilter>> {
+        let meta = &self.meta;
+        let loc = &meta.stripes[stripe_idx].columns[col_idx].physical[leaf];
+        match &loc.bloom {
+            Some(bloom) => bloom.read(&mut self.inner, meta.body_start).map(Some),
+            None => Ok(loc.filter.clone()),
+        }
+    }
+
+    /// The index of a column, after checking that `stripe_idx` exists too.
+    fn locate(&self, column_name: &str, stripe_idx: usize) -> Result<usize> {
+        let col_idx =
+            self.meta
+                .schema
+                .column_index(column_name)
+                .ok_or_else(|| HeliumError::Schema {
+                    column: column_name.into(),
+                    reason: "column not in schema".into(),
+                })?;
+        if stripe_idx >= self.meta.stripes.len() {
+            return Err(HeliumError::Format(format!(
+                "stripe index {stripe_idx} out of range (have {})",
+                self.meta.stripes.len()
+            )));
+        }
+        Ok(col_idx)
+    }
+
+    /// Bytes of Bloom filters stored outside the footer.
+    pub fn bloom_filter_bytes(&self) -> u64 {
+        self.meta
+            .stripes
+            .iter()
+            .flat_map(|s| &s.columns)
+            .flat_map(|c| &c.physical)
+            .filter_map(|p| p.bloom.as_ref())
+            .map(|b| b.length)
+            .sum()
     }
 
     /// Iterator over all logical column names in schema order.
     pub fn column_names(&self) -> impl Iterator<Item = &str> {
-        self.schema.columns.iter().map(|c| c.name.as_str())
+        self.meta.schema.columns.iter().map(|c| c.name.as_str())
     }
 
     /// Per-stripe per-logical-column on-disk byte size summary.
@@ -905,12 +1159,14 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// Useful for `helium stats` and any other tool that needs to understand
     /// the storage breakdown of a `.he` file without reading the column data.
     pub fn column_byte_sizes(&self) -> Vec<(String, u64)> {
-        self.schema
+        self.meta
+            .schema
             .columns
             .iter()
             .enumerate()
             .map(|(col_idx, spec)| {
                 let total: u64 = self
+                    .meta
                     .stripes
                     .iter()
                     .map(|stripe| {
@@ -930,7 +1186,8 @@ impl<R: Read + Seek> HeliumReader<R> {
     ///
     /// - `header_bytes` = byte offset where the body starts (everything before
     ///   the first stripe: magic + schema slot).
-    /// - `body_bytes` = total file size minus header and footer regions.
+    /// - `body_bytes` = total file size minus header and footer regions. This
+    ///   includes [`bloom_filter_bytes`](HeliumReader::bloom_filter_bytes).
     /// - `footer_bytes` = on-disk footer payload length plus the 20-byte
     ///   trailer (footer_len field + CRC32C field + end magic).
     ///
@@ -939,21 +1196,22 @@ impl<R: Read + Seek> HeliumReader<R> {
     pub fn region_sizes(&self) -> (u64, u64, u64) {
         // The trailer is 20 bytes: footer_len(8) + footer_crc32c(4) + magic(8).
         let trailer_len: u64 = 20;
-        let footer_region = self.footer_len + trailer_len;
+        let footer_region = self.meta.footer_len + trailer_len;
         let body_bytes = self
+            .meta
             .file_len
-            .saturating_sub(self.body_start + footer_region);
-        (self.body_start, body_bytes, footer_region)
+            .saturating_sub(self.meta.body_start + footer_region);
+        (self.meta.body_start, body_bytes, footer_region)
     }
 
     /// Return a human-readable format descriptor for display (e.g. `helium
     /// stats`): the generation plus the storage mode, such as
     /// `"v1"` (self-contained) or `"v1 (catalog)"`.
     pub fn version_str(&self) -> String {
-        if self.external_schema {
-            format!("v{} (catalog)", self.version)
+        if self.meta.external_schema {
+            format!("v{} (catalog)", self.meta.version)
         } else {
-            format!("v{}", self.version)
+            format!("v{}", self.meta.version)
         }
     }
 
@@ -963,50 +1221,29 @@ impl<R: Read + Seek> HeliumReader<R> {
         name: &str,
         stripe_idx: usize,
     ) -> Result<LogicalColumn> {
-        let idx = self
-            .schema
-            .column_index(name)
-            .ok_or_else(|| HeliumError::Schema {
-                column: name.into(),
-                reason: "column not in schema".into(),
-            })?;
-        if stripe_idx >= self.stripes.len() {
-            return Err(HeliumError::Format(format!(
-                "stripe index {stripe_idx} out of range (have {})",
-                self.stripes.len()
-            )));
-        }
+        let idx = self.locate(name, stripe_idx)?;
         self.read_column_piece(idx, stripe_idx)
     }
 
     /// Read a logical column across *all* stripes, concatenating results.
     ///
-    /// For `Dictionary` columns in multi-stripe files, this returns an error
-    /// because different stripes may have different dictionaries.
-    /// Use [`HeliumReader::read_column_at_stripe`] for those.
+    /// Each stripe of a `Dictionary` column has its own dictionary. They are
+    /// merged into one, and the indices refer to the merged dictionary.
     pub fn read_column(&mut self, name: &str) -> Result<LogicalColumn> {
         let idx = self
+            .meta
             .schema
             .column_index(name)
             .ok_or_else(|| HeliumError::Schema {
                 column: name.into(),
                 reason: "column not in schema".into(),
             })?;
-        let stripe_count = self.stripes.len();
+        let stripe_count = self.meta.stripes.len();
         if stripe_count == 1 {
             return self.read_column_piece(idx, 0);
         }
 
-        let logical_type = self.schema.columns[idx].logical_type.clone();
-        if matches!(logical_type, LogicalType::Dictionary { .. }) {
-            return Err(HeliumError::Schema {
-                column: name.into(),
-                reason:
-                    "dict columns cannot be concatenated across stripes; use read_column_at_stripe"
-                        .into(),
-            });
-        }
-
+        let logical_type = self.meta.schema.columns[idx].logical_type.clone();
         let mut pieces = Vec::with_capacity(stripe_count);
         for s_idx in 0..stripe_count {
             pieces.push(self.read_column_piece(idx, s_idx)?);
@@ -1029,8 +1266,8 @@ impl<R: Read + Seek> HeliumReader<R> {
     ///
     /// **Zero-copy**: the already-encoded leaf bytes are copied verbatim — no
     /// coder runs, and each leaf's stored CRC32C, min/max, null-count and
-    /// containment filter are reused from the source footer (they cannot change
-    /// when the bytes don't). Only the per-leaf byte offsets are recomputed.
+    /// filters are reused from the source file (they cannot change when the
+    /// bytes don't). Only the byte offsets are recomputed.
     /// Every leaf's CRC is re-checked against the source footer during the copy,
     /// so corruption surfaces here rather than being propagated. Works for every
     /// logical type, including `Dictionary` columns in multi-stripe files.
@@ -1053,7 +1290,7 @@ impl<R: Read + Seek> HeliumReader<R> {
                 reason: "projection must select at least one column".into(),
             });
         }
-        let subset = self.schema.project(columns)?;
+        let subset = self.meta.schema.project(columns)?;
         // Validate the projected schema resolves with this registry (no encode).
         resolve_and_validate_pipelines(&subset, registry)?;
 
@@ -1061,6 +1298,7 @@ impl<R: Read + Seek> HeliumReader<R> {
         let mut col_indices = Vec::with_capacity(columns.len());
         for &name in columns {
             let idx = self
+                .meta
                 .schema
                 .column_index(name)
                 .ok_or_else(|| HeliumError::Schema {
@@ -1072,8 +1310,9 @@ impl<R: Read + Seek> HeliumReader<R> {
 
         // Snapshot the leaf metadata we need (offsets/length/crc/stats), which
         // releases the borrow on `self` so we can read from `self.inner` below.
-        let body_start = self.body_start;
+        let body_start = self.meta.body_start;
         let plan: Vec<(u64, Vec<LogicalLocation>)> = self
+            .meta
             .stripes
             .iter()
             .map(|s| {
@@ -1122,6 +1361,10 @@ impl<R: Read + Seek> HeliumReader<R> {
                     }
                     let new_offset = dst.stream_position()? - new_body_start;
                     dst.write_all(&buf)?;
+                    let filter = match &p.bloom {
+                        Some(bloom) => Some(bloom.read(&mut self.inner, body_start)?),
+                        None => p.filter.clone(),
+                    };
                     new_physical.push(PhysicalLocation {
                         offset: new_offset,
                         length: p.length,
@@ -1129,7 +1372,9 @@ impl<R: Read + Seek> HeliumReader<R> {
                         min: p.min.clone(),
                         max: p.max.clone(),
                         null_count: p.null_count,
-                        filter: p.filter.clone(),
+                        has_non_finite: p.has_non_finite,
+                        filter,
+                        bloom: None,
                     });
                 }
                 new_columns.push(LogicalLocation {
@@ -1142,33 +1387,24 @@ impl<R: Read + Seek> HeliumReader<R> {
             });
         }
 
-        // --- Write the footer (zstd JSON), trailer, end magic ---
-        let footer = Footer {
-            stripes: new_stripes,
-        };
-        let footer_json = serde_json::to_vec(&footer)?;
-        let footer_bytes = zstd::encode_all(&footer_json[..], FOOTER_ZSTD_LEVEL)
-            .map_err(|e| HeliumError::Format(format!("zstd compress footer: {e}")))?;
-        let footer_len = footer_bytes.len() as u64;
-        let footer_crc = crc32c::crc32c(&footer_bytes);
-        dst.write_all(&footer_bytes)?;
-        dst.write_all(&footer_len.to_le_bytes())?;
-        dst.write_all(&footer_crc.to_le_bytes())?;
-        dst.write_all(&header)?;
-        dst.flush()?;
+        write_tail(&mut dst, new_body_start, new_stripes, &header)?;
         Ok(dst)
     }
 
     /// Read all columns across all stripes into a `name → LogicalColumn` map.
     ///
     /// Equivalent to calling [`read_column`] for every column name. Returns an
-    /// error if any column fails to decode. Dict columns in multi-stripe files
-    /// will error here — use [`read_column_at_stripe`] in that case.
+    /// error if any column fails to decode.
     ///
     /// [`read_column`]: HeliumReader::read_column
-    /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
     pub fn read_all(&mut self) -> Result<HashMap<String, LogicalColumn>> {
-        let names: Vec<String> = self.schema.columns.iter().map(|c| c.name.clone()).collect();
+        let names: Vec<String> = self
+            .meta
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
         let mut out = HashMap::with_capacity(names.len());
         for name in names {
             let data = self.read_column(&name)?;
@@ -1203,21 +1439,20 @@ impl<R: Read + Seek> HeliumReader<R> {
         stripe_idx: usize,
     ) -> Result<arrow::record_batch::RecordBatch> {
         use crate::arrow::{schema_to_arrow, to_arrow_array};
-        use std::sync::Arc;
 
-        if stripe_idx >= self.stripes.len() {
+        if stripe_idx >= self.meta.stripes.len() {
             return Err(HeliumError::Format(format!(
                 "stripe index {stripe_idx} out of range (have {})",
-                self.stripes.len()
+                self.meta.stripes.len()
             )));
         }
 
-        let arrow_schema = Arc::new(schema_to_arrow(&self.schema));
-        let col_count = self.schema.columns.len();
+        let arrow_schema = Arc::new(schema_to_arrow(&self.meta.schema));
+        let col_count = self.meta.schema.columns.len();
         let mut arrays = Vec::with_capacity(col_count);
 
         for i in 0..col_count {
-            let spec = &self.schema.columns[i];
+            let spec = &self.meta.schema.columns[i];
             let name = spec.name.clone();
             let lt = spec.logical_type.clone();
             let col = self.read_column_piece(i, stripe_idx)?;
@@ -1233,9 +1468,9 @@ impl<R: Read + Seek> HeliumReader<R> {
     }
 
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
-        let spec = &self.schema.columns[col_idx];
-        let pipes = &self.pipelines[col_idx];
-        let stripe = &self.stripes[stripe_idx];
+        let spec = &self.meta.schema.columns[col_idx];
+        let pipes = &self.meta.pipelines[col_idx];
+        let stripe = &self.meta.stripes[stripe_idx];
         let locs = &stripe.columns[col_idx].physical;
         let row_count = stripe.row_count as usize;
         let column_name = spec.name.clone();
@@ -1252,7 +1487,7 @@ impl<R: Read + Seek> HeliumReader<R> {
             .zip(physical_field_names.iter())
         {
             self.inner
-                .seek(SeekFrom::Start(self.body_start + loc.offset))?;
+                .seek(SeekFrom::Start(self.meta.body_start + loc.offset))?;
             let mut bytes = vec![0u8; loc.length as usize];
             self.inner
                 .read_exact(&mut bytes)
@@ -1335,9 +1570,59 @@ fn concat_logical_columns(pieces: Vec<LogicalColumn>, lt: &LogicalType) -> Resul
             }
             Ok(LC::Binary(all))
         }
-        LogicalType::Dictionary { .. } => Err(schema_err(
-            "dict columns cannot be concatenated — use read_column_at_stripe",
-        )),
+        LogicalType::Dictionary { inner } => {
+            // Put the stripes' dictionaries one after another and shift each
+            // stripe's indices to match.
+            let mut dictionaries = Vec::with_capacity(pieces.len());
+            let mut indices: Vec<u32> = Vec::new();
+            let mut base: u32 = 0;
+            for piece in pieces {
+                let LC::Dictionary {
+                    dictionary,
+                    indices: piece_indices,
+                } = piece
+                else {
+                    return Err(schema_err("concat: expected Dictionary pieces"));
+                };
+                let next = u32::try_from(dictionary.row_count())
+                    .ok()
+                    .and_then(|len| base.checked_add(len))
+                    .ok_or_else(|| schema_err("concat: merged dictionary exceeds u32 indices"))?;
+                indices.extend(piece_indices.iter().map(|i| base + i));
+                dictionaries.push(*dictionary);
+                base = next;
+            }
+            let all = concat_logical_columns(dictionaries, inner)?;
+
+            // Values that several stripes share are now repeated. Encoding the
+            // joined dictionary finds them, for the types that support it.
+            let encoded = match all {
+                LC::Utf8(values) => LC::dict_encode_utf8(values),
+                LC::Primitive(values) if values.data_type() != DataType::Bytes => {
+                    LC::dict_encode_primitive(values)?
+                }
+                other => {
+                    return Ok(LC::Dictionary {
+                        dictionary: Box::new(other),
+                        indices,
+                    });
+                }
+            };
+            let LC::Dictionary {
+                dictionary,
+                indices: merged,
+            } = encoded
+            else {
+                return Err(schema_err("concat: expected a Dictionary encoding"));
+            };
+            for i in &mut indices {
+                *i = merged[*i as usize];
+            }
+            Ok(LC::Dictionary {
+                dictionary,
+                indices,
+            })
+        }
         LogicalType::List { inner } => {
             // Concat outer offsets (rebasing each stripe), then concat inner values.
             let mut acc_offsets: Vec<u32> = vec![0];

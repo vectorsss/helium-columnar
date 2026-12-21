@@ -666,9 +666,11 @@ fn load_avro_data_chunked(
             let lc = columns.get(&spec.name).cloned().ok_or_else(|| {
                 helium::HeliumError::Format(format!("Avro chunk missing column '{}'", spec.name))
             })?;
+            // An optimized schema may store the column as a dictionary.
+            let lc = reshape_to_schema_type(lc, &spec.logical_type)?;
             data.push((spec.name.clone(), spec.logical_type.clone(), lc));
         }
-        on_chunk(data).map_err(|e| helium::HeliumError::Format(format!("on_chunk error: {e}")))
+        on_chunk(data).map_err(|e| helium::HeliumError::Format(format!("on_chunk error: {e:#}")))
     })
     .map(|_schema| ())
     .map_err(|e| anyhow::anyhow!("{e}"))

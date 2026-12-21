@@ -221,10 +221,10 @@ fn rle_splits_long_runs_for_small_count_types() {
     assert!(pairs.len() >= 16 && pairs.len() <= 20);
     // All pairs are (7, positive_count); counts must sum to 1000.
     let mut total: i64 = 0;
-    for chunk in pairs.chunks_exact(2) {
-        assert_eq!(chunk[0], 7);
-        assert!(chunk[1] > 0);
-        total += chunk[1] as i64;
+    for &[value, count] in pairs.as_chunks::<2>().0 {
+        assert_eq!(value, 7);
+        assert!(count > 0);
+        total += count as i64;
     }
     assert_eq!(total, 1000);
 
