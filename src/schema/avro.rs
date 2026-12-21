@@ -85,6 +85,7 @@ use crate::{
 };
 
 use super::encodings::default_encodings;
+use super::row_view::RowView;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -934,6 +935,16 @@ pub fn write_avro_data<P: AsRef<Path>>(
     let mut writer = AvroWriter::with_codec(&avro_schema, file, codec);
 
     let row_count = column_row_count(columns, schema);
+    let views = schema
+        .columns
+        .iter()
+        .map(|spec| {
+            let lc = columns.get(&spec.name).ok_or_else(|| {
+                HeliumError::Format(format!("column '{}' missing from data map", spec.name))
+            })?;
+            Ok((spec, RowView::new(lc)))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     for row_idx in 0..row_count {
         let mut record = apache_avro::types::Record::new(&avro_schema).ok_or_else(|| {
@@ -941,11 +952,8 @@ pub fn write_avro_data<P: AsRef<Path>>(
                 "Avro schema is not a record — cannot create Record value".to_string(),
             )
         })?;
-        for col_spec in &schema.columns {
-            let lc = columns.get(&col_spec.name).ok_or_else(|| {
-                HeliumError::Format(format!("column '{}' missing from data map", col_spec.name))
-            })?;
-            let avro_val = logical_column_to_avro_value(lc, &col_spec.logical_type, row_idx)?;
+        for (col_spec, view) in &views {
+            let avro_val = logical_column_to_avro_value(view, &col_spec.logical_type, row_idx)?;
             record.put(&col_spec.name, avro_val);
         }
         writer.append(record).map_err(|e| {
@@ -1791,13 +1799,13 @@ fn helium_dt_to_avro_type_name(dt: DataType) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn logical_column_to_avro_value(
-    lc: &LogicalColumn,
+    view: &RowView<'_>,
     lt: &LogicalType,
     row_idx: usize,
 ) -> Result<apache_avro::types::Value> {
     use apache_avro::types::Value as AV;
 
-    match (lc, lt) {
+    match (view.col, lt) {
         (LogicalColumn::Primitive(cd), LogicalType::Primitive { data_type }) => {
             Ok(column_data_row_to_avro(cd, *data_type, row_idx))
         }
@@ -1807,60 +1815,57 @@ fn logical_column_to_avro_value(
         (LogicalColumn::Binary(v), LogicalType::Binary) => {
             Ok(AV::Bytes(v.get(row_idx).cloned().unwrap_or_default()))
         }
-        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner }) => {
-            let compact_idx = present[..row_idx].iter().filter(|&&p| p).count();
-            if present.get(row_idx).copied().unwrap_or(false) {
-                let inner_val = logical_column_to_avro_value(value, inner, compact_idx)?;
-                Ok(AV::Union(1, Box::new(inner_val)))
-            } else {
-                Ok(AV::Union(0, Box::new(AV::Null)))
+        (LogicalColumn::Nullable { .. }, LogicalType::Nullable { inner }) => {
+            match view.compact(row_idx) {
+                Some(idx) => {
+                    let inner_val = logical_column_to_avro_value(&view.children[0], inner, idx)?;
+                    Ok(AV::Union(1, Box::new(inner_val)))
+                }
+                None => Ok(AV::Union(0, Box::new(AV::Null))),
             }
         }
-        (LogicalColumn::List { offsets, values }, LogicalType::List { inner }) => {
+        (LogicalColumn::List { offsets, .. }, LogicalType::List { inner }) => {
             let start = offsets.get(row_idx).copied().unwrap_or(0) as usize;
             let end = offsets.get(row_idx + 1).copied().unwrap_or(start as u32) as usize;
             let mut items = Vec::with_capacity(end - start);
             for item_idx in start..end {
-                items.push(logical_column_to_avro_value(values, inner, item_idx)?);
+                items.push(logical_column_to_avro_value(
+                    &view.children[0],
+                    inner,
+                    item_idx,
+                )?);
             }
             Ok(AV::Array(items))
         }
-        (
-            LogicalColumn::Map {
-                offsets,
-                keys,
-                values,
-            },
-            LogicalType::Map { key, value },
-        ) => {
+        (LogicalColumn::Map { offsets, .. }, LogicalType::Map { key, value }) => {
             let start = offsets.get(row_idx).copied().unwrap_or(0) as usize;
             let end = offsets.get(row_idx + 1).copied().unwrap_or(start as u32) as usize;
             let mut map = std::collections::HashMap::new();
             for pair_idx in start..end {
-                let k = avro_value_to_map_key(&logical_column_to_avro_value(keys, key, pair_idx)?)?;
-                let v = logical_column_to_avro_value(values, value, pair_idx)?;
+                let k = avro_value_to_map_key(&logical_column_to_avro_value(
+                    &view.children[0],
+                    key,
+                    pair_idx,
+                )?)?;
+                let v = logical_column_to_avro_value(&view.children[1], value, pair_idx)?;
                 map.insert(k, v);
             }
             Ok(AV::Map(map))
         }
         (LogicalColumn::Struct { fields }, LogicalType::Struct { fields: fspecs }) => {
             let mut record_fields = Vec::with_capacity(fields.len());
-            for (fi, (fname, flc)) in fields.iter().enumerate() {
+            for (fi, ((fname, _), child)) in fields.iter().zip(&view.children).enumerate() {
                 let flt = fspecs.get(fi).map(|fs| &fs.logical_type).ok_or_else(|| {
                     HeliumError::Format(format!("struct field '{fname}' has no schema spec"))
                 })?;
-                let fval = logical_column_to_avro_value(flc, flt, row_idx)?;
+                let fval = logical_column_to_avro_value(child, flt, row_idx)?;
                 record_fields.push((fname.clone(), fval));
             }
             Ok(AV::Record(record_fields))
         }
-        (LogicalColumn::Union { tags, variants }, LogicalType::Union { variants: vspecs }) => {
+        (LogicalColumn::Union { tags, .. }, LogicalType::Union { variants: vspecs }) => {
             let tag = tags.get(row_idx).copied().unwrap_or(0) as usize;
-            let compact = tags[..row_idx]
-                .iter()
-                .filter(|&&t| t as usize == tag)
-                .count();
-            let (_, variant_lc) = variants.get(tag).ok_or_else(|| {
+            let compact = view.compact(row_idx).ok_or_else(|| {
                 HeliumError::Format(format!("row {row_idx}: union tag {tag} out of range"))
             })?;
             let vlt = &vspecs
@@ -1871,7 +1876,7 @@ fn logical_column_to_avro_value(
                     ))
                 })?
                 .1;
-            let inner_val = logical_column_to_avro_value(variant_lc, vlt, compact)?;
+            let inner_val = logical_column_to_avro_value(&view.children[tag], vlt, compact)?;
             Ok(AV::Union(tag as u32, Box::new(inner_val)))
         }
         // Semantic types

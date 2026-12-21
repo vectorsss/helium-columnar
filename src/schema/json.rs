@@ -50,6 +50,7 @@ use std::path::Path;
 use crate::{ColumnSpec, DataType, FieldSpec, HeliumError, LogicalType, Result, Schema};
 
 use super::encodings::default_encodings;
+use super::row_view::RowView;
 
 /// Maximum JSON nesting depth for type inference.
 ///
@@ -549,10 +550,15 @@ pub fn write_json<W: std::io::Write>(
         }
     }
 
+    let views: Vec<(&str, RowView<'_>)> = cols
+        .iter()
+        .map(|(name, lc)| (*name, RowView::new(lc)))
+        .collect();
     for row in 0..row_count {
         let mut obj = serde_json::Map::new();
-        for (name, lc) in &cols {
-            let val = logical_column_row_to_json_value(lc, row).unwrap_or(serde_json::Value::Null);
+        for (name, view) in &views {
+            let val =
+                logical_column_row_to_json_value(view, row).unwrap_or(serde_json::Value::Null);
             obj.insert((*name).to_string(), val);
         }
         let line = serde_json::to_string(&serde_json::Value::Object(obj))
@@ -564,74 +570,65 @@ pub fn write_json<W: std::io::Write>(
 }
 
 /// Convert a single row of a [`LogicalColumn`] to a [`serde_json::Value`].
-fn logical_column_row_to_json_value(
-    lc: &crate::LogicalColumn,
-    row: usize,
-) -> Option<serde_json::Value> {
+fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
     use crate::LogicalColumn;
     use serde_json::{Value, json};
 
-    match lc {
+    match view.col {
         LogicalColumn::Primitive(cd) => Some(column_data_to_json(cd, row)),
         LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.clone())),
         LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
-        LogicalColumn::Nullable { present, value } => {
-            if !present.get(row).copied().unwrap_or(false) {
-                return Some(Value::Null);
-            }
-            let idx = present[..row].iter().filter(|&&p| p).count();
-            logical_column_row_to_json_value(value, idx)
-        }
+        LogicalColumn::Nullable { .. } => match view.compact(row) {
+            Some(idx) => logical_column_row_to_json_value(&view.children[0], idx),
+            None => Some(Value::Null),
+        },
         LogicalColumn::Struct { fields } => {
             let mut obj = serde_json::Map::new();
-            for (name, col) in fields {
-                let val = logical_column_row_to_json_value(col, row).unwrap_or(Value::Null);
+            for ((name, _), child) in fields.iter().zip(&view.children) {
+                let val = logical_column_row_to_json_value(child, row).unwrap_or(Value::Null);
                 obj.insert(name.clone(), val);
             }
             Some(Value::Object(obj))
         }
-        LogicalColumn::List { offsets, values } => {
+        LogicalColumn::List { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let arr: Vec<Value> = (start..end)
-                .map(|i| logical_column_row_to_json_value(values, i).unwrap_or(Value::Null))
+                .map(|i| {
+                    logical_column_row_to_json_value(&view.children[0], i).unwrap_or(Value::Null)
+                })
                 .collect();
             Some(Value::Array(arr))
         }
-        LogicalColumn::Map {
-            offsets,
-            keys,
-            values,
-        } => {
+        LogicalColumn::Map { offsets, .. } => {
             let start = *offsets.get(row)? as usize;
             let end = *offsets.get(row + 1)? as usize;
             let mut obj = serde_json::Map::new();
             for i in start..end {
-                let k = logical_column_row_to_json_value(keys, i)
+                let k = logical_column_row_to_json_value(&view.children[0], i)
                     .map(|v| match v {
                         Value::String(s) => s,
                         other => other.to_string(),
                     })
                     .unwrap_or_default();
-                let v = logical_column_row_to_json_value(values, i).unwrap_or(Value::Null);
+                let v =
+                    logical_column_row_to_json_value(&view.children[1], i).unwrap_or(Value::Null);
                 obj.insert(k, v);
             }
             Some(Value::Object(obj))
         }
         LogicalColumn::Union { tags, variants } => {
             let tag = *tags.get(row)? as usize;
-            let (vname, vcol) = variants.get(tag)?;
-            let vrow = tags[..row].iter().filter(|&&t| t as usize == tag).count();
-            let val = logical_column_row_to_json_value(vcol, vrow).unwrap_or(Value::Null);
+            let (vname, _) = variants.get(tag)?;
+            let vrow = view.compact(row)?;
+            let val =
+                logical_column_row_to_json_value(&view.children[tag], vrow).unwrap_or(Value::Null);
             Some(json!({ vname.as_str(): val }))
         }
         // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary {
-            dictionary,
-            indices,
-        } => {
+        LogicalColumn::Dictionary { indices, .. } => {
             let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json_value(dictionary, idx)
+            logical_column_row_to_json_value(&view.children[0], idx)
         }
         // Semantic types — render as JSON strings using the shared CSV formatter.
         LogicalColumn::Decimal128 { values } => values

@@ -38,6 +38,13 @@
 /// See [`encodings::default_encodings`] for the full policy table.
 pub mod encodings;
 
+#[cfg(any(
+    feature = "schema-avro",
+    feature = "schema-csv",
+    feature = "schema-json"
+))]
+mod row_view;
+
 /// Avro `.avsc` → Helium [`crate::Schema`] parser.
 ///
 /// Feature flag: `schema-avro` (default).
