@@ -476,6 +476,7 @@ fn accumulate_field(
 
     match lt {
         LogicalType::Primitive { data_type } => match data_type {
+            DataType::F16 => unreachable!("the reports have no 16-bit floats"),
             DataType::I64 | DataType::U64 => {
                 let v = match field {
                     Some(Field::Long(x)) => *x,
@@ -602,6 +603,7 @@ fn build_logical_column(
     match lt {
         LogicalType::Primitive { data_type } => {
             let cd = match data_type {
+                DataType::F16 => unreachable!("the reports have no 16-bit floats"),
                 DataType::I64 | DataType::U64 => {
                     ColumnData::I64(i64_buf.remove(name).unwrap_or_default())
                 }
@@ -634,6 +636,7 @@ fn build_logical_column(
                 LogicalType::Primitive { data_type } => {
                     let raw_i32 = i32_buf.remove(name).unwrap_or_default();
                     let cd = match data_type {
+                        DataType::F16 => unreachable!("the reports have no 16-bit floats"),
                         DataType::I64 | DataType::U64 => {
                             ColumnData::I64(i64_buf.remove(name).unwrap_or_default())
                         }
@@ -769,6 +772,7 @@ fn append_lc_raw(out: &mut Vec<u8>, lc: &LogicalColumn) {
 
 fn append_cd_raw(out: &mut Vec<u8>, cd: &ColumnData) {
     match cd {
+        ColumnData::F16(_) => unreachable!("the reports have no 16-bit floats"),
         ColumnData::I8(v) => out.extend_from_slice(bytemuck_i8_as_u8(v)),
         ColumnData::I16(v) => {
             for x in v {
@@ -995,6 +999,7 @@ fn helium_lt_to_pq_field(
 
 fn dt_to_pq(dt: DataType) -> (PqPhysical, ConvertedType) {
     match dt {
+        DataType::F16 => unreachable!("the reports have no 16-bit floats"),
         DataType::I8 => (PqPhysical::INT32, ConvertedType::INT_8),
         DataType::I16 => (PqPhysical::INT32, ConvertedType::INT_16),
         DataType::I32 => (PqPhysical::INT32, ConvertedType::INT_32),
@@ -1089,6 +1094,7 @@ fn write_pq_cd_expanded(
     def: &[i16],
 ) {
     match cd {
+        ColumnData::F16(_) => unreachable!("the reports have no 16-bit floats"),
         ColumnData::I8(v) => {
             let expanded = expand_compact_typed(present, v, 0i8, |x| *x as i32);
             cw.typed::<Int32Type>()
@@ -1204,6 +1210,10 @@ where
 
 fn lc_variant_name(lc: &LogicalColumn) -> &'static str {
     match lc {
+        LogicalColumn::Time { .. } => "Time",
+        LogicalColumn::Duration { .. } => "Duration",
+        LogicalColumn::Decimal256 { .. } => "Decimal256",
+        LogicalColumn::Uuid(_) => "Uuid",
         LogicalColumn::Primitive(_) => "Primitive",
         LogicalColumn::Utf8(_) => "Utf8",
         LogicalColumn::Binary(_) => "Binary",
@@ -1227,6 +1237,7 @@ fn write_pq_cd(
     def: Option<&[i16]>,
 ) {
     match cd {
+        ColumnData::F16(_) => unreachable!("the reports have no 16-bit floats"),
         ColumnData::I8(v) => {
             let d: Vec<i32> = v.iter().map(|x| *x as i32).collect();
             cw.typed::<Int32Type>()
@@ -1352,6 +1363,7 @@ fn build_avro_schema_json(dataset: &FlatDataset) -> Result<String, String> {
 fn lt_to_avro_type_str(lt: &LogicalType) -> Option<String> {
     match lt {
         LogicalType::Primitive { data_type } => match data_type {
+            DataType::F16 => None,
             DataType::I8 | DataType::I16 | DataType::I32 | DataType::U8 | DataType::U16 => {
                 Some("\"int\"".into())
             }
@@ -1417,6 +1429,7 @@ fn lc_row_to_avro_value(
 fn cd_row_to_avro(cd: &ColumnData, dt: DataType, row: usize) -> apache_avro::types::Value {
     use apache_avro::types::Value as AvroVal;
     match cd {
+        ColumnData::F16(_) => unreachable!("the reports have no 16-bit floats"),
         ColumnData::I8(v) => AvroVal::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::I16(v) => AvroVal::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::I32(v) => AvroVal::Int(*v.get(row).unwrap_or(&0)),
@@ -1480,7 +1493,9 @@ fn write_helium(schema: Schema, dataset: &FlatDataset, label: &str) -> HeliumMea
         .map(|s| (s.name.clone(), col_for(s, dataset)))
         .collect();
     let mut writer = HeliumWriter::new(
-        tmp.as_file().try_clone().expect("clone file self-contained"),
+        tmp.as_file()
+            .try_clone()
+            .expect("clone file self-contained"),
         schema,
         &registry,
     )
@@ -1498,7 +1513,9 @@ fn write_helium(schema: Schema, dataset: &FlatDataset, label: &str) -> HeliumMea
         let registry2 = CoderRegistry::default();
         let mut reader = HeliumReader::new(f, &registry2).expect("HeliumReader self-contained");
         for (name, expected) in &write_cols {
-            let decoded = reader.read_column(name).expect("read_column self-contained");
+            let decoded = reader
+                .read_column(name)
+                .expect("read_column self-contained");
             assert_eq!(
                 &decoded, expected,
                 "round-trip mismatch for column '{name}' in {label}"
@@ -1506,7 +1523,11 @@ fn write_helium(schema: Schema, dataset: &FlatDataset, label: &str) -> HeliumMea
         }
     }
 
-    let file_bytes = tmp.path().metadata().expect("metadata self-contained").len() as usize;
+    let file_bytes = tmp
+        .path()
+        .metadata()
+        .expect("metadata self-contained")
+        .len() as usize;
     HeliumMeasure {
         file_bytes,
         catalog_side_bytes: None,
@@ -1537,7 +1558,9 @@ fn write_helium_multistripe(
         .map(|s| (s.name.clone(), col_for(s, dataset)))
         .collect();
     let mut writer = HeliumWriter::new(
-        tmp.as_file().try_clone().expect("clone file self-contained multi"),
+        tmp.as_file()
+            .try_clone()
+            .expect("clone file self-contained multi"),
         schema,
         &registry,
     )
@@ -1557,7 +1580,9 @@ fn write_helium_multistripe(
         }
         offset += chunk;
         if offset < total {
-            writer.finish_stripe().expect("finish_stripe self-contained multi");
+            writer
+                .finish_stripe()
+                .expect("finish_stripe self-contained multi");
         }
     }
     writer.finish().expect("finish self-contained multi");
@@ -1567,7 +1592,8 @@ fn write_helium_multistripe(
     {
         let f = std::fs::File::open(tmp.path()).expect("open he self-contained multi");
         let registry2 = CoderRegistry::default();
-        let mut reader = HeliumReader::new(f, &registry2).expect("HeliumReader self-contained multi");
+        let mut reader =
+            HeliumReader::new(f, &registry2).expect("HeliumReader self-contained multi");
         let n_stripes = reader.stripe_count();
         for (name, col) in &reshaped {
             // Collect per-stripe slices and verify they match the reshaped slice.
@@ -1593,7 +1619,11 @@ fn write_helium_multistripe(
         }
     }
 
-    let file_bytes = tmp.path().metadata().expect("metadata self-contained multi").len() as usize;
+    let file_bytes = tmp
+        .path()
+        .metadata()
+        .expect("metadata self-contained multi")
+        .len() as usize;
     HeliumMeasure {
         file_bytes,
         catalog_side_bytes: None,
@@ -1674,7 +1704,9 @@ fn write_helium_catalog_multistripe(
         .iter()
         .map(|s| (s.name.clone(), col_for(s, dataset)))
         .collect();
-    let hash = catalog.add_schema(&schema).expect("add_schema catalog multi");
+    let hash = catalog
+        .add_schema(&schema)
+        .expect("add_schema catalog multi");
     let catalog_side_bytes = catalog
         .path_for(&hash)
         .metadata()
@@ -1878,10 +1910,15 @@ fn format_comparison_report() {
     );
 
     eprintln!("  Writing helium-catalog default...");
-    let he_cat_default = write_helium_catalog(default_schema.clone(), &dataset, "helium-catalog default");
+    let he_cat_default =
+        write_helium_catalog(default_schema.clone(), &dataset, "helium-catalog default");
 
     eprintln!("  Writing helium-catalog optimized...");
-    let he_cat_opt = write_helium_catalog(optimized_schema.clone(), &dataset, "helium-catalog optimized");
+    let he_cat_opt = write_helium_catalog(
+        optimized_schema.clone(),
+        &dataset,
+        "helium-catalog optimized",
+    );
 
     eprintln!("  Writing helium-catalog default (lz4 terminal)...");
     let he_cat_default_lz4 = write_helium_catalog(

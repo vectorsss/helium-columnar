@@ -10,7 +10,7 @@
 use helium::optimizer::{Optimizer, data_candidates, measure_encoding, structural_candidates};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumReader,
-    HeliumWriter, LogicalColumn, LogicalType, Pipeline, Schema, TimeUnit,
+    HeliumWriter, LogicalColumn, LogicalType, Pipeline, Schema, TimeUnit, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -1223,18 +1223,25 @@ fn optimize_promotes_low_cardinality_utf8_to_dict() {
         spec.logical_type
     );
     // Dictionary{Utf8} = offsets + data + indices = 3 encoding vectors.
-    assert_eq!(spec.encodings.len(), spec.logical_type.expected_encodings_len());
+    assert_eq!(
+        spec.encodings.len(),
+        spec.logical_type.expected_encodings_len()
+    );
 
     // Round-trips with value equality.
     let result = roundtrip_spec(spec, LogicalColumn::dict_encode_utf8(strings.clone()));
-    let materialized = result.materialize_dict_utf8().expect("materialize dict utf8");
+    let materialized = result
+        .materialize_dict_utf8()
+        .expect("materialize dict utf8");
     assert_eq!(materialized, strings);
 }
 
 #[test]
 fn optimize_keeps_high_cardinality_utf8_plain() {
     // All distinct → dict cannot help; must stay plain Utf8.
-    let strings: Vec<String> = (0..50_000).map(|i| format!("unique_value_{i:08}")).collect();
+    let strings: Vec<String> = (0..50_000)
+        .map(|i| format!("unique_value_{i:08}"))
+        .collect();
     let lc = LogicalColumn::Utf8(strings.clone());
     let lt = LogicalType::Utf8;
 
@@ -1265,7 +1272,9 @@ fn optimize_promotes_low_cardinality_i64_to_dict() {
     // is why dict promotion is measurement-gated rather than forced.)
     const N_DISTINCT: u64 = 256;
     let codes: Vec<i64> = (0..N_DISTINCT)
-        .map(|i| 0x4000_0000_0000_0000i64 ^ (i as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64))
+        .map(|i| {
+            0x4000_0000_0000_0000i64 ^ (i as i64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64)
+        })
         .collect();
     let mut state: u64 = 0x1234_5678_9ABC_DEF0;
     let values: Vec<i64> = (0..100_000)
@@ -1291,7 +1300,10 @@ fn optimize_promotes_low_cardinality_i64_to_dict() {
         "low-cardinality I64 should be promoted to Dictionary, got {:?}",
         spec.logical_type
     );
-    assert_eq!(spec.encodings.len(), spec.logical_type.expected_encodings_len());
+    assert_eq!(
+        spec.encodings.len(),
+        spec.logical_type.expected_encodings_len()
+    );
 
     // Round-trips with value equality.
     let result = roundtrip_spec(
@@ -1371,8 +1383,39 @@ fn optimize_keeps_high_cardinality_i64_plain() {
         spec.logical_type
     );
 
-    let result = roundtrip_spec(spec, LogicalColumn::Primitive(ColumnData::I64(values.clone())));
+    let result = roundtrip_spec(
+        spec,
+        LogicalColumn::Primitive(ColumnData::I64(values.clone())),
+    );
     assert_eq!(result, LogicalColumn::Primitive(ColumnData::I64(values)));
+}
+
+/// Whole scans of the same devices repeat, or one device per row in any order.
+#[test]
+fn uuids_get_the_smallest_encoding() {
+    // The version, 4, is the same in all.
+    let id = |i: u128| {
+        let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        x & !(0xf << 76) | 4 << 76
+    };
+    let optimize = |values: Vec<u128>| {
+        let column = LogicalColumn::Uuid(values);
+        let schema = Optimizer::new()
+            .optimize(vec![("id".into(), LogicalType::Uuid, column.clone())])
+            .unwrap();
+        let spec = &schema.columns[0];
+        assert_eq!(roundtrip_spec(spec, column.clone()), column);
+        spec.encodings[0][0].id.clone()
+    };
+    assert_eq!(optimize((0..5_000).map(|i| id(i % 40)).collect()), "zstd");
+    let mut rng = 1u64;
+    let devices = (0..5_000).map(|_| {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        id(u128::from(rng >> 58))
+    });
+    assert_eq!(optimize(devices.collect()), "uuid");
+    assert_eq!(optimize((0..5_000).map(|i| id(i * i)).collect()), "uuid");
+    assert_eq!(optimize(vec![]), "uuid");
 }
 
 /// A column without values in the sample may have some in the rest of the data.
@@ -1398,7 +1441,10 @@ fn columns_without_values_get_the_default_encodings() {
             .optimize(vec![("x".into(), lt.clone(), only_nulls)])
             .unwrap();
         let values = &schema.columns[0].encodings[1];
-        assert_eq!(*values, helium::schema::encodings::default_encodings(&lt)[1]);
+        assert_eq!(
+            *values,
+            helium::schema::encodings::default_encodings(&lt)[1]
+        );
     }
 }
 
@@ -1427,6 +1473,14 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
         ints!(U32, u32),
         ints!(U64, u64),
         (
+            ColumnData::F16(
+                (0..100)
+                    .map(|i| f16::from_f64(f64::from(i) / 4.0))
+                    .collect(),
+            ),
+            ColumnData::F16(floats.iter().map(|&x| f16::from_f64(x)).collect()),
+        ),
+        (
             ColumnData::F32((0..100).map(|i| i as f32 / 10.0).collect()),
             ColumnData::F32(floats.iter().map(|&x| x as f32).collect()),
         ),
@@ -1434,6 +1488,7 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
             ColumnData::F64((0..100).map(|i| f64::from(i) / 10.0).collect()),
             ColumnData::F64(floats.to_vec()),
         ),
+        // Also as UUIDs, of 16 bytes each.
         (
             ColumnData::Bytes(b"aaaa".to_vec()),
             ColumnData::Bytes((0..=255).collect()),
@@ -1445,7 +1500,7 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
         let roles: &[&str] = match data_type {
             DataType::U32 => &["offsets", "indices"],
             DataType::U8 => &["present", "tag", "bool"],
-            DataType::Bytes => &["data"],
+            DataType::Bytes => &["data", "uuid"],
             _ => &[],
         };
         for role in roles {

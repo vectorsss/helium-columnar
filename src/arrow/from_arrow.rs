@@ -15,12 +15,18 @@
 //! its place, usually 0 or an empty string, must never end up in a file.
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal256Array, DictionaryArray,
+    FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, MapArray, PrimitiveArray, StringArray, StructArray,
     UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
 };
-use arrow::datatypes::{DataType as ArrowDataType, UInt32Type, UnionMode};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType as ArrowDataType, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, UInt32Type, UnionMode,
+};
 
+use crate::core::I256;
 use crate::core::coder::ColumnData;
 use crate::core::error::{HeliumError, Result};
 use crate::core::schema::{FieldSpec, LogicalColumn, LogicalType};
@@ -128,6 +134,15 @@ fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColum
                 .downcast_ref::<UInt64Array>()
                 .ok_or_else(|| type_err("UInt64"))?;
             Ok(LogicalColumn::Primitive(ColumnData::U64(
+                arr.values().to_vec(),
+            )))
+        }
+        (ArrowDataType::Float16, LogicalType::Primitive { .. }) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .ok_or_else(|| type_err("Float16"))?;
+            Ok(LogicalColumn::Primitive(ColumnData::F16(
                 arr.values().to_vec(),
             )))
         }
@@ -294,6 +309,58 @@ fn from_arrow_inner(array: &ArrayRef, hint: &LogicalType) -> Result<LogicalColum
                     .to_vec(),
             };
             Ok(LogicalColumn::Datetime { values })
+        }
+
+        (ArrowDataType::Time32(_) | ArrowDataType::Time64(_), LogicalType::Time { unit }) => {
+            use crate::core::schema::TimeUnit;
+            Ok(LogicalColumn::Time {
+                values: match unit {
+                    TimeUnit::Seconds => widened::<Time32SecondType>(array)?,
+                    TimeUnit::Millis => widened::<Time32MillisecondType>(array)?,
+                    TimeUnit::Micros => widened::<Time64MicrosecondType>(array)?,
+                    TimeUnit::Nanos => widened::<Time64NanosecondType>(array)?,
+                },
+            })
+        }
+
+        (ArrowDataType::Duration(_), LogicalType::Duration { unit }) => {
+            use crate::core::schema::TimeUnit;
+            Ok(LogicalColumn::Duration {
+                values: match unit {
+                    TimeUnit::Seconds => widened::<DurationSecondType>(array)?,
+                    TimeUnit::Millis => widened::<DurationMillisecondType>(array)?,
+                    TimeUnit::Micros => widened::<DurationMicrosecondType>(array)?,
+                    TimeUnit::Nanos => widened::<DurationNanosecondType>(array)?,
+                },
+            })
+        }
+
+        (ArrowDataType::Decimal256(_, _), LogicalType::Decimal256 { .. }) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .ok_or_else(|| type_err("Decimal256"))?;
+            let values = arr
+                .values()
+                .iter()
+                .map(|v| {
+                    let (low, high) = v.to_parts();
+                    I256::from_parts(high, low)
+                })
+                .collect();
+            Ok(LogicalColumn::Decimal256 { values })
+        }
+
+        (ArrowDataType::FixedSizeBinary(16), LogicalType::Uuid) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or_else(|| type_err("FixedSizeBinary"))?;
+            let values = (0..arr.len())
+                .map(|row| arr.value(row).try_into().map(u128::from_be_bytes))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| type_err("FixedSizeBinary(16)"))?;
+            Ok(LogicalColumn::Uuid(values))
         }
 
         // ------------------------------------------------------------------ //
@@ -716,6 +783,18 @@ fn null_err(array: &ArrayRef) -> HeliumError {
         "from_arrow: values of type {} contain nulls, but the schema does not allow nulls there",
         array.data_type()
     ))
+}
+
+/// The numbers of an array, as `i64`.
+fn widened<T: ArrowPrimitiveType>(array: &ArrayRef) -> Result<Vec<i64>>
+where
+    T::Native: Into<i64>,
+{
+    let arr = array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| type_err("a time in the unit of the schema"))?;
+    Ok(arr.values().iter().map(|&v| v.into()).collect())
 }
 
 fn type_err(expected: &str) -> HeliumError {

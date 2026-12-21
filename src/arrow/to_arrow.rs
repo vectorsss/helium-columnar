@@ -7,18 +7,21 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, DictionaryArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray,
-    StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+    ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal256Array, DictionaryArray,
+    DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
+    DurationSecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, ListArray, MapArray, StringArray, StructArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Fields, UnionFields};
+use arrow::datatypes::{DataType, Field, Fields, UnionFields, i256};
 
 use crate::core::coder::ColumnData;
 use crate::core::error::{HeliumError, Result};
 use crate::core::schema::{LogicalColumn, LogicalType};
 
-use super::schema::allows_nulls;
+use super::schema::logical_type_to_arrow_field;
 
 /// Like [`to_arrow_array`], but returns an array of type `target`, which may have
 /// plain types where `lt` has dictionaries. See [`super::decode_dictionaries`].
@@ -74,6 +77,9 @@ pub fn to_arrow_array(col: &LogicalColumn, lt: &LogicalType) -> Result<ArrayRef>
         }
         (LogicalColumn::Primitive(ColumnData::U64(v)), LogicalType::Primitive { .. }) => {
             Ok(Arc::new(UInt64Array::from(v.clone())))
+        }
+        (LogicalColumn::Primitive(ColumnData::F16(v)), LogicalType::Primitive { .. }) => {
+            Ok(Arc::new(Float16Array::from(v.clone())))
         }
         (LogicalColumn::Primitive(ColumnData::F32(v)), LogicalType::Primitive { .. }) => {
             Ok(Arc::new(Float32Array::from(v.clone())))
@@ -210,6 +216,51 @@ pub fn to_arrow_array(col: &LogicalColumn, lt: &LogicalType) -> Result<ArrayRef>
                     Ok(Arc::new(arr) as ArrayRef)
                 }
             }
+        }
+
+        (LogicalColumn::Time { values }, LogicalType::Time { unit }) => {
+            use crate::core::schema::TimeUnit;
+            let small = || {
+                values
+                    .iter()
+                    .map(|&v| i32::try_from(v))
+                    .collect::<std::result::Result<Vec<i32>, _>>()
+                    .map_err(|_| HeliumError::Format("a time is too large for Arrow".into()))
+            };
+            Ok(match unit {
+                TimeUnit::Seconds => Arc::new(Time32SecondArray::from(small()?)),
+                TimeUnit::Millis => Arc::new(Time32MillisecondArray::from(small()?)),
+                TimeUnit::Micros => Arc::new(Time64MicrosecondArray::from(values.clone())),
+                TimeUnit::Nanos => Arc::new(Time64NanosecondArray::from(values.clone())),
+            })
+        }
+
+        (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
+            use crate::core::schema::TimeUnit;
+            let values = values.clone();
+            Ok(match unit {
+                TimeUnit::Seconds => Arc::new(DurationSecondArray::from(values)),
+                TimeUnit::Millis => Arc::new(DurationMillisecondArray::from(values)),
+                TimeUnit::Micros => Arc::new(DurationMicrosecondArray::from(values)),
+                TimeUnit::Nanos => Arc::new(DurationNanosecondArray::from(values)),
+            })
+        }
+
+        (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { precision, scale }) => {
+            let arr = Decimal256Array::from_iter_values(values.iter().map(|v| {
+                let (high, low) = v.to_parts();
+                i256::from_parts(low, high)
+            }))
+            .with_precision_and_scale(*precision, *scale as i8)
+            .map_err(|e| HeliumError::Format(format!("Decimal256 precision/scale: {e}")))?;
+            Ok(Arc::new(arr))
+        }
+
+        (LogicalColumn::Uuid(values), LogicalType::Uuid) => {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
+            let arr = FixedSizeBinaryArray::try_new(16, bytes.into(), None)
+                .map_err(|e| HeliumError::Format(format!("Arrow UUID array: {e}")))?;
+            Ok(Arc::new(arr))
         }
 
         // ------------------------------------------------------------------ //
@@ -409,6 +460,16 @@ fn expand_nullable_primitive(present: &[bool], compact: &ColumnData) -> ColumnDa
             }
             ColumnData::U64(out)
         }
+        ColumnData::F16(v) => {
+            let mut out = vec![half::f16::ZERO; n];
+            let mut src = v.iter();
+            for (i, &p) in present.iter().enumerate() {
+                if p {
+                    out[i] = *src.next().unwrap_or(&half::f16::ZERO);
+                }
+            }
+            ColumnData::F16(out)
+        }
         ColumnData::F32(v) => {
             let mut out = vec![0.0f32; n];
             let mut src = v.iter();
@@ -471,6 +532,7 @@ fn make_zero_row(lt: &LogicalType) -> Result<LogicalColumn> {
             crate::core::coder::DataType::U16 => ColumnData::U16(vec![0]),
             crate::core::coder::DataType::U32 => ColumnData::U32(vec![0]),
             crate::core::coder::DataType::U64 => ColumnData::U64(vec![0]),
+            crate::core::coder::DataType::F16 => ColumnData::F16(vec![half::f16::ZERO]),
             crate::core::coder::DataType::F32 => ColumnData::F32(vec![0.0]),
             crate::core::coder::DataType::F64 => ColumnData::F64(vec![0.0]),
             crate::core::coder::DataType::Bytes => ColumnData::Bytes(vec![]),
@@ -528,6 +590,12 @@ fn make_zero_row(lt: &LogicalType) -> Result<LogicalColumn> {
             unit: crate::core::schema::DateUnit::Millis,
         } => LogicalColumn::Date64 { values: vec![0i64] },
         LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: vec![0i64] },
+        LogicalType::Time { .. } => LogicalColumn::Time { values: vec![0] },
+        LogicalType::Duration { .. } => LogicalColumn::Duration { values: vec![0] },
+        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 {
+            values: vec![Default::default()],
+        },
+        LogicalType::Uuid => LogicalColumn::Uuid(vec![0]),
         // Dictionary{inner} — 1-row dict: dictionary has 1 entry, index 0.
         LogicalType::Dictionary { inner } => LogicalColumn::Dictionary {
             dictionary: Box::new(make_zero_row(inner)?),
@@ -548,6 +616,7 @@ fn make_empty_col(lt: &LogicalType) -> LogicalColumn {
             crate::core::coder::DataType::U16 => ColumnData::U16(vec![]),
             crate::core::coder::DataType::U32 => ColumnData::U32(vec![]),
             crate::core::coder::DataType::U64 => ColumnData::U64(vec![]),
+            crate::core::coder::DataType::F16 => ColumnData::F16(vec![]),
             crate::core::coder::DataType::F32 => ColumnData::F32(vec![]),
             crate::core::coder::DataType::F64 => ColumnData::F64(vec![]),
             crate::core::coder::DataType::Bytes => ColumnData::Bytes(vec![]),
@@ -590,6 +659,10 @@ fn make_empty_col(lt: &LogicalType) -> LogicalColumn {
             unit: crate::core::schema::DateUnit::Millis,
         } => LogicalColumn::Date64 { values: vec![] },
         LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: vec![] },
+        LogicalType::Time { .. } => LogicalColumn::Time { values: vec![] },
+        LogicalType::Duration { .. } => LogicalColumn::Duration { values: vec![] },
+        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 { values: vec![] },
+        LogicalType::Uuid => LogicalColumn::Uuid(vec![]),
         // Dictionary{inner}: empty dictionary, no indices.
         LogicalType::Dictionary { inner } => LogicalColumn::Dictionary {
             dictionary: Box::new(make_empty_col(inner)),
@@ -626,6 +699,7 @@ fn primitive_with_nulls(
         ColumnData::U16(v) => Arc::new(UInt16Array::new(ScalarBuffer::from(v), nulls)),
         ColumnData::U32(v) => Arc::new(UInt32Array::new(ScalarBuffer::from(v), nulls)),
         ColumnData::U64(v) => Arc::new(UInt64Array::new(ScalarBuffer::from(v), nulls)),
+        ColumnData::F16(v) => Arc::new(Float16Array::new(ScalarBuffer::from(v), nulls)),
         ColumnData::F32(v) => Arc::new(Float32Array::new(ScalarBuffer::from(v), nulls)),
         ColumnData::F64(v) => Arc::new(Float64Array::new(ScalarBuffer::from(v), nulls)),
         ColumnData::Bytes(_) => {
@@ -658,11 +732,7 @@ fn to_arrow_list(
         .collect::<Result<_>>()?;
 
     let inner_arr = to_arrow_array(values, inner_lt)?;
-    let arrow_inner_field = Arc::new(Field::new(
-        "item",
-        inner_arr.data_type().clone(),
-        allows_nulls(inner_lt),
-    ));
+    let arrow_inner_field = Arc::new(logical_type_to_arrow_field("item", inner_lt));
     let offset_buf = OffsetBuffer::new(ScalarBuffer::from(i32_offsets));
     let arr = ListArray::new(arrow_inner_field, offset_buf, inner_arr, None);
     Ok(Arc::new(arr))
@@ -684,13 +754,10 @@ fn to_arrow_map(
 
     // Arrow Map is internally List<Struct<keys: K, values: V>>
     // with keys that are never null
-    let key_field = Arc::new(Field::new("key", key_arr.data_type().clone(), false));
-    let val_field = Arc::new(Field::new(
-        "value",
-        val_arr.data_type().clone(),
-        allows_nulls(val_lt),
-    ));
-    let struct_fields = Fields::from(vec![key_field.as_ref().clone(), val_field.as_ref().clone()]);
+    let struct_fields = Fields::from(vec![
+        logical_type_to_arrow_field("key", key_lt),
+        logical_type_to_arrow_field("value", val_lt),
+    ]);
     let entries = StructArray::new(struct_fields, vec![key_arr, val_arr], None);
 
     let i32_offsets: Vec<i32> = offsets
@@ -737,8 +804,7 @@ fn to_arrow_struct(
 
     for ((name, col), spec) in fields.iter().zip(spec_fields.iter()) {
         let arr = to_arrow_array(col, &spec.logical_type)?;
-        let nullable = allows_nulls(&spec.logical_type);
-        arrow_fields.push(Field::new(name.clone(), arr.data_type().clone(), nullable));
+        arrow_fields.push(logical_type_to_arrow_field(name, &spec.logical_type));
         arrays.push(arr);
     }
 
@@ -775,11 +841,7 @@ fn to_arrow_union(
     for (i, ((v_name, v_col), (_, v_lt))) in variants.iter().zip(spec_variants.iter()).enumerate() {
         let child_arr = to_arrow_array(v_col, v_lt)?;
         let type_id = i as i8;
-        let field = Arc::new(Field::new(
-            v_name.clone(),
-            child_arr.data_type().clone(),
-            allows_nulls(v_lt),
-        ));
+        let field = Arc::new(logical_type_to_arrow_field(v_name, v_lt));
         union_fields_vec.push((type_id, field));
         children.push(child_arr);
     }
@@ -859,6 +921,10 @@ fn col_type_name(col: &LogicalColumn) -> &'static str {
         LogicalColumn::Date32 { .. } => "Date32",
         LogicalColumn::Date64 { .. } => "Date64",
         LogicalColumn::Datetime { .. } => "Datetime",
+        LogicalColumn::Time { .. } => "Time",
+        LogicalColumn::Duration { .. } => "Duration",
+        LogicalColumn::Decimal256 { .. } => "Decimal256",
+        LogicalColumn::Uuid(_) => "Uuid",
     }
 }
 

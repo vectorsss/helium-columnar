@@ -14,8 +14,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::prelude::SessionContext;
 use helium::sql::HeliumTableProvider;
 use helium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumWriter, LogicalColumn,
-    LogicalType, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumWriter, I256, LogicalColumn,
+    LogicalType, Schema, TimeUnit, f16,
 };
 use tempfile::TempDir;
 
@@ -69,7 +69,9 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 /// `s`: strings, some longer than the footer keeps. `d`: dictionary strings.
 /// `k`: nullable dictionary integers. `h`: mostly distinct integers, with a Bloom
 /// filter. `x`: floats with many digits. `e`: the same, as a nullable dictionary.
-/// `b`: nullable booleans. `c`: booleans.
+/// `b`: nullable booleans. `c`: booleans. `g`: nullable 16-bit floats. `i`: nullable
+/// UUIDs. `j`: dictionary UUIDs. `l`: times of day. `m`: durations. `o`: decimals.
+/// `p`: decimals with 256 bits.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -105,8 +107,50 @@ fn schema() -> Schema {
         ColumnSpec::new("h", prim(DataType::I64), vec![ints]),
         ColumnSpec::new("b", nullable(LogicalType::Bool), vec![zstd(), zstd()]),
         ColumnSpec::new("c", LogicalType::Bool, vec![zstd()]),
+        with_defaults("g", nullable(prim(DataType::F16))),
+        with_defaults("i", nullable(LogicalType::Uuid)),
+        with_defaults("j", dictionary(LogicalType::Uuid)),
+        with_defaults(
+            "l",
+            LogicalType::Time {
+                unit: TimeUnit::Millis,
+            },
+        ),
+        with_defaults(
+            "m",
+            LogicalType::Duration {
+                unit: TimeUnit::Micros,
+            },
+        ),
+        with_defaults(
+            "o",
+            LogicalType::Decimal128 {
+                precision: 30,
+                scale: 2,
+            },
+        ),
+        with_defaults(
+            "p",
+            LogicalType::Decimal256 {
+                precision: 60,
+                scale: 2,
+            },
+        ),
     ])
 }
+
+fn with_defaults(name: &str, lt: LogicalType) -> ColumnSpec {
+    let encodings = helium::schema::encodings::default_encodings(&lt);
+    ColumnSpec::new(name, lt, encodings)
+}
+
+/// A UUID that grows with `v`; the top bit is set for half of them.
+fn uuid(v: i64) -> u128 {
+    ((v + 1) as u128) * (u128::MAX / 26)
+}
+
+/// A decimal that grows with `v` and needs more than 64 bits.
+const WIDE: i128 = 10i128.pow(25);
 
 /// A number that needs 17 digits, such as -125.61538461538461. It grows with `v`.
 fn average(v: i64) -> f64 {
@@ -175,7 +219,56 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
     };
     let b = booleans(b_present.iter().filter(|&&p| p).count());
     let c = booleans(rows);
-    vec![
+    let mut draw =
+        |count: usize| -> Vec<i64> { (0..count).map(|_| base + rng.range(0, 6)).collect() };
+    let nulls = |value| LogicalColumn::Nullable {
+        present: (0..rows).map(|row| row % 4 != 0).collect(),
+        value: Box::new(value),
+    };
+    let present_rows = (0..rows).filter(|row| row % 4 != 0).count();
+    let g = draw(present_rows)
+        .into_iter()
+        .enumerate()
+        .map(|(row, v)| match row {
+            7 if stripe == 1 => f16::NAN,
+            8 if stripe == 2 => f16::INFINITY,
+            9 => f16::NEG_ZERO,
+            _ => f16::from_f64(v as f64),
+        })
+        .collect();
+    let uuids = |v: Vec<i64>| -> Vec<u128> { v.into_iter().map(uuid).collect() };
+    let new_types = vec![
+        ("g", nulls(LogicalColumn::Primitive(ColumnData::F16(g)))),
+        ("i", nulls(LogicalColumn::Uuid(uuids(draw(present_rows))))),
+        (
+            "j",
+            LogicalColumn::Dictionary {
+                dictionary: Box::new(LogicalColumn::Uuid(uuids((base..base + 6).collect()))),
+                indices: draw(rows).iter().map(|v| (v - base) as u32).collect(),
+            },
+        ),
+        ("l", LogicalColumn::Time { values: draw(rows) }),
+        ("m", LogicalColumn::Duration { values: draw(rows) }),
+        (
+            "o",
+            LogicalColumn::Decimal128 {
+                values: draw(rows)
+                    .iter()
+                    .map(|&v| (i128::from(v) - 10) * WIDE)
+                    .collect(),
+            },
+        ),
+        (
+            "p",
+            LogicalColumn::Decimal256 {
+                values: draw(rows)
+                    .iter()
+                    .map(|&v| I256::from((i128::from(v) - 10) * WIDE))
+                    .collect(),
+            },
+        ),
+    ];
+    let mut columns = vec![
         (
             "b",
             LogicalColumn::Nullable {
@@ -210,7 +303,9 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
                 value: Box::new(LogicalColumn::dict_encode_primitive(ColumnData::I64(k)).unwrap()),
             },
         ),
-    ]
+    ];
+    columns.extend(new_types);
+    columns
 }
 
 fn write(path: &Path, seed: u64, pruning: bool) {
@@ -241,7 +336,29 @@ fn predicate(rng: &mut Rng) -> String {
     let not = rng.pick(&["", "NOT "]);
     let truth = rng.pick(&["TRUE", "FALSE"]);
     let flag = rng.pick(&["b", "c"]);
-    match rng.range(0, 25) {
+    let literal = |column: &str, v: i64| match column {
+        "g" => format!("arrow_cast({v}, 'Float16')"),
+        "i" | "j" => format!("arrow_cast(X'{:032x}', 'FixedSizeBinary(16)')", uuid(v)),
+        "l" => format!("arrow_cast(arrow_cast({v}, 'Int32'), 'Time32(Millisecond)')"),
+        "m" => format!("arrow_cast({v}, 'Duration(Microsecond)')"),
+        "o" => format!(
+            "arrow_cast('{}.00', 'Decimal128(30, 2)')",
+            (v as i128 - 10) * WIDE / 100
+        ),
+        _ => format!(
+            "arrow_cast('{}.00', 'Decimal256(60, 2)')",
+            (v as i128 - 10) * WIDE / 100
+        ),
+    };
+    let typed = rng.pick(&["g", "i", "j", "l", "m", "o", "p"]);
+    match rng.range(0, 40) {
+        25..33 => format!("{typed} {op} {}", literal(typed, v)),
+        33..39 => format!(
+            "{typed} {not}IN ({}, {})",
+            literal(typed, v),
+            literal(typed, w)
+        ),
+        39 => format!("{} IS {not}NULL", rng.pick(&["g", "i"])),
         0 => format!("f {op} {v}.0"),
         1 => format!(
             "f {op} CAST('{}' AS DOUBLE)",
@@ -324,6 +441,9 @@ fn pruned_and_unpruned_queries_agree() {
             "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
         );
         queries.push("SELECT count(*), count(n), count(k), count(e), min(e), max(e) FROM t".into());
+        queries
+            .push("SELECT min(g), max(g), count(g), min(l), max(l), min(m), max(m) FROM t".into());
+        queries.push("SELECT min(o), max(o), min(p), max(p), count(i) FROM t".into());
         queries.push("SELECT min(b), max(b), count(b), min(c), max(c) FROM t".into());
 
         for query in &queries {

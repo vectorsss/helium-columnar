@@ -8,12 +8,17 @@
 //! [`crate::schema::encodings::default_encodings`]. The bridge does not
 //! optimize encodings — that is the optimizer's job.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
     TimeUnit as ArrowTimeUnit, UnionFields, UnionMode,
 };
+
+/// Where Arrow keeps the name of an extension type, and its name for UUIDs.
+const EXTENSION_TYPE_NAME_KEY: &str = "ARROW:extension:name";
+const UUID_EXTENSION: &str = "arrow.uuid";
 
 use crate::core::coder::DataType as HeliumDataType;
 use crate::core::error::{HeliumError, Result};
@@ -34,8 +39,34 @@ pub fn schema_to_arrow(schema: &Schema) -> ArrowSchema {
     ArrowSchema::new(fields)
 }
 
-fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> ArrowField {
-    ArrowField::new(name, logical_type_to_arrow(lt), allows_nulls(lt))
+/// The Arrow field for a column, struct field, list item or the like.
+pub(super) fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> ArrowField {
+    ArrowField::new(name, logical_type_to_arrow(lt), allows_nulls(lt)).with_metadata(metadata(lt))
+}
+
+/// The number of bytes of a UUID in Arrow.
+const UUID_BYTES: i32 = 16;
+
+fn uuid_metadata() -> HashMap<String, String> {
+    HashMap::from([(EXTENSION_TYPE_NAME_KEY.into(), UUID_EXTENSION.into())])
+}
+
+/// Arrow marks UUIDs in the metadata of the field. It has no mark for
+/// dictionaries of UUIDs.
+fn metadata(lt: &LogicalType) -> HashMap<String, String> {
+    match lt {
+        LogicalType::Nullable { inner } => metadata(inner),
+        LogicalType::Uuid => uuid_metadata(),
+        _ => HashMap::new(),
+    }
+}
+
+fn is_uuid(field: &ArrowField) -> bool {
+    field.data_type() == &ArrowDataType::FixedSizeBinary(UUID_BYTES)
+        && field
+            .metadata()
+            .get(EXTENSION_TYPE_NAME_KEY)
+            .is_some_and(|name| name == UUID_EXTENSION)
 }
 
 /// Whether an Arrow field for values of type `lt` must be nullable.
@@ -66,7 +97,12 @@ pub fn decode_dictionaries(
         decode: impl Fn(&ArrowDataType) -> bool + Copy,
     ) -> Arc<ArrowField> {
         let plain = plain_type(field.data_type(), decode);
-        Arc::new(field.as_ref().clone().with_data_type(plain))
+        let field = field.as_ref().clone();
+        Arc::new(if plain == ArrowDataType::FixedSizeBinary(UUID_BYTES) {
+            field.with_data_type(plain).with_metadata(uuid_metadata())
+        } else {
+            field.with_data_type(plain)
+        })
     }
     fn plain_type(
         data_type: &ArrowDataType,
@@ -84,7 +120,11 @@ pub fn decode_dictionaries(
             other => other.clone(),
         }
     }
-    let fields: Fields = schema.fields().iter().map(|f| plain_field(f, decode)).collect();
+    let fields: Fields = schema
+        .fields()
+        .iter()
+        .map(|f| plain_field(f, decode))
+        .collect();
     ArrowSchema::new(fields)
 }
 
@@ -94,7 +134,7 @@ pub fn decode_dictionaries(
 /// optimization is performed.
 ///
 /// Returns `HeliumError::Schema` if an Arrow DataType has no Helium
-/// equivalent (e.g., `Decimal128`, `Date32`).
+/// equivalent (e.g., `Interval`).
 pub fn schema_from_arrow(arrow_schema: &ArrowSchema) -> Result<Schema> {
     let columns: Result<Vec<ColumnSpec>> = arrow_schema
         .fields()
@@ -136,7 +176,7 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
 
         LogicalType::Map { key, value } => {
             let struct_fields = Fields::from(vec![
-                ArrowField::new("key", logical_type_to_arrow(key), false),
+                logical_type_to_arrow_field("key", key),
                 logical_type_to_arrow_field("value", value),
             ]);
             let entries_field = Arc::new(ArrowField::new(
@@ -180,6 +220,19 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
             let tz = timezone.as_deref().map(Arc::from);
             ArrowDataType::Timestamp(arrow_unit, tz)
         }
+        LogicalType::Time { unit } => match unit {
+            TimeUnit::Seconds | TimeUnit::Millis => {
+                ArrowDataType::Time32(helium_time_unit_to_arrow(*unit))
+            }
+            TimeUnit::Micros | TimeUnit::Nanos => {
+                ArrowDataType::Time64(helium_time_unit_to_arrow(*unit))
+            }
+        },
+        LogicalType::Duration { unit } => ArrowDataType::Duration(helium_time_unit_to_arrow(*unit)),
+        LogicalType::Decimal256 { precision, scale } => {
+            ArrowDataType::Decimal256(*precision, *scale as i8)
+        }
+        LogicalType::Uuid => ArrowDataType::FixedSizeBinary(UUID_BYTES),
     }
 }
 
@@ -211,6 +264,7 @@ fn helium_data_type_to_arrow(dt: HeliumDataType) -> ArrowDataType {
         HeliumDataType::U16 => ArrowDataType::UInt16,
         HeliumDataType::U32 => ArrowDataType::UInt32,
         HeliumDataType::U64 => ArrowDataType::UInt64,
+        HeliumDataType::F16 => ArrowDataType::Float16,
         HeliumDataType::F32 => ArrowDataType::Float32,
         HeliumDataType::F64 => ArrowDataType::Float64,
         HeliumDataType::Bytes => ArrowDataType::Binary,
@@ -247,6 +301,9 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
         ArrowDataType::UInt64 => Ok(LogicalType::Primitive {
             data_type: HeliumDataType::U64,
         }),
+        ArrowDataType::Float16 => Ok(LogicalType::Primitive {
+            data_type: HeliumDataType::F16,
+        }),
         ArrowDataType::Float32 => Ok(LogicalType::Primitive {
             data_type: HeliumDataType::F32,
         }),
@@ -274,7 +331,7 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
                     reason: "Arrow Map struct must have exactly 2 fields (key, value)".into(),
                 });
             }
-            let key_lt = arrow_data_type_to_helium(struct_fields[0].data_type())?;
+            let key_lt = arrow_values_to_helium(&struct_fields[0])?;
             let val_lt = arrow_field_to_helium(&struct_fields[1])?;
             Ok(LogicalType::Map {
                 key: Box::new(key_lt),
@@ -313,7 +370,11 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
                 });
             }
             // Produce recursive Dictionary{inner} for all value types.
-            let inner_lt = arrow_data_type_to_helium(val_type.as_ref())?;
+            let inner_lt = match val_type.as_ref() {
+                // Written from a dictionary of UUIDs, which has no mark.
+                ArrowDataType::FixedSizeBinary(UUID_BYTES) => LogicalType::Uuid,
+                other => arrow_data_type_to_helium(other)?,
+            };
             Ok(LogicalType::Dictionary {
                 inner: Box::new(inner_lt),
             })
@@ -321,23 +382,29 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
 
         // Semantic type extensions.
         ArrowDataType::Boolean => Ok(LogicalType::Bool),
-        ArrowDataType::Decimal128(precision, scale) => {
+        ArrowDataType::Decimal128(precision, scale)
+        | ArrowDataType::Decimal256(precision, scale) => {
             // Arrow scale is i8 (can be negative for "super-integer" scaling);
             // Helium restricts to 0..=precision. Reject negative scale.
-            if *scale < 0 {
-                return Err(HeliumError::Schema {
-                    column: "<arrow_schema>".into(),
-                    reason: format!(
-                        "Arrow Decimal128 scale {scale} is negative; \
-                         Helium Decimal128 requires 0 ≤ scale ≤ precision"
-                    ),
-                });
-            }
-            Ok(LogicalType::Decimal128 {
-                precision: *precision,
-                scale: *scale as u8,
+            let precision = *precision;
+            let scale = u8::try_from(*scale).map_err(|_| HeliumError::Schema {
+                column: "<arrow_schema>".into(),
+                reason: format!(
+                    "Arrow decimal scale {scale} is negative; Helium requires 0 ≤ scale ≤ precision"
+                ),
+            })?;
+            Ok(match dt {
+                ArrowDataType::Decimal128(..) => LogicalType::Decimal128 { precision, scale },
+                _ => LogicalType::Decimal256 { precision, scale },
             })
         }
+
+        ArrowDataType::Time32(unit) | ArrowDataType::Time64(unit) => Ok(LogicalType::Time {
+            unit: arrow_time_unit_to_helium(unit),
+        }),
+        ArrowDataType::Duration(unit) => Ok(LogicalType::Duration {
+            unit: arrow_time_unit_to_helium(unit),
+        }),
 
         ArrowDataType::Date32 => Ok(LogicalType::Date {
             unit: DateUnit::Days,
@@ -360,15 +427,24 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
             reason: format!(
                 "Arrow DataType {other} has no Helium equivalent; \
                  supported types include all integers, floats, Boolean, Utf8, Binary, \
-                 Decimal128, Date32/64, Timestamp, List, Map, Struct, Union"
+                 Decimal128/256, Date32/64, Timestamp, Time32/64, Duration, UUID, List, Map, \
+                 Struct, Union"
             ),
         }),
     }
 }
 
+/// The type of a field's values without its nulls.
+fn arrow_values_to_helium(field: &ArrowField) -> Result<LogicalType> {
+    if is_uuid(field) {
+        return Ok(LogicalType::Uuid);
+    }
+    arrow_data_type_to_helium(field.data_type())
+}
+
 /// The type of a field's values, `Nullable` if the field may contain nulls.
 fn arrow_field_to_helium(field: &ArrowField) -> Result<LogicalType> {
-    let lt = arrow_data_type_to_helium(field.data_type())?;
+    let lt = arrow_values_to_helium(field)?;
     Ok(if field.is_nullable() {
         LogicalType::Nullable {
             inner: Box::new(lt),

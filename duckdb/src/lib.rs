@@ -134,8 +134,9 @@ fn open_reader(
             let catalog = Catalog::open(dir)
                 .map_err(|e| format!("read_he: cannot open catalog '{dir}': {e}"))?;
             let resolver = catalog.resolver();
-            HeliumReader::new_with_resolver(file, registry, resolver)
-                .map_err(|e| format!("read_he: cannot read '{path}' via catalog '{dir}': {e}").into())
+            HeliumReader::new_with_resolver(file, registry, resolver).map_err(|e| {
+                format!("read_he: cannot read '{path}' via catalog '{dir}': {e}").into()
+            })
         }
         None => HeliumReader::new(file, registry)
             .map_err(|e| format!("read_he: cannot read '{path}': {e}").into()),
@@ -203,11 +204,7 @@ impl VTab for HeVTab {
 
         // Open the reader once and hold it open for the entire scan.
         let registry = CoderRegistry::default();
-        let reader = open_reader(
-            &bind_data.path,
-            bind_data.catalog_dir.as_deref(),
-            &registry,
-        )?;
+        let reader = open_reader(&bind_data.path, bind_data.catalog_dir.as_deref(), &registry)?;
 
         Ok(HeInitData {
             inner: UnsafeCell::new(HeInitDataInner {
@@ -366,8 +363,28 @@ pub(crate) fn logical_type_to_duckdb(
         Bool => Ok(LogicalTypeHandle::from(LogicalTypeId::Boolean)),
         Decimal128 { precision, scale } => Ok(LogicalTypeHandle::decimal(*precision, *scale)),
 
-        Date { unit: DateUnit::Days } => Ok(LogicalTypeHandle::from(LogicalTypeId::Date)),
-        Date { unit: DateUnit::Millis } => {
+        // More digits than DuckDB's decimals have: as text.
+        Decimal256 {
+            precision: 39.., ..
+        } => Ok(LogicalTypeHandle::from(LogicalTypeId::Varchar)),
+        Decimal256 { precision, scale } => Ok(LogicalTypeHandle::decimal(*precision, *scale)),
+        Uuid => Ok(LogicalTypeHandle::from(LogicalTypeId::Uuid)),
+        Time {
+            unit: TimeUnit::Nanos,
+        } => Ok(LogicalTypeHandle::from(LogicalTypeId::TimeNs)),
+        Time { .. } => Ok(LogicalTypeHandle::from(LogicalTypeId::Time)),
+        // INTERVAL counts microseconds.
+        Duration {
+            unit: TimeUnit::Nanos,
+        } => Ok(LogicalTypeHandle::from(LogicalTypeId::Bigint)),
+        Duration { .. } => Ok(LogicalTypeHandle::from(LogicalTypeId::Interval)),
+
+        Date {
+            unit: DateUnit::Days,
+        } => Ok(LogicalTypeHandle::from(LogicalTypeId::Date)),
+        Date {
+            unit: DateUnit::Millis,
+        } => {
             // DuckDB DATE is day-resolution; represent ms-date as BIGINT
             Ok(LogicalTypeHandle::from(LogicalTypeId::Bigint))
         }
@@ -394,7 +411,8 @@ pub(crate) fn primitive_dt_to_duckdb(dt: helium::DataType) -> LogicalTypeHandle 
         U16 => LogicalTypeId::USmallint,
         U32 => LogicalTypeId::UInteger,
         U64 => LogicalTypeId::UBigint,
-        F32 => LogicalTypeId::Float,
+        // DuckDB has no 16-bit floats.
+        F16 | F32 => LogicalTypeId::Float,
         F64 => LogicalTypeId::Double,
         Bytes => LogicalTypeId::Blob,
     };
@@ -426,6 +444,10 @@ impl VariantName for LogicalColumn {
             LogicalColumn::Date32 { .. } => "Date32",
             LogicalColumn::Date64 { .. } => "Date64",
             LogicalColumn::Datetime { .. } => "Datetime",
+            LogicalColumn::Time { .. } => "Time",
+            LogicalColumn::Duration { .. } => "Duration",
+            LogicalColumn::Decimal256 { .. } => "Decimal256",
+            LogicalColumn::Uuid(_) => "Uuid",
         }
     }
 }

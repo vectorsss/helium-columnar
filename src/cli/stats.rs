@@ -264,7 +264,29 @@ fn mmv_min(a: MinMaxValue, b: MinMaxValue) -> MinMaxValue {
         (M::U16(x), M::U16(y)) => M::U16(x.min(y)),
         (M::U32(x), M::U32(y)) => M::U32(x.min(y)),
         (M::U64(x), M::U64(y)) => M::U64(x.min(y)),
+        (M::F16(x), M::F16(y)) => M::F16(if x <= y { x } else { y }),
         (M::F32(x), M::F32(y)) => M::F32(if x <= y { x } else { y }),
+        (M::Uuid(x), M::Uuid(y)) => M::Uuid(x.min(y)),
+        (M::Time { value: x, unit }, M::Time { value: y, .. }) => M::Time {
+            value: x.min(y),
+            unit,
+        },
+        (M::Duration { value: x, unit }, M::Duration { value: y, .. }) => M::Duration {
+            value: x.min(y),
+            unit,
+        },
+        (
+            M::Decimal256 {
+                value: x,
+                precision,
+                scale,
+            },
+            M::Decimal256 { value: y, .. },
+        ) => M::Decimal256 {
+            value: x.min(y),
+            precision,
+            scale,
+        },
         (M::F64(x), M::F64(y)) => M::F64(if x <= y { x } else { y }),
         (M::Utf8(x), M::Utf8(y)) => M::Utf8(if x <= y { x } else { y }),
         (M::Binary(x), M::Binary(y)) => M::Binary(if x <= y { x } else { y }),
@@ -336,7 +358,29 @@ fn mmv_max(a: MinMaxValue, b: MinMaxValue) -> MinMaxValue {
         (M::U16(x), M::U16(y)) => M::U16(x.max(y)),
         (M::U32(x), M::U32(y)) => M::U32(x.max(y)),
         (M::U64(x), M::U64(y)) => M::U64(x.max(y)),
+        (M::F16(x), M::F16(y)) => M::F16(if x >= y { x } else { y }),
         (M::F32(x), M::F32(y)) => M::F32(if x >= y { x } else { y }),
+        (M::Uuid(x), M::Uuid(y)) => M::Uuid(x.max(y)),
+        (M::Time { value: x, unit }, M::Time { value: y, .. }) => M::Time {
+            value: x.max(y),
+            unit,
+        },
+        (M::Duration { value: x, unit }, M::Duration { value: y, .. }) => M::Duration {
+            value: x.max(y),
+            unit,
+        },
+        (
+            M::Decimal256 {
+                value: x,
+                precision,
+                scale,
+            },
+            M::Decimal256 { value: y, .. },
+        ) => M::Decimal256 {
+            value: x.max(y),
+            precision,
+            scale,
+        },
         (M::F64(x), M::F64(y)) => M::F64(if x >= y { x } else { y }),
         (M::Utf8(x), M::Utf8(y)) => M::Utf8(if x >= y { x } else { y }),
         (M::Binary(x), M::Binary(y)) => M::Binary(if x >= y { x } else { y }),
@@ -409,6 +453,7 @@ fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
         Some(MinMaxValue::U32(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::U64(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::Bool(x)) => StatValue::Bool(x),
+        Some(MinMaxValue::F16(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::F32(x)) => StatValue::Number(x as f64),
         Some(MinMaxValue::F64(x)) => StatValue::Number(x),
         Some(MinMaxValue::Utf8(s)) => StatValue::Str(s),
@@ -416,20 +461,17 @@ fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
             StatValue::Str(format!("<base64:{}>", &b[..b.len().min(16)]))
         }
         Some(MinMaxValue::Decimal128 {
-            high,
-            low,
-            precision,
-            scale,
+            high, low, scale, ..
         }) => {
             let v: i128 = ((high as i128) << 64) | (low as u64 as i128);
-            // Format as a decimal string: `v / 10^scale`.
-            let scale_factor = 10i128.pow(scale as u32);
-            let integer_part = v / scale_factor;
-            let frac_part = (v % scale_factor).abs();
-            StatValue::Str(format!(
-                "{integer_part}.{frac_part:0>width$}",
-                width = precision as usize
-            ))
+            StatValue::Str(helium::I256::from(v).to_decimal_string(scale))
+        }
+        Some(MinMaxValue::Decimal256 { value, scale, .. }) => {
+            StatValue::Str(value.to_decimal_string(scale))
+        }
+        Some(MinMaxValue::Uuid(v)) => StatValue::Str(helium::format_uuid(v)),
+        Some(MinMaxValue::Time { value, .. } | MinMaxValue::Duration { value, .. }) => {
+            StatValue::Number(value as f64)
         }
         Some(MinMaxValue::Date { value, .. }) => StatValue::Number(value as f64),
         Some(MinMaxValue::Datetime { value, .. }) => StatValue::Number(value as f64),
@@ -552,6 +594,10 @@ fn min_max_column_data(data: &helium::ColumnData) -> (StatValue, StatValue) {
         ColumnData::U16(v) => int_min_max!(v),
         ColumnData::U32(v) => int_min_max!(v),
         ColumnData::U64(v) => int_min_max!(v),
+        ColumnData::F16(v) => {
+            let v = v.iter().map(|x| x.to_f32()).collect();
+            min_max_column_data(&ColumnData::F32(v))
+        }
         ColumnData::F32(v) => {
             if v.is_empty() {
                 return (StatValue::NotAvailable, StatValue::NotAvailable);
@@ -877,6 +923,12 @@ fn fmt_logical_type(lt: &LogicalType) -> String {
         LogicalType::Decimal128 { precision, scale } => {
             format!("Decimal128({precision},{scale})")
         }
+        LogicalType::Decimal256 { precision, scale } => {
+            format!("Decimal256({precision},{scale})")
+        }
+        LogicalType::Uuid => "Uuid".to_string(),
+        LogicalType::Time { unit } => format!("Time<{unit:?}>"),
+        LogicalType::Duration { unit } => format!("Duration<{unit:?}>"),
         LogicalType::Date { unit } => format!("Date<{unit:?}>"),
         LogicalType::Datetime { unit, timezone } => {
             if let Some(tz) = timezone {

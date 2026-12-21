@@ -432,6 +432,25 @@ fn optimize_type_inner(
         }
 
         // ----------------------------------------------------------------
+        // Types whose leaves are optimized one by one.
+        // ----------------------------------------------------------------
+        (
+            lt @ (LogicalType::Time { .. }
+            | LogicalType::Duration { .. }
+            | LogicalType::Decimal256 { .. }
+            | LogicalType::Uuid),
+            col,
+        ) => {
+            let encodings = lt
+                .physical_fields()
+                .iter()
+                .zip(col.decompose(&lt)?)
+                .map(|(field, leaf)| pick_best_leaf(&field.role, leaf, terminal, registry, context))
+                .collect::<Result<_>>()?;
+            Ok((lt, encodings))
+        }
+
+        // ----------------------------------------------------------------
         // Dictionary{inner} — recursive dictionary encoding
         // ----------------------------------------------------------------
         (
@@ -536,6 +555,7 @@ fn is_dict_candidate(cd: &ColumnData) -> bool {
         ColumnData::U16(v) => few_distinct(v.iter(), rows),
         ColumnData::U32(v) => few_distinct(v.iter(), rows),
         ColumnData::U64(v) => few_distinct(v.iter(), rows),
+        ColumnData::F16(v) => few_distinct(v.iter().map(|x| x.to_bits()), rows),
         ColumnData::F32(v) => few_distinct(v.iter().map(|x| x.to_bits()), rows),
         ColumnData::F64(v) => few_distinct(v.iter().map(|x| x.to_bits()), rows),
         ColumnData::Bytes(_) => false,

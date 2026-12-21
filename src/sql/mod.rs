@@ -203,11 +203,11 @@ impl HeliumTableProvider {
         let total_rows = reader.row_count();
         let stripe_row_counts = reader.stripe_row_counts();
         // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
-        // dictionaries of numbers. Dictionaries of strings speed up GROUP BY.
-        let arrow_schema = Arc::new(decode_dictionaries(
-            &schema_to_arrow(helium_schema),
-            DataType::is_primitive,
-        ));
+        // dictionaries of numbers. Dictionaries of strings speed up GROUP BY. Arrow
+        // cannot mark a dictionary as one of UUIDs.
+        let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(helium_schema), |t| {
+            t.is_primitive() || matches!(t, DataType::FixedSizeBinary(_))
+        }));
 
         let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
             HashMap::new();
@@ -481,12 +481,22 @@ fn build_column_statistics(
         LogicalType::Nullable { inner } => match inner.as_ref() {
             LogicalType::Primitive { .. } | LogicalType::Bool => (1, Some(0)),
             LogicalType::Utf8 | LogicalType::Binary => (2, Some(0)),
-            LogicalType::Date { .. } | LogicalType::Datetime { .. } => (1, Some(0)),
-            LogicalType::Decimal128 { .. } => (1, Some(0)),
+            LogicalType::Date { .. }
+            | LogicalType::Datetime { .. }
+            | LogicalType::Time { .. }
+            | LogicalType::Duration { .. } => (1, Some(0)),
+            LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } | LogicalType::Uuid => {
+                (1, Some(0))
+            }
             _ => return ColumnStatistics::new_unknown(),
         },
-        LogicalType::Date { .. } | LogicalType::Datetime { .. } => (0, None),
-        LogicalType::Decimal128 { .. } => (0, None),
+        LogicalType::Date { .. }
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. } => (0, None),
+        LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } | LogicalType::Uuid => {
+            (0, None)
+        }
         _ => return ColumnStatistics::new_unknown(),
     };
 

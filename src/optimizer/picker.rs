@@ -133,6 +133,7 @@ pub fn pick_best_leaf(
             | "indices"
             | "data"
             | "dict_data"
+            | "uuid"
     );
     if is_structural {
         pick_best_structural(role, data, terminal, registry, context)

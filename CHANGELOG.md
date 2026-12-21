@@ -8,6 +8,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- Importing Avro files with `uuid` columns failed, and decimals with more than 38 digits
+  were cut to 38.
+- `helium stats` showed decimals wrongly: 12.34 as 12.0000000034.
+- pyhelium `write_table` rejected dictionary columns with another index type than
+  `uint32`, which includes the categories of pandas, and `fixed_size_binary` columns.
 - **Exporting to CSV and JSON wrote wrong times and decimals.** Every time was treated
   as milliseconds, so that microseconds of 2024 became the year 56302, and decimals lost
   their point: 12.34 became `1234`. The `.he` files are correct: export them again.
@@ -91,6 +96,17 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- Types for 16-bit floats (`f16`), decimals of up to 76 digits (`Decimal256`), times of
+  day (`Time`), `Duration` and `Uuid`. They are kept by Arrow, pyhelium, SQL and Parquet.
+  Parquet has no durations, so they are exported to it as integers. DuckDB has no 16-bit
+  floats and no decimals of more than 38 digits, and shows those as `FLOAT` and
+  `VARCHAR`. Older builds cannot read files that use these types.
+- `uuid`, a coder for UUIDs. Random UUIDs (version 4) take 15.3 bytes, against 19.0 as text
+  in a `.he` file, and version 7 with a new time every row 9.5 against 15.3. UUIDs that
+  repeat, such as the ids of devices, are stored once per block.
+- Columns in CSV and JSON whose values are all UUIDs in lower case with hyphens are
+  imported as `Uuid`. They are exported as the same text.
+- Maps can have keys of any type without nested values, for example dates.
 - **Parquet import and export of nested columns**: lists, structs and maps in any
   combination, with nulls at every level. Unions cannot be exported, because Parquet has
   none. `ParquetReader` reads the files in chunks from Rust.

@@ -16,8 +16,8 @@
 //! | `Utf8` / `Binary` | `data` leaf (lex ordering) |
 //! | `Nullable<Primitive(T)>` | `values` leaf; `present` leaf for null_count |
 //! | `Nullable<Utf8>` / `Nullable<Binary>` | `data` leaf |
-//! | `Date` / `Datetime` | `values` leaf |
-//! | `Decimal128` | `high` leaf (upper 64 bits) |
+//! | `Date` / `Datetime` / `Time` / `Duration` / `Uuid` | `values` leaf |
+//! | `Decimal128` / `Decimal256` | `high` leaf, which has the bounds of the whole value |
 //! | `Dictionary<T>` | the leaf of `T` in the dictionary |
 //! | `List`, `Map`, `Struct`, `Union` | unsupported → `None` |
 //!
@@ -27,7 +27,7 @@
 //! # Equality filters
 //!
 //! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
-//! supported type except `Decimal128`. They are read from the
+//! supported type except decimals. They are read from the
 //! file the first time a query compares the column and kept for later queries.
 
 use std::collections::{HashMap, HashSet};
@@ -74,6 +74,7 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
         MinMaxValue::U32(v) => Some(ScalarValue::UInt32(Some(*v))),
         MinMaxValue::U64(v) => Some(ScalarValue::UInt64(Some(*v))),
         MinMaxValue::Bool(v) => Some(ScalarValue::Boolean(Some(*v))),
+        MinMaxValue::F16(v) => Some(ScalarValue::Float16(Some(crate::f16::from_f32(*v)))),
         MinMaxValue::F32(v) => Some(ScalarValue::Float32(Some(*v))),
         MinMaxValue::F64(v) => Some(ScalarValue::Float64(Some(*v))),
         MinMaxValue::Utf8(s) => Some(ScalarValue::Utf8(Some(s.clone()))),
@@ -89,6 +90,39 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
             let v: i128 = ((*high as i128) << 64) | (*low as u64 as i128);
             Some(ScalarValue::Decimal128(Some(v), *precision, *scale as i8))
         }
+        MinMaxValue::Decimal256 {
+            value,
+            precision,
+            scale,
+        } => {
+            let (high, low) = value.to_parts();
+            let value = arrow::datatypes::i256::from_parts(low, high);
+            Some(ScalarValue::Decimal256(
+                Some(value),
+                *precision,
+                *scale as i8,
+            ))
+        }
+        MinMaxValue::Uuid(v) => Some(ScalarValue::FixedSizeBinary(
+            16,
+            Some(v.to_be_bytes().to_vec()),
+        )),
+        MinMaxValue::Time { value, unit } => match unit {
+            TimeUnit::Seconds => i32::try_from(*value)
+                .ok()
+                .map(|v| ScalarValue::Time32Second(Some(v))),
+            TimeUnit::Millis => i32::try_from(*value)
+                .ok()
+                .map(|v| ScalarValue::Time32Millisecond(Some(v))),
+            TimeUnit::Micros => Some(ScalarValue::Time64Microsecond(Some(*value))),
+            TimeUnit::Nanos => Some(ScalarValue::Time64Nanosecond(Some(*value))),
+        },
+        MinMaxValue::Duration { value, unit } => Some(match unit {
+            TimeUnit::Seconds => ScalarValue::DurationSecond(Some(*value)),
+            TimeUnit::Millis => ScalarValue::DurationMillisecond(Some(*value)),
+            TimeUnit::Micros => ScalarValue::DurationMicrosecond(Some(*value)),
+            TimeUnit::Nanos => ScalarValue::DurationNanosecond(Some(*value)),
+        }),
         // Date: value is days (Days) or millis (Millis).
         MinMaxValue::Date { value, unit } => match unit {
             crate::DateUnit::Days => Some(ScalarValue::Date32(Some(*value as i32))),
@@ -371,12 +405,28 @@ fn build_numeric_array(values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
         }
         // Binary stats exist but DataFusion doesn't prune on binary min/max well.
         MinMaxValue::Binary(_) => None,
-        // Semantic variants: not expected to appear as the representative for a
-        // generic numeric array; return None to let the typed helpers handle them.
-        MinMaxValue::Decimal128 { .. }
-        | MinMaxValue::Date { .. }
-        | MinMaxValue::Datetime { .. } => None,
+        MinMaxValue::F16(_)
+        | MinMaxValue::Decimal128 { .. }
+        | MinMaxValue::Decimal256 { .. }
+        | MinMaxValue::Time { .. }
+        | MinMaxValue::Duration { .. }
+        | MinMaxValue::Uuid(_) => scalars_to_array(values),
+        // The typed helpers below handle these.
+        MinMaxValue::Date { .. } | MinMaxValue::Datetime { .. } => None,
     }
+}
+
+/// The values as an array, with null for each that is missing or has no Arrow value.
+fn scalars_to_array(values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
+    let scalars: Vec<Option<ScalarValue>> = values
+        .iter()
+        .map(|v| v.as_ref().and_then(min_max_to_scalar))
+        .collect();
+    let null = ScalarValue::try_from(scalars.iter().flatten().next()?.data_type()).ok()?;
+    let scalars = scalars
+        .into_iter()
+        .map(|v| v.unwrap_or_else(|| null.clone()));
+    ScalarValue::iter_to_array(scalars).ok()
 }
 
 /// Build a typed Arrow array for the `values` physical leaf of a `Date { Days }`
@@ -578,11 +628,15 @@ fn value_leaf(lt: &LogicalType) -> Option<usize> {
         LogicalType::Primitive { .. }
         | LogicalType::Bool
         | LogicalType::Date { .. }
-        | LogicalType::Datetime { .. } => Some(0),
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. } => Some(0),
         // The offsets come first.
         LogicalType::Utf8 | LogicalType::Binary => Some(1),
         // The upper half comes first, and has the bounds of the whole value.
-        LogicalType::Decimal128 { .. } => Some(0),
+        LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } | LogicalType::Uuid => {
+            Some(0)
+        }
         // The dictionary comes first. Its bounds hold for the rows too, even if it
         // has values that no row uses.
         LogicalType::Dictionary { inner } => value_leaf(inner),
@@ -686,6 +740,7 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
         ScalarValue::UInt16(Some(v)) => Some(MinMaxValue::U16(*v)),
         ScalarValue::UInt32(Some(v)) => Some(MinMaxValue::U32(*v)),
         ScalarValue::UInt64(Some(v)) => Some(MinMaxValue::U64(*v)),
+        ScalarValue::Float16(Some(v)) => v.is_finite().then(|| MinMaxValue::F16(v.to_f32())),
         ScalarValue::Float32(Some(v)) => {
             if v.is_finite() {
                 Some(MinMaxValue::F32(*v))
@@ -715,7 +770,20 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
         ScalarValue::TimestampSecond(Some(v), _)
         | ScalarValue::TimestampMillisecond(Some(v), _)
         | ScalarValue::TimestampMicrosecond(Some(v), _)
-        | ScalarValue::TimestampNanosecond(Some(v), _) => Some(MinMaxValue::I64(*v)),
+        | ScalarValue::TimestampNanosecond(Some(v), _)
+        | ScalarValue::Time64Microsecond(Some(v))
+        | ScalarValue::Time64Nanosecond(Some(v))
+        | ScalarValue::DurationSecond(Some(v))
+        | ScalarValue::DurationMillisecond(Some(v))
+        | ScalarValue::DurationMicrosecond(Some(v))
+        | ScalarValue::DurationNanosecond(Some(v)) => Some(MinMaxValue::I64(*v)),
+        ScalarValue::Time32Second(Some(v)) | ScalarValue::Time32Millisecond(Some(v)) => {
+            Some(MinMaxValue::I64(i64::from(*v)))
+        }
+        ScalarValue::FixedSizeBinary(16, Some(b)) => {
+            let bytes = b.as_slice().try_into().ok()?;
+            Some(MinMaxValue::Uuid(u128::from_be_bytes(bytes)))
+        }
         _ => None,
     }
 }

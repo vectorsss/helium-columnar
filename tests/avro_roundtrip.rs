@@ -113,12 +113,12 @@ fn date_int_to_date_days() {
 }
 
 #[test]
-fn time_millis_to_i32() {
+fn time_millis_to_time() {
     let avsc = r#"{"type": "int", "logicalType": "time-millis"}"#;
     assert_eq!(
         lt(avsc),
-        LogicalType::Primitive {
-            data_type: DataType::I32
+        LogicalType::Time {
+            unit: TimeUnit::Millis
         }
     );
 }
@@ -172,12 +172,12 @@ fn local_timestamp_micros_to_datetime() {
 }
 
 #[test]
-fn time_micros_to_i64() {
+fn time_micros_to_time() {
     let avsc = r#"{"type": "long", "logicalType": "time-micros"}"#;
     assert_eq!(
         lt(avsc),
-        LogicalType::Primitive {
-            data_type: DataType::I64
+        LogicalType::Time {
+            unit: TimeUnit::Micros
         }
     );
 }
@@ -195,9 +195,9 @@ fn decimal_bytes_to_decimal128() {
 }
 
 #[test]
-fn uuid_string_to_binary() {
+fn uuid_string_to_uuid() {
     let avsc = r#"{"type": "string", "logicalType": "uuid"}"#;
-    assert_eq!(lt(avsc), LogicalType::Binary);
+    assert_eq!(lt(avsc), LogicalType::Uuid);
 }
 
 // ---------------------------------------------------------------------------

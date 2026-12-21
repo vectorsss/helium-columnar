@@ -8,8 +8,8 @@ use std::process::Command;
 
 use helium::schema::encodings::default_encodings;
 use helium::{
-    CoderRegistry, ColumnSpec, DateUnit, FieldSpec, HeliumReader, HeliumWriter, LogicalColumn,
-    LogicalType, Schema, TimeUnit,
+    CoderRegistry, ColumnSpec, DateUnit, FieldSpec, HeliumReader, HeliumWriter, I256,
+    LogicalColumn, LogicalType, Schema, TimeUnit,
 };
 
 const DAY: i64 = 1_714_521_600; // 2024-05-01
@@ -113,6 +113,75 @@ fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static st
                 values: vec![DAY * 1_000, -86_400_000, 0],
             },
             ["2024-05-01", "1969-12-31", "1970-01-01"],
+        ),
+        (
+            "time_s",
+            LogicalType::Time {
+                unit: TimeUnit::Seconds,
+            },
+            LogicalColumn::Time {
+                values: vec![0, 86_399, 3_723],
+            },
+            ["00:00:00", "23:59:59", "01:02:03"],
+        ),
+        (
+            "time_us",
+            LogicalType::Time {
+                unit: TimeUnit::Micros,
+            },
+            LogicalColumn::Time {
+                values: vec![1, 86_399_999_999, 60_000_000],
+            },
+            ["00:00:00.000001", "23:59:59.999999", "00:01:00"],
+        ),
+        (
+            "ns_time",
+            LogicalType::Time {
+                unit: TimeUnit::Nanos,
+            },
+            LogicalColumn::Time {
+                values: vec![1, 86_399_999_999_999, 0],
+            },
+            ["00:00:00.000000001", "23:59:59.999999999", "00:00:00"],
+        ),
+        (
+            "dur",
+            LogicalType::Duration {
+                unit: TimeUnit::Millis,
+            },
+            LogicalColumn::Duration {
+                values: vec![-1, i64::MIN, 360_000_000],
+            },
+            ["-00:00:00.001", "-2562047788015:12:55.808", "100:00:00"],
+        ),
+        (
+            "dec256",
+            LogicalType::Decimal256 {
+                precision: 76,
+                scale: 3,
+            },
+            LogicalColumn::Decimal256 {
+                values: ["9", "-9"]
+                    .map(|digit| digit.replace('9', &"9".repeat(76)).parse().unwrap())
+                    .into_iter()
+                    .chain([I256::from(-5)])
+                    .collect(),
+            },
+            [
+                "9999999999999999999999999999999999999999999999999999999999999999999999999.999",
+                "-9999999999999999999999999999999999999999999999999999999999999999999999999.999",
+                "-0.005",
+            ],
+        ),
+        (
+            "uuid",
+            LogicalType::Uuid,
+            LogicalColumn::Uuid(vec![0, u128::MAX, 0x0198c3a4_5e6f_7abc_8def_0123456789ab]),
+            [
+                "00000000-0000-0000-0000-000000000000",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "0198c3a4-5e6f-7abc-8def-0123456789ab",
+            ],
         ),
     ]
 }
@@ -315,9 +384,9 @@ fn parquet_and_avro_keep_the_values() {
         convert(&external, &back, None);
         let (got_schema, got) = read_he(&back);
         for (name, want) in &texts {
-            // Avro stores these without their unit.
+            // Avro stores these without their unit, and neither has durations.
             let bare = ["s_", "ns_", "day64_"].iter().any(|p| name.starts_with(p));
-            if extension == "avro" && bare {
+            if (extension == "avro" && bare) || name.starts_with("dur_") {
                 continue;
             }
             assert_eq!(&rows(&got_schema, &got, name), want, "{extension} {name}");

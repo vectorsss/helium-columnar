@@ -275,6 +275,7 @@ fn cd_len(cd: &helium::ColumnData) -> usize {
         U16(v) => v.len(),
         U32(v) => v.len(),
         U64(v) => v.len(),
+        F16(v) => v.len(),
         F32(v) => v.len(),
         F64(v) => v.len(),
         Bytes(v) => v.len(),

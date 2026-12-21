@@ -176,9 +176,11 @@ impl<'a> RowView<'a> {
                     unit: DateUnit::Millis,
                 },
             )
-            | (LogicalColumn::Datetime { .. }, LogicalType::Datetime { .. }) => {
-                (Index::None, Vec::new())
-            }
+            | (LogicalColumn::Datetime { .. }, LogicalType::Datetime { .. })
+            | (LogicalColumn::Time { .. }, LogicalType::Time { .. })
+            | (LogicalColumn::Duration { .. }, LogicalType::Duration { .. })
+            | (LogicalColumn::Decimal256 { .. }, LogicalType::Decimal256 { .. })
+            | (LogicalColumn::Uuid(_), LogicalType::Uuid) => (Index::None, Vec::new()),
             _ => return Err(mismatch()),
         };
         Ok(Self {
@@ -189,20 +191,28 @@ impl<'a> RowView<'a> {
         })
     }
 
-    /// The text of a decimal, date or time, for CSV and JSON; `None` for other
+    /// The text of a decimal, date, time or UUID, for CSV and JSON; `None` for other
     /// types and rows out of range.
     #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
     pub(super) fn text(&self, row: usize) -> Option<String> {
-        use super::text::{format_date32, format_date64, format_datetime, format_decimal128};
+        use super::text::{format_date32, format_date64, format_datetime, format_time};
         match (self.col, self.lt) {
-            (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { scale, .. }) => {
-                values.get(row).map(|&v| format_decimal128(v, *scale))
-            }
+            (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { scale, .. }) => values
+                .get(row)
+                .map(|&v| crate::I256::from(v).to_decimal_string(*scale)),
             (LogicalColumn::Date32 { values }, _) => values.get(row).map(|&v| format_date32(v)),
             (LogicalColumn::Date64 { values }, _) => values.get(row).map(|&v| format_date64(v)),
             (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, .. }) => {
                 values.get(row).map(|&v| format_datetime(v, *unit))
             }
+            (LogicalColumn::Time { values }, LogicalType::Time { unit })
+            | (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
+                values.get(row).map(|&v| format_time(v, *unit))
+            }
+            (LogicalColumn::Decimal256 { values }, LogicalType::Decimal256 { scale, .. }) => {
+                values.get(row).map(|&v| v.to_decimal_string(*scale))
+            }
+            (LogicalColumn::Uuid(values), _) => values.get(row).map(|&v| crate::format_uuid(v)),
             _ => None,
         }
     }

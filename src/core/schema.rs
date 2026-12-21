@@ -14,7 +14,9 @@
 //! - `Decimal128`: 2 — `[high: I64, low: I64]`.
 //! - `Date { Days }`: 1 — `[values: I32]`.
 //! - `Date { Millis }`: 1 — `[values: I64]`.
-//! - `Datetime`: 1 — `[values: I64]`.
+//! - `Datetime`, `Time`, `Duration`: 1 — `[values: I64]`.
+//! - `Decimal256`: 4 — `[high, mid_high, mid_low, low]`, all `I64`.
+//! - `Uuid`: 1 — `[values: Bytes]`, 16 bytes per row.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::coder::{ColumnData, DataType};
 use super::error::{HeliumError, Result};
+use super::int256::I256;
 use super::pipeline::Pipeline;
 use super::registry::{CoderRegistry, CoderSpec};
 
@@ -44,20 +47,21 @@ pub enum DateUnit {
     Millis,
 }
 
-/// Unit for [`LogicalType::Datetime`] values.
+/// Unit for [`LogicalType::Datetime`], [`LogicalType::Time`] and
+/// [`LogicalType::Duration`] values.
 ///
 /// The discriminant strings (`Seconds`, `Millis`, `Micros`, `Nanos`) are
-/// **wire-format-frozen**.  All Datetime values are backed by an `i64`
+/// **wire-format-frozen**.  All values are backed by an `i64`
 /// regardless of unit.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum TimeUnit {
-    /// `i64` seconds since Unix epoch.
+    /// Seconds.
     Seconds,
-    /// `i64` milliseconds since Unix epoch.
+    /// Milliseconds.
     Millis,
-    /// `i64` microseconds since Unix epoch.
+    /// Microseconds.
     Micros,
-    /// `i64` nanoseconds since Unix epoch.
+    /// Nanoseconds.
     Nanos,
 }
 
@@ -312,6 +316,49 @@ pub enum LogicalType {
         /// `None` means unspecified / wall-clock time.
         timezone: Option<String>,
     },
+
+    /// Time of day, without a date or timezone, counted from midnight.
+    ///
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"time","unit":"Micros"}` etc.
+    ///
+    /// Physical leaf: `[values: I64]`.
+    Time {
+        /// Time resolution.
+        unit: TimeUnit,
+    },
+
+    /// Length of time. It may be negative.
+    ///
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"duration","unit":"Micros"}` etc.
+    ///
+    /// Physical leaf: `[values: I64]`.
+    Duration {
+        /// Time resolution.
+        unit: TimeUnit,
+    },
+
+    /// Fixed-precision decimal backed by a 256-bit integer, for more digits
+    /// than [`LogicalType::Decimal128`] holds.
+    ///
+    /// **Wire-format-frozen**: on-disk JSON
+    /// `{"kind":"decimal256","precision":N,"scale":M}`.
+    ///
+    /// Physical leaves: `[high: I64, mid_high: I64, mid_low: I64, low: I64]`,
+    /// the 64-bit words of the integer in two's complement.
+    Decimal256 {
+        /// Total number of significant decimal digits (1..=76).
+        precision: u8,
+        /// Number of digits to the right of the decimal point (0..=precision).
+        scale: u8,
+    },
+
+    /// UUID of any version.
+    ///
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"uuid"}`.
+    ///
+    /// Physical leaves: `[high: U64, low: U64]`. `low` is the last 8 bytes, and
+    /// `high` the first 8 bytes with the 4 bits of the version moved to the top.
+    Uuid,
 }
 
 /// One physical (leaf) column produced by decomposing a logical type.
@@ -330,7 +377,17 @@ pub struct PhysicalField {
 fn is_valid_map_key_type(lt: &LogicalType) -> bool {
     matches!(
         lt,
-        LogicalType::Primitive { .. } | LogicalType::Utf8 | LogicalType::Binary
+        LogicalType::Primitive { .. }
+            | LogicalType::Utf8
+            | LogicalType::Binary
+            | LogicalType::Bool
+            | LogicalType::Decimal128 { .. }
+            | LogicalType::Decimal256 { .. }
+            | LogicalType::Date { .. }
+            | LogicalType::Datetime { .. }
+            | LogicalType::Time { .. }
+            | LogicalType::Duration { .. }
+            | LogicalType::Uuid
     )
 }
 
@@ -455,9 +512,21 @@ impl LogicalType {
                 role: "values".to_string(),
                 data_type: DataType::I64,
             }],
-            Self::Datetime { .. } => vec![PhysicalField {
-                role: "values".to_string(),
-                data_type: DataType::I64,
+            Self::Datetime { .. } | Self::Time { .. } | Self::Duration { .. } => {
+                vec![PhysicalField {
+                    role: "values".to_string(),
+                    data_type: DataType::I64,
+                }]
+            }
+            Self::Decimal256 { .. } => ["high", "mid_high", "mid_low", "low"]
+                .map(|role| PhysicalField {
+                    role: role.to_string(),
+                    data_type: DataType::I64,
+                })
+                .into(),
+            Self::Uuid => vec![PhysicalField {
+                role: "uuid".to_string(),
+                data_type: DataType::Bytes,
             }],
             Self::Dictionary { inner } => {
                 let mut result = inner.physical_fields();
@@ -728,6 +797,37 @@ impl ColumnSpec {
         Self::new(name, LogicalType::Datetime { unit, timezone }, vec![enc])
     }
 
+    /// Time-of-day column.
+    pub fn time(name: impl Into<String>, unit: TimeUnit, enc: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Time { unit }, vec![enc])
+    }
+
+    /// Duration column.
+    pub fn duration(name: impl Into<String>, unit: TimeUnit, enc: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Duration { unit }, vec![enc])
+    }
+
+    /// Decimal256 column. `enc` has the pipelines for its four I64 leaves, from
+    /// the highest word to the lowest.
+    pub fn decimal256(
+        name: impl Into<String>,
+        precision: u8,
+        scale: u8,
+        enc: [Vec<CoderSpec>; 4],
+    ) -> Self {
+        Self::new(
+            name,
+            LogicalType::Decimal256 { precision, scale },
+            enc.into(),
+        )
+    }
+
+    /// UUID column. `encoding` is the pipeline for its bytes, 16 per row; it can start
+    /// with the coder `uuid`.
+    pub fn uuid(name: impl Into<String>, encoding: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Uuid, vec![encoding])
+    }
+
     fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
             return Err(HeliumError::Schema {
@@ -753,7 +853,7 @@ impl ColumnSpec {
                 {
                     return Err(HeliumError::Schema {
                         column: self.name.clone(),
-                        reason: "Map key type must be Primitive, Utf8, or Binary".into(),
+                        reason: "Map keys cannot be nested, nullable or a dictionary".into(),
                     });
                 }
                 let expected = lt.expected_encodings_len();
@@ -801,7 +901,7 @@ fn validate_field_spec(field: &FieldSpec, column_name: &str, depth: usize) -> Re
                 return Err(HeliumError::Schema {
                     column: column_name.into(),
                     reason: format!(
-                        "field '{}': Map key type must be Primitive, Utf8, or Binary",
+                        "field '{}': Map keys cannot be nested, nullable or a dictionary",
                         field.name
                     ),
                 });
@@ -863,9 +963,7 @@ fn validate_nested_type(lt: &LogicalType, column_name: &str, depth: usize) -> Re
             if !is_valid_map_key_type(key) {
                 return Err(HeliumError::Schema {
                     column: column_name.into(),
-                    reason: "Map key type must be Primitive, Utf8, or Binary; \
-                             got a non-scalar key type"
-                        .to_string(),
+                    reason: "Map keys cannot be nested, nullable or a dictionary".into(),
                 });
             }
             validate_nested_type(key, column_name, depth + 1)?;
@@ -1310,6 +1408,29 @@ pub enum LogicalColumn {
         values: Vec<i64>,
     },
 
+    /// Times of day; the unit lives in the schema's [`LogicalType::Time`].
+    Time {
+        /// Units since midnight for each row.
+        values: Vec<i64>,
+    },
+
+    /// Durations; the unit lives in the schema's [`LogicalType::Duration`].
+    Duration {
+        /// Number of units for each row.
+        values: Vec<i64>,
+    },
+
+    /// Fixed-precision 256-bit decimals.
+    Decimal256 {
+        /// The decimal values as unscaled integers.
+        values: Vec<I256>,
+    },
+
+    /// UUIDs. The first byte of a UUID is the highest byte of its integer, so they
+    /// sort like their text. See [`parse_uuid`](crate::parse_uuid) and
+    /// [`format_uuid`](crate::format_uuid).
+    Uuid(Vec<u128>),
+
     /// Dictionary-encoded column. `dictionary` holds the distinct values
     /// (`dictionary.row_count()` == cardinality); `indices[i]` is the 0-based
     /// dictionary slot for logical row `i`. `indices.len()` == logical row count.
@@ -1343,7 +1464,11 @@ impl LogicalColumn {
             Self::Decimal128 { values } => values.len(),
             Self::Date32 { values } => values.len(),
             Self::Date64 { values } => values.len(),
-            Self::Datetime { values } => values.len(),
+            Self::Datetime { values } | Self::Time { values } | Self::Duration { values } => {
+                values.len()
+            }
+            Self::Decimal256 { values } => values.len(),
+            Self::Uuid(v) => v.len(),
         }
     }
 
@@ -1407,6 +1532,10 @@ impl LogicalColumn {
             let bits = x.to_bits() as i32;
             bits ^ (((bits >> 31) as u32) >> 1) as i32
         };
+        let f16_key = |x: half::f16| {
+            let bits = x.to_bits() as i16;
+            bits ^ (((bits >> 15) as u16) >> 1) as i16
+        };
         let f64_key = |x: f64| {
             let bits = x.to_bits() as i64;
             bits ^ (((bits >> 63) as u64) >> 1) as i64
@@ -1426,6 +1555,7 @@ impl LogicalColumn {
             ColumnData::U16(xs) => encode_as!(U16, xs, |x| x),
             ColumnData::U32(xs) => encode_as!(U32, xs, |x| x),
             ColumnData::U64(xs) => encode_as!(U64, xs, |x| x),
+            ColumnData::F16(xs) => encode_as!(F16, xs, f16_key),
             ColumnData::F32(xs) => encode_as!(F32, xs, f32_key),
             ColumnData::F64(xs) => encode_as!(F64, xs, f64_key),
             ColumnData::Bytes(_) => {
@@ -1656,9 +1786,22 @@ impl LogicalColumn {
                 },
             ) => Ok(vec![ColumnData::I64(values)]),
             // --- Datetime → I64 ---
-            (Self::Datetime { values }, LogicalType::Datetime { .. }) => {
+            (Self::Datetime { values }, LogicalType::Datetime { .. })
+            | (Self::Time { values }, LogicalType::Time { .. })
+            | (Self::Duration { values }, LogicalType::Duration { .. }) => {
                 Ok(vec![ColumnData::I64(values)])
             }
+            // --- Decimal256 → 4 × I64 ---
+            (Self::Decimal256 { values }, LogicalType::Decimal256 { .. }) => {
+                Ok(decimal256_words(&values)
+                    .map(ColumnData::I64)
+                    .into_iter()
+                    .collect())
+            }
+            // --- Uuid → 16 bytes per row ---
+            (Self::Uuid(values), LogicalType::Uuid) => Ok(vec![ColumnData::Bytes(
+                values.iter().flat_map(|v| v.to_be_bytes()).collect(),
+            )]),
             // --- Dictionary ---
             (
                 Self::Dictionary {
@@ -1876,7 +2019,7 @@ impl LogicalColumn {
                     variants: result_variants,
                 })
             }
-            // --- Decimal128 ---
+            // --- Bool ---
             LogicalType::Bool => {
                 let mut it = parts.into_iter();
                 let bytes = expect_u8(take_part(&mut it)?)?;
@@ -1927,6 +2070,45 @@ impl LogicalColumn {
                     return Err(schema_error("Datetime leaf length mismatch"));
                 }
                 Ok(Self::Datetime { values: vals })
+            }
+            LogicalType::Time { .. } | LogicalType::Duration { .. } => {
+                let mut it = parts.into_iter();
+                let values = expect_i64(take_part(&mut it)?)?;
+                if values.len() != row_count {
+                    return Err(schema_error("time leaf length mismatch"));
+                }
+                Ok(match lt {
+                    LogicalType::Time { .. } => Self::Time { values },
+                    _ => Self::Duration { values },
+                })
+            }
+            // --- Decimal256 ---
+            LogicalType::Decimal256 { .. } => {
+                let mut it = parts.into_iter();
+                let mut word = || {
+                    let word = expect_i64(take_part(&mut it)?)?;
+                    if word.len() != row_count {
+                        return Err(schema_error("Decimal256 leaf length mismatch"));
+                    }
+                    Ok(word)
+                };
+                let words = [word()?, word()?, word()?, word()?];
+                let values = (0..row_count)
+                    .map(|row| I256::from_words([0, 1, 2, 3].map(|w| words[w][row])))
+                    .collect();
+                Ok(Self::Decimal256 { values })
+            }
+            // --- Uuid ---
+            LogicalType::Uuid => {
+                let mut it = parts.into_iter();
+                let data = expect_bytes(take_part(&mut it)?)?;
+                let (uuids, rest) = data.as_chunks::<16>();
+                if uuids.len() != row_count || !rest.is_empty() {
+                    return Err(schema_error("Uuid leaf length mismatch"));
+                }
+                Ok(Self::Uuid(
+                    uuids.iter().map(|&b| u128::from_be_bytes(b)).collect(),
+                ))
             }
             // --- Dictionary ---
             LogicalType::Dictionary { inner } => {
@@ -1985,9 +2167,13 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         LogicalType::Primitive { .. }
         | LogicalType::Bool
         | LogicalType::Date { .. }
-        | LogicalType::Datetime { .. } => Ok(parts[0].len()),
-        // Decimal128 has two I64 leaves of equal length.
-        LogicalType::Decimal128 { .. } => Ok(parts[0].len()),
+        | LogicalType::Datetime { .. }
+        | LogicalType::Time { .. }
+        | LogicalType::Duration { .. } => Ok(parts[0].len()),
+        // Several leaves of equal length.
+        LogicalType::Decimal128 { .. } | LogicalType::Decimal256 { .. } => Ok(parts[0].len()),
+        // 16 bytes per row.
+        LogicalType::Uuid => Ok(parts[0].len() / 16),
         // Utf8 / Binary: first leaf is offsets; n rows → n+1 offsets.
         LogicalType::Utf8 | LogicalType::Binary => {
             let off = expect_u32(parts[0].clone())?;
@@ -2193,6 +2379,11 @@ fn expect_bytes(d: ColumnData) -> Result<Vec<u8>> {
     }
 }
 
+/// The 64-bit words of decimals, from the highest to the lowest.
+pub(crate) fn decimal256_words(values: &[I256]) -> [Vec<i64>; 4] {
+    [0, 1, 2, 3].map(|word| values.iter().map(|v| v.to_words()[word]).collect())
+}
+
 fn expect_i64(d: ColumnData) -> Result<Vec<i64>> {
     if let ColumnData::I64(v) = d {
         Ok(v)
@@ -2239,6 +2430,7 @@ impl ColumnData {
             Self::U16(v) => Self::U16(v[start..start + len].to_vec()),
             Self::U32(v) => Self::U32(v[start..start + len].to_vec()),
             Self::U64(v) => Self::U64(v[start..start + len].to_vec()),
+            Self::F16(v) => Self::F16(v[start..start + len].to_vec()),
             Self::F32(v) => Self::F32(v[start..start + len].to_vec()),
             Self::F64(v) => Self::F64(v[start..start + len].to_vec()),
             Self::Bytes(v) => Self::Bytes(v[start..start + len].to_vec()),
@@ -2289,6 +2481,16 @@ impl LogicalColumn {
             Self::Datetime { values } => Ok(Self::Datetime {
                 values: values[start..start + len].to_vec(),
             }),
+            Self::Time { values } => Ok(Self::Time {
+                values: values[start..start + len].to_vec(),
+            }),
+            Self::Duration { values } => Ok(Self::Duration {
+                values: values[start..start + len].to_vec(),
+            }),
+            Self::Decimal256 { values } => Ok(Self::Decimal256 {
+                values: values[start..start + len].to_vec(),
+            }),
+            Self::Uuid(v) => Ok(Self::Uuid(v[start..start + len].to_vec())),
 
             // ---- Struct — recurse each field --------------------------------
             Self::Struct { fields } => {

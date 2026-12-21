@@ -37,7 +37,7 @@ use helium::arrow::{
 use helium::optimizer::{Optimizer, reshape_to_schema_type};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, HeliumReader, HeliumWriter,
-    LogicalColumn, Schema,
+    LogicalColumn, Schema, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -66,10 +66,11 @@ fn parse_dtype_str(s: &str) -> PyResult<DataType> {
         "u16" => Ok(DataType::U16),
         "u32" => Ok(DataType::U32),
         "u64" => Ok(DataType::U64),
+        "f16" => Ok(DataType::F16),
         "f32" => Ok(DataType::F32),
         "f64" => Ok(DataType::F64),
         other => Err(PyTypeError::new_err(format!(
-            "unsupported dtype {other:?}: must be one of i8/i16/i32/i64/u8/u16/u32/u64/f32/f64"
+            "unsupported dtype {other:?}: must be one of i8/i16/i32/i64/u8/u16/u32/u64/f16/f32/f64"
         ))),
     }
 }
@@ -88,12 +89,13 @@ fn infer_dtype_from_numpy(descr: &str) -> PyResult<DataType> {
         "u2" | "uint16" => Ok(DataType::U16),
         "u4" | "uint32" => Ok(DataType::U32),
         "u8" | "uint64" => Ok(DataType::U64),
+        "f2" | "float16" => Ok(DataType::F16),
         "f4" | "float32" => Ok(DataType::F32),
         "f8" | "float64" => Ok(DataType::F64),
         other => Err(PyTypeError::new_err(format!(
             "unsupported numpy dtype {other:?}: \
              compress/decompress only support numeric arrays \
-             (i8/i16/i32/i64/u8/u16/u32/u64/f32/f64)"
+             (i8/i16/i32/i64/u8/u16/u32/u64/f16/f32/f64)"
         ))),
     }
 }
@@ -133,6 +135,7 @@ fn array_to_column_data(_py: Python<'_>, arr: &Bound<'_, PyAny>) -> PyResult<Col
         DataType::U16 => extract_vec!(u16, U16),
         DataType::U32 => extract_vec!(u32, U32),
         DataType::U64 => extract_vec!(u64, U64),
+        DataType::F16 => extract_vec!(f16, F16),
         DataType::F32 => extract_vec!(f32, F32),
         DataType::F64 => extract_vec!(f64, F64),
         DataType::Bytes => {
@@ -177,6 +180,11 @@ fn list_to_column_data(
         DataType::U16 => collect_list!(u16, U16),
         DataType::U32 => collect_list!(u32, U32),
         DataType::U64 => collect_list!(u64, U64),
+        DataType::F16 => list
+            .iter()
+            .map(|item| item.extract().map(f16::from_f64))
+            .collect::<PyResult<_>>()
+            .map(ColumnData::F16),
         DataType::F32 => collect_list!(f32, F32),
         DataType::F64 => collect_list!(f64, F64),
         DataType::Bytes => Err(PyTypeError::new_err(
@@ -208,6 +216,7 @@ fn column_data_to_array<'py>(py: Python<'py>, cd: ColumnData) -> PyResult<Bound<
         ColumnData::U16(v) => to_array!(v, u16),
         ColumnData::U32(v) => to_array!(v, u32),
         ColumnData::U64(v) => to_array!(v, u64),
+        ColumnData::F16(v) => to_array!(v, f16),
         ColumnData::F32(v) => to_array!(v, f32),
         ColumnData::F64(v) => to_array!(v, f64),
         ColumnData::Bytes(_) => Err(PyValueError::new_err(
@@ -225,10 +234,13 @@ fn column_data_to_array<'py>(py: Python<'py>, cd: ColumnData) -> PyResult<Bound<
 ///
 /// - Integer types (`i8`..`u64`): `leb128` → `zstd`.  `leb128` accepts all
 ///   integer dtypes and emits `Bytes`; `zstd` then compresses those bytes.
+/// - `f16`: `pcodec`.
 /// - Float types (`f32`, `f64`): `gorilla` → `zstd`.  `gorilla` (XOR-delta)
 ///   converts floats to `Bytes`; `zstd` does the final compression.
 fn default_prim_coders(data_type: DataType) -> Vec<CoderSpec> {
-    if data_type.is_float() {
+    if data_type == DataType::F16 {
+        vec![CoderSpec::new("pcodec")]
+    } else if data_type.is_float() {
         vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]
     } else {
         // All integer variants (signed and unsigned) are supported by leb128.
@@ -271,7 +283,12 @@ fn extract_logical_column(
     // --- numpy ndarray path ---
     // Check if the object has a `dtype` attribute (numpy-like).
     if value.hasattr("dtype")? && value.hasattr("ravel")? {
-        if value.getattr("dtype")?.getattr("kind")?.extract::<String>()? == "b" {
+        if value
+            .getattr("dtype")?
+            .getattr("kind")?
+            .extract::<String>()?
+            == "b"
+        {
             let flat: PyReadonlyArray1<bool> = value.call_method0("ravel")?.extract()?;
             let col = LogicalColumn::Bool(flat.as_slice()?.to_vec());
             let spec = ColumnSpec::bool("__placeholder__", vec![CoderSpec::new("pcodec")]);
@@ -514,7 +531,11 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
         | LogicalColumn::Decimal128 { .. }
         | LogicalColumn::Date32 { .. }
         | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. } => Err(PyNotImplementedError::new_err(
+        | LogicalColumn::Datetime { .. }
+        | LogicalColumn::Time { .. }
+        | LogicalColumn::Duration { .. }
+        | LogicalColumn::Decimal256 { .. }
+        | LogicalColumn::Uuid(_) => Err(PyNotImplementedError::new_err(
             "read_he returns numpy/list only for flat Primitive/Bool/Utf8/Binary columns; \
              this file has nullable, nested, dict, or semantic-type columns — \
              use read_table() to get a pyarrow.Table instead",
@@ -646,10 +667,7 @@ fn coerce_to_batches(
 /// 32-bit-offset `Utf8` / `Binary` / `List`. We build a normalized pyarrow
 /// schema (recursively) and `Table.cast` to it. If no field needs changing the
 /// original table is returned unchanged.
-fn normalize_table<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
+fn normalize_table<'py>(py: Python<'py>, table: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let pa = py.import("pyarrow")?;
     let schema = table.getattr("schema")?;
     let num_fields: usize = schema.call_method0("__len__")?.extract()?;
@@ -683,9 +701,8 @@ fn normalize_pa_type<'py>(
     dtype: &Bound<'py, PyAny>,
 ) -> PyResult<(Bound<'py, PyAny>, bool)> {
     let types = py.import("pyarrow.types")?;
-    let is = |name: &str| -> PyResult<bool> {
-        types.call_method1(name, (dtype,))?.extract::<bool>()
-    };
+    let is =
+        |name: &str| -> PyResult<bool> { types.call_method1(name, (dtype,))?.extract::<bool>() };
 
     if is("is_large_string")? {
         return Ok((pa.call_method0("utf8")?, true));
@@ -697,6 +714,15 @@ fn normalize_pa_type<'py>(
         return Ok((pa.call_method0("utf8")?, true));
     }
     if is("is_binary_view")? {
+        return Ok((pa.call_method0("binary")?, true));
+    }
+    // pyhelium decides itself which columns to store as a dictionary.
+    if is("is_dictionary")? {
+        let (values, _) = normalize_pa_type(py, pa, &dtype.getattr("value_type")?)?;
+        return Ok((values, true));
+    }
+    // UUIDs have a type of their own, which is not a "fixed size binary" here.
+    if is("is_fixed_size_binary")? {
         return Ok((pa.call_method0("binary")?, true));
     }
     if is("is_large_list")? || is("is_list")? {
@@ -968,10 +994,7 @@ fn write_stripe(
 ///
 /// Returns a list of `(batch_idx, offset_within_batch, len)`. When
 /// `stripe_rows` is `None` each batch becomes exactly one stripe.
-fn plan_stripes(
-    batches: &[RecordBatch],
-    stripe_rows: Option<usize>,
-) -> Vec<(usize, usize, usize)> {
+fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usize, usize, usize)> {
     let mut plan = Vec::new();
     for (bi, batch) in batches.iter().enumerate() {
         let rows = batch.num_rows();
@@ -1052,7 +1075,9 @@ fn read_table(
     let proj_schema = Schema::new(projected.clone());
     // Whether a column is stored as a dictionary is the optimizer's choice, so
     // callers should not see it in the types they get back.
-    let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| true));
+    let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| {
+        true
+    }));
 
     // Resolve the stripe range.
     let (start, end) = match stripe_range {
@@ -1075,8 +1100,8 @@ fn read_table(
             let col = helium_reader
                 .read_column_at_stripe(&spec.name, stripe_idx)
                 .map_err(he_err)?;
-            let arr = to_arrow_array_as(&col, &spec.logical_type, field.data_type())
-                .map_err(he_err)?;
+            let arr =
+                to_arrow_array_as(&col, &spec.logical_type, field.data_type()).map_err(he_err)?;
             arrays.push(arr);
         }
         let batch = RecordBatch::try_new(arrow_schema.clone(), arrays)

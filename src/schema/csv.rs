@@ -17,14 +17,16 @@
 //!
 //! 1. All non-null values parse as `i64`  → `DataType::I64`
 //! 2. All non-null values parse as `f64` (at least one fails `i64`) → `DataType::F64`
-//! 3. Otherwise → `LogicalType::Utf8`
+//! 3. All non-null values, also after the sample, are UUIDs in lower case with
+//!    hyphens → `LogicalType::Uuid`
+//! 4. Otherwise → `LogicalType::Utf8`
 //!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!
 //! # Limitations
 //!
 //! * Only flat schemas — no nested types inferred from CSV values.
-//! * All columns are either `Primitive(I64)`, `Primitive(F64)`, or `Utf8`.
+//! * All columns are either `Primitive(I64)`, `Primitive(F64)`, `Uuid` or `Utf8`.
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
 use std::path::Path;
@@ -36,6 +38,7 @@ use crate::{
 
 use super::encodings::default_encodings;
 use super::row_view::{PresenceIndex, RowView};
+use super::text::is_uuid;
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -134,6 +137,8 @@ enum ScalarKind {
     Int,
     /// Some non-null values need `f64` but not wider.
     Float,
+    /// All non-null values are UUIDs.
+    Uuid,
     /// At least one value requires a string representation.
     Utf8,
 }
@@ -155,20 +160,24 @@ impl ColState {
             self.has_null = true;
             return;
         }
-        // Only update the type detector within the sampling window.
-        if !infer_type {
+        // Only update the type detector within the sampling window, except that every
+        // value of a UUID column must be one.
+        if !infer_type && self.kind != ScalarKind::Uuid {
             return;
         }
         let new_kind = if value.parse::<i64>().is_ok() {
             ScalarKind::Int
         } else if value.parse::<f64>().is_ok() {
             ScalarKind::Float
+        } else if is_uuid(value) {
+            ScalarKind::Uuid
         } else {
             ScalarKind::Utf8
         };
         self.kind = match (self.kind, new_kind) {
             (ScalarKind::None, k) => k,
             (ScalarKind::Int, ScalarKind::Int) => ScalarKind::Int,
+            (ScalarKind::Uuid, ScalarKind::Uuid) => ScalarKind::Uuid,
             (ScalarKind::Int, ScalarKind::Float)
             | (ScalarKind::Float, ScalarKind::Int)
             | (ScalarKind::Float, ScalarKind::Float) => ScalarKind::Float,
@@ -184,6 +193,7 @@ impl ColState {
             ScalarKind::Float => LogicalType::Primitive {
                 data_type: DataType::F64,
             },
+            ScalarKind::Uuid => LogicalType::Uuid,
             // All-null or explicitly Utf8.
             ScalarKind::Utf8 | ScalarKind::None => LogicalType::Utf8,
         };
@@ -519,10 +529,12 @@ fn push_simple<'a>(
 /// - **Primitive**: Display representation (e.g. `42`, `3.14`).
 /// - **Utf8**: the string, CSV-quoted if it contains commas, quotes, or newlines.
 /// - **Binary**: lowercase hex encoding.
-/// - **Decimal128**: all the fractional digits of its scale (`12.30`).
+/// - **Decimal128**, **Decimal256**: all the fractional digits of its scale (`12.30`).
 /// - **Date**: `YYYY-MM-DD`.
 /// - **Datetime**: `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the
 ///   column's unit when there are any.
+/// - **Time**, **Duration**: `HH:MM:SS`, with fractional seconds likewise.
+/// - **Uuid**: lowercase with hyphens.
 /// - **Nullable\<T\>**: empty cell when null, T-formatted when present.
 /// - **Struct**: flattened to dotted sub-columns (`addr.street`, `addr.zip`).
 ///   Nested structs concatenate: `user.addr.street` etc. See
@@ -646,7 +658,11 @@ fn format_cell(view: &RowView<'_>, row: usize) -> String {
         LogicalColumn::Decimal128 { .. }
         | LogicalColumn::Date32 { .. }
         | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. } => view.text(row).unwrap_or_default(),
+        | LogicalColumn::Datetime { .. }
+        | LogicalColumn::Time { .. }
+        | LogicalColumn::Duration { .. }
+        | LogicalColumn::Decimal256 { .. }
+        | LogicalColumn::Uuid(_) => view.text(row).unwrap_or_default(),
         // Dictionary{inner}: look up the dictionary entry for this row's index.
         LogicalColumn::Dictionary { indices, .. } => {
             let idx = indices.get(row).copied().unwrap_or(0) as usize;
@@ -673,6 +689,7 @@ fn format_column_data_cell(cd: &ColumnData, row: usize) -> String {
         ColumnData::U16(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::U32(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::U64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
+        ColumnData::F16(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::F32(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::F64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::Bytes(v) => hex_encode(v.as_slice()),
@@ -746,7 +763,11 @@ fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_js
         LogicalColumn::Decimal128 { .. }
         | LogicalColumn::Date32 { .. }
         | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. } => view.text(row).map(Value::String),
+        | LogicalColumn::Datetime { .. }
+        | LogicalColumn::Time { .. }
+        | LogicalColumn::Duration { .. }
+        | LogicalColumn::Decimal256 { .. }
+        | LogicalColumn::Uuid(_) => view.text(row).map(Value::String),
     }
 }
 
@@ -783,6 +804,10 @@ fn column_data_row_to_json(cd: &ColumnData, row: usize) -> serde_json::Value {
             .get(row)
             .map(|x| json_number(*x as i64))
             .unwrap_or(Value::Null),
+        ColumnData::F16(v) => v
+            .get(row)
+            .and_then(|x| serde_json::Number::from_f64(x.to_f64()))
+            .map_or(Value::Null, Value::Number),
         ColumnData::F32(v) => v
             .get(row)
             .map(|x| {

@@ -87,14 +87,31 @@ fn compare(a: &MinMaxValue, b: &MinMaxValue) -> Option<Ordering> {
         (U16(x), U16(y)) => Some(x.cmp(y)),
         (U32(x), U32(y)) => Some(x.cmp(y)),
         (U64(x), U64(y)) => Some(x.cmp(y)),
+        (F16(x), F16(y)) => x.partial_cmp(y),
         (F32(x), F32(y)) => x.partial_cmp(y),
+        (Uuid(x), Uuid(y)) => Some(x.cmp(y)),
+        (Time { value: x, unit: ux }, Time { value: y, unit: uy })
+        | (Duration { value: x, unit: ux }, Duration { value: y, unit: uy })
+            if ux == uy =>
+        {
+            Some(x.cmp(y))
+        }
+        (
+            Decimal256 {
+                value: x,
+                scale: sx,
+                ..
+            },
+            Decimal256 {
+                value: y,
+                scale: sy,
+                ..
+            },
+        ) if sx == sy => Some(x.cmp(y)),
         (F64(x), F64(y)) => x.partial_cmp(y),
         (Utf8(x), Utf8(y)) => Some(x.cmp(y)),
         (Binary(x), Binary(y)) => Some(x.cmp(y)),
-        (
-            Date { value: x, unit: ux },
-            Date { value: y, unit: uy },
-        ) if ux == uy => Some(x.cmp(y)),
+        (Date { value: x, unit: ux }, Date { value: y, unit: uy }) if ux == uy => Some(x.cmp(y)),
         (
             Datetime {
                 value: x,
@@ -163,17 +180,47 @@ mod tests {
         let lo = i32v(10);
         let hi = i32v(20);
         // col > 20 : max(20) not > 20 → prune
-        assert!(!stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Gt, &i32v(20)));
+        assert!(!stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Gt,
+            &i32v(20)
+        ));
         // col > 19 : max(20) > 19 → keep
-        assert!(stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Gt, &i32v(19)));
+        assert!(stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Gt,
+            &i32v(19)
+        ));
         // col >= 21 : max(20) not >= 21 → prune
-        assert!(!stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Ge, &i32v(21)));
+        assert!(!stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Ge,
+            &i32v(21)
+        ));
         // col < 10 : min(10) not < 10 → prune
-        assert!(!stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Lt, &i32v(10)));
+        assert!(!stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Lt,
+            &i32v(10)
+        ));
         // col < 11 : min(10) < 11 → keep
-        assert!(stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Lt, &i32v(11)));
+        assert!(stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Lt,
+            &i32v(11)
+        ));
         // col <= 9 : min(10) not <= 9 → prune
-        assert!(!stripe_matches_range(Some(&lo), Some(&hi), CompareOp::Le, &i32v(9)));
+        assert!(!stripe_matches_range(
+            Some(&lo),
+            Some(&hi),
+            CompareOp::Le,
+            &i32v(9)
+        ));
     }
 
     #[test]

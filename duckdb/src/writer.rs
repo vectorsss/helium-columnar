@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use duckdb::core::{DataChunkHandle, FlatVector, Inserter, ListVector, StructVector};
-use duckdb::ffi::{duckdb_hugeint, duckdb_list_entry};
+use duckdb::ffi::{duckdb_hugeint, duckdb_interval, duckdb_list_entry};
 
 use helium::{ColumnData, LogicalColumn, LogicalType, TimeUnit};
 
@@ -170,6 +170,44 @@ fn write(
         (Type::Decimal128 { precision, .. }, Column::Decimal128 { values }) => {
             write_decimals(target.flat(), *precision, values, rows)
         }
+        (Type::Decimal256 { precision, scale }, Column::Decimal256 { values }) => {
+            if *precision > 38 {
+                return write_bytes(target.flat(), rows, |r| {
+                    Ok(at(values, r)?.to_decimal_string(*scale).into_bytes())
+                });
+            }
+            let values = values
+                .iter()
+                .map(|v| i128::try_from(*v))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|()| format!("read_he: a decimal has more than {precision} digits"))?;
+            write_decimals(target.flat(), *precision, &values, rows)
+        }
+        (Type::Uuid, Column::Uuid(values)) => write_values(target.flat(), rows, |r| {
+            // DuckDB flips the top bit, so that UUIDs sort like signed numbers.
+            Ok(hugeint((*at(values, r)? ^ (1 << 127)) as i128))
+        }),
+        (Type::Time { unit }, Column::Time { values }) => {
+            write_values(target.flat(), rows, |r| match unit {
+                TimeUnit::Nanos => at(values, r).copied(),
+                _ => to_micros(*at(values, r)?, *unit),
+            })
+        }
+        (
+            Type::Duration {
+                unit: TimeUnit::Nanos,
+            },
+            Column::Duration { values },
+        ) => write_values(target.flat(), rows, |r| at(values, r).copied()),
+        (Type::Duration { unit }, Column::Duration { values }) => {
+            write_values(target.flat(), rows, |r| {
+                Ok(duckdb_interval {
+                    months: 0,
+                    days: 0,
+                    micros: to_micros(*at(values, r)?, *unit)?,
+                })
+            })
+        }
         (Type::Date { .. }, Column::Date32 { values }) => {
             write_values(target.flat(), rows, |r| at(values, r).copied())
         }
@@ -305,14 +343,14 @@ fn write_values<T>(
     Ok(())
 }
 
-fn write_bytes<'a>(
+fn write_bytes<B: AsRef<[u8]>>(
     mut vector: FlatVector,
     rows: &[Option<usize>],
-    value: impl Fn(usize) -> Result<&'a [u8], BoxErr>,
+    value: impl Fn(usize) -> Result<B, BoxErr>,
 ) -> Result<(), BoxErr> {
     for (i, row) in rows.iter().enumerate() {
         if let Some(row) = *row {
-            vector.insert(i, value(row)?);
+            vector.insert(i, value(row)?.as_ref());
         }
     }
     set_nulls(&mut vector, rows);
@@ -338,6 +376,7 @@ fn write_primitive(
         ColumnData::U16(v) => write_as_is!(v),
         ColumnData::U32(v) => write_as_is!(v),
         ColumnData::U64(v) => write_as_is!(v),
+        ColumnData::F16(v) => write_values(vector, rows, |r| Ok(at(v, r)?.to_f32())),
         ColumnData::F32(v) => write_as_is!(v),
         ColumnData::F64(v) => write_as_is!(v),
         ColumnData::Bytes(v) => write_bytes(vector, rows, |r| Ok(std::slice::from_ref(at(v, r)?))),
@@ -365,17 +404,18 @@ fn write_decimals(
         0..=4 => write_as!(i16),
         5..=9 => write_as!(i32),
         10..=18 => write_as!(i64),
-        _ => write_values(vector, rows, |r| {
-            let value = *at(values, r)?;
-            Ok(duckdb_hugeint {
-                lower: value as u64,
-                upper: (value >> 64) as i64,
-            })
-        }),
+        _ => write_values(vector, rows, |r| Ok(hugeint(*at(values, r)?))),
     }
 }
 
-/// DuckDB only has microseconds for times with a time zone.
+fn hugeint(value: i128) -> duckdb_hugeint {
+    duckdb_hugeint {
+        lower: value as u64,
+        upper: (value >> 64) as i64,
+    }
+}
+
+/// DuckDB only has microseconds for times with a time zone, times of day and intervals.
 fn to_micros(value: i64, unit: TimeUnit) -> Result<i64, BoxErr> {
     let micros = match unit {
         TimeUnit::Seconds => value.checked_mul(1_000_000),
@@ -383,5 +423,6 @@ fn to_micros(value: i64, unit: TimeUnit) -> Result<i64, BoxErr> {
         TimeUnit::Micros => Some(value),
         TimeUnit::Nanos => Some(value.div_euclid(1_000)),
     };
-    micros.ok_or_else(|| format!("read_he: time {value} is out of range for TIMESTAMPTZ").into())
+    micros
+        .ok_or_else(|| format!("read_he: time {value} has too many microseconds for DuckDB").into())
 }

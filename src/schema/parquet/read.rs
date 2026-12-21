@@ -8,7 +8,9 @@ use parquet::column::reader::{ColumnReader, get_column_reader};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
-use crate::{ColumnData, DataType, HeliumError, LogicalColumn, LogicalType, Result, Schema};
+use crate::{
+    ColumnData, DataType, HeliumError, I256, LogicalColumn, LogicalType, Result, Schema, f16,
+};
 
 use super::{pq_error, schema_from_parquet_schema};
 
@@ -435,6 +437,16 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
         (LogicalType::Primitive { .. }, Values::F64(v)) => {
             LogicalColumn::Primitive(ColumnData::F64(v))
         }
+        (LogicalType::Primitive { .. }, Values::Fixed(v)) => {
+            LogicalColumn::Primitive(ColumnData::F16(fixed(&v, f16::from_le_bytes)?))
+        }
+        (LogicalType::Uuid, Values::Fixed(v)) => {
+            LogicalColumn::Uuid(fixed(&v, u128::from_be_bytes)?)
+        }
+        (LogicalType::Time { .. }, Values::I32(v)) => LogicalColumn::Time {
+            values: v.into_iter().map(i64::from).collect(),
+        },
+        (LogicalType::Time { .. }, Values::I64(values)) => LogicalColumn::Time { values },
         (LogicalType::Date { .. }, Values::I32(values)) => LogicalColumn::Date32 { values },
         (LogicalType::Datetime { .. }, Values::I64(values)) => LogicalColumn::Datetime { values },
         (LogicalType::Decimal128 { .. }, values) => LogicalColumn::Decimal128 {
@@ -443,6 +455,21 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
                 Values::I64(v) => v.into_iter().map(i128::from).collect(),
                 Values::Bytes(v) => v.iter().map(|b| decimal(b.data())).collect::<Result<_>>()?,
                 Values::Fixed(v) => v.iter().map(|b| decimal(b.data())).collect::<Result<_>>()?,
+                _ => return Err(damaged()),
+            },
+        },
+        (LogicalType::Decimal256 { .. }, values) => LogicalColumn::Decimal256 {
+            values: match values {
+                Values::I32(v) => v.into_iter().map(|x| I256::from(i128::from(x))).collect(),
+                Values::I64(v) => v.into_iter().map(|x| I256::from(i128::from(x))).collect(),
+                Values::Bytes(v) => v
+                    .iter()
+                    .map(|b| decimal256(b.data()))
+                    .collect::<Result<_>>()?,
+                Values::Fixed(v) => v
+                    .iter()
+                    .map(|b| decimal256(b.data()))
+                    .collect::<Result<_>>()?,
                 _ => return Err(damaged()),
             },
         },
@@ -476,6 +503,9 @@ fn empty(lt: &LogicalType) -> Result<LogicalColumn> {
         LogicalType::Date { .. } => LogicalColumn::Date32 { values: Vec::new() },
         LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: Vec::new() },
         LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 { values: Vec::new() },
+        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 { values: Vec::new() },
+        LogicalType::Time { .. } => LogicalColumn::Time { values: Vec::new() },
+        LogicalType::Uuid => LogicalColumn::Uuid(Vec::new()),
         LogicalType::Primitive { data_type } => LogicalColumn::Primitive(match data_type {
             DataType::I8 => ColumnData::I8(Vec::new()),
             DataType::I16 => ColumnData::I16(Vec::new()),
@@ -485,6 +515,7 @@ fn empty(lt: &LogicalType) -> Result<LogicalColumn> {
             DataType::U16 => ColumnData::U16(Vec::new()),
             DataType::U32 => ColumnData::U32(Vec::new()),
             DataType::U64 => ColumnData::U64(Vec::new()),
+            DataType::F16 => ColumnData::F16(Vec::new()),
             DataType::F32 => ColumnData::F32(Vec::new()),
             DataType::F64 => ColumnData::F64(Vec::new()),
             DataType::Bytes => return Err(damaged()),
@@ -505,20 +536,23 @@ fn strings(values: Vec<ByteArray>) -> Result<Vec<String>> {
 }
 
 /// The integer of a decimal, from big-endian two's complement.
+fn decimal256(bytes: &[u8]) -> Result<I256> {
+    I256::from_be_slice(bytes)
+        .ok_or_else(|| HeliumError::Format("a decimal has more than 76 digits".into()))
+}
+
 fn decimal(bytes: &[u8]) -> Result<i128> {
-    let fill = if bytes.first().is_some_and(|b| b & 0x80 != 0) {
-        0xff
-    } else {
-        0
-    };
-    let (high, low) = bytes.split_at(bytes.len().saturating_sub(16));
-    let mut out = [fill; 16];
-    out[16 - low.len()..].copy_from_slice(low);
-    let value = i128::from_be_bytes(out);
-    if high.iter().any(|&b| b != fill) || (value < 0) != (fill == 0xff) {
-        return Err(HeliumError::Format(
-            "a decimal has more than 38 digits".into(),
-        ));
-    }
-    Ok(value)
+    i128::try_from(decimal256(bytes)?)
+        .map_err(|()| HeliumError::Format("a decimal has more than 38 digits".into()))
+}
+
+/// Values with a fixed number of bytes each.
+fn fixed<T, const N: usize>(
+    values: &[FixedLenByteArray],
+    from_bytes: impl Fn([u8; N]) -> T,
+) -> Result<Vec<T>> {
+    values
+        .iter()
+        .map(|b| Ok(from_bytes(b.data().try_into().map_err(|_| damaged())?)))
+        .collect()
 }

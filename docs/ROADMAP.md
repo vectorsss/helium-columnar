@@ -137,9 +137,9 @@ Remaining:
 
 ## Type system
 
-- **`f16` (half-precision float).** `pco` supports it and it is common in ML /
-  sensor data, but Helium has no `F16` logical/physical type yet. Adding the
-  type (plus `gorilla` / `pcodec` support) is a self-contained extension.
+- `f16`, `Decimal256`, `Time`, `Duration` and `Uuid` are supported since the release after v0.2.0.
+- **`bf16`.** Only model weights use it, and Arrow, Parquet, NumPy and DuckDB have
+  no type for it. Store its 16 bits as `u16` until there is a need.
 - Decimal128 / Date / Datetime semantic types already ship in v0.1.0.
 
 ## Storage backends

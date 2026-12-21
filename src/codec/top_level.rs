@@ -22,6 +22,7 @@ use super::header::{Hec0Header, read_header, write_header};
 /// | I32 / I64     | delta → leb128 → zstd |
 /// | U8 / U16      | leb128 → zstd         |
 /// | U32 / U64     | delta → leb128 → zstd |
+/// | F16           | pcodec                |
 /// | F32 / F64     | gorilla → zstd        |
 /// | Bytes         | zstd                  |
 ///

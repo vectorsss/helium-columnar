@@ -157,8 +157,8 @@ vocabulary:
 - **Dictionary encoding** — `Dictionary { inner }`: low-cardinality values
   held once in a dictionary column of `inner` type plus a `U32` index per
   row. `inner` can be any type (mirrors Arrow's `DictionaryArray<value>`).
-- **Semantic** — `Decimal128`, `Date` (days / millis), `Datetime`
-  (unit + optional timezone).
+- **Semantic** — `Decimal128`, `Decimal256`, `Date` (days / millis), `Datetime`
+  (unit + optional timezone), `Time` (of day), `Duration`, `Uuid`.
 
 The schema vocabulary is fully recursive — nullability, lists, and dictionaries
 are expressed through `Nullable`, `List`, and `Dictionary` rather than dedicated
@@ -325,7 +325,7 @@ registers every coder in this crate:
 ```
 delta        leb128        rle          deltamin     bitpack_fixed {width: u32}
 bitpack_auto zstd {level}  lz4          pcodec {level}
-gorilla      elias_fano    delta_of_delta  decimal_float
+gorilla      elias_fano    delta_of_delta  decimal_float  uuid
 ```
 
 Factories auto-specialize from the column's physical type — writing
@@ -529,17 +529,19 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `bitpack_auto` | block | integer | `Bytes` | — | scans for max, derives width, prepends it |
 | `zstd` | block | `Bytes` | `Bytes` | `level: i32` (default 3) | general-purpose compressor |
 | `lz4` | block | `Bytes` | `Bytes` | — | faster than zstd, lower ratio |
-| `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
+| `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f16` / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
 | `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
 | `elias_fano` | block | `U32 / U64` | `Bytes` | — | strictly-increasing sequences only |
+| `uuid` | block | `Bytes`, 16 per UUID | `Bytes` | — | the upper and lower halves with `pcodec`, or each UUID once and an index per row, whichever is smaller. The default for UUIDs |
 
 ### Choosing a coder — rules of thumb
 
 - **Timestamps, monotone IDs**: `delta → leb128 → zstd` or `delta → pcodec`.
 - **Uniformly sampled timestamps**: `delta_of_delta → leb128 → zstd` — collapses to almost nothing.
 - **Measurements with tight range around non-zero center**: `deltamin → bitpack_auto → zstd`.
-- **Floats**: `decimal_float`. Averages and other repeating values with many digits: dict-encode.
+- **UUIDs**: `uuid`. When the same sequence of UUIDs repeats: `zstd`.
+- **Floats**: `decimal_float` (`pcodec` for `f16`). Averages and other repeating values with many digits: dict-encode.
 - **Low-cardinality strings/enums**: dict-encode (`LogicalType::Dictionary { inner: Utf8 }`) then `bitpack_auto → zstd` on the indices.
 - **Low-cardinality integers**: `rle → leb128 → zstd` or `bitpack_auto → zstd`.
 - **Inverted-index postings (sorted unique)**: `elias_fano`.
@@ -564,7 +566,10 @@ writer needs exactly one pipeline per physical column, in the listed order.
 | `Dictionary { inner }` | `inner`'s leaves (the dictionary), then `indices: U32` |
 | `Bool` | `values: U8` (1 = true) |
 | `Decimal128` | `high: I64`, `low: I64` |
+| `Decimal256` | `high: I64`, `mid_high: I64`, `mid_low: I64`, `low: I64` |
 | `Date { unit }` / `Datetime { unit, tz }` | `values: I32` (date days) or `I64` |
+| `Time { unit }` / `Duration { unit }` | `values: I64` |
+| `Uuid` | `uuid: Bytes`, 16 per row |
 
 The corresponding `LogicalColumn` variant for the common cases:
 

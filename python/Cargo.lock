@@ -457,6 +457,7 @@ dependencies = [
  "blake3",
  "crc32c",
  "foldhash",
+ "half",
  "lz4_flex",
  "pco",
  "serde",
@@ -729,6 +730,7 @@ version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7cfbf3f0feededcaa4d289fe3079b03659e85c5b5a177f4ba6fb01ab4fb3e39"
 dependencies = [
+ "half",
  "libc",
  "ndarray",
  "num-complex",

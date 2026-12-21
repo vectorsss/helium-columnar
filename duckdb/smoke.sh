@@ -299,11 +299,26 @@ UNION ALL SELECT 'ts_ms', count(*) FROM t WHERE epoch_ms(ts_ms::TIMESTAMP) IS DI
     CASE WHEN id % 5 <> 0 THEN id END
 UNION ALL SELECT 'tz_s', count(*) FROM t WHERE epoch_us(tz_s) <> id * 1000000
 UNION ALL SELECT 'tz_ms', count(*) FROM t WHERE epoch_us(tz_ms) <> id * 1000
-UNION ALL SELECT 'tz_ns', count(*) FROM t WHERE epoch_us(tz_ns) <> id;
+UNION ALL SELECT 'tz_ns', count(*) FROM t WHERE epoch_us(tz_ns) <> id
+UNION ALL SELECT 'f16', count(*) FROM t WHERE f16 IS DISTINCT FROM (id % 100) / 4
+UNION ALL SELECT 'wide38', count(*) FROM t WHERE wide38 * 100 IS DISTINCT FROM 1000 - id
+UNION ALL SELECT 'wide76', count(*) FROM t WHERE wide76 IS DISTINCT FROM
+    (1000 - id) || '.' || repeat('0', 30)
+UNION ALL SELECT 'uuid', count(*) FROM t WHERE uuid::VARCHAR IS DISTINCT FROM
+    CASE WHEN id % 5 <> 0 THEN printf('%x0000000-0000-0000-0000-%012x', id % 16, id) END
+UNION ALL SELECT 'uuid order', count(*) FROM t WHERE (uuid < '80000000-0000-0000-0000-000000000000')
+    IS DISTINCT FROM CASE WHEN id % 5 <> 0 THEN id % 16 < 8 END
+UNION ALL SELECT 'time_s', count(*) FROM t WHERE time_s IS DISTINCT FROM
+    TIME '00:00:00' + to_seconds(id)
+UNION ALL SELECT 'time_ns', count(*) FROM t WHERE time_ns::VARCHAR IS DISTINCT FROM
+    CASE WHEN id = 0 THEN '00:00:00' ELSE rtrim(printf('00:00:00.%09d', id), '0') END
+UNION ALL SELECT 'dur_ms', count(*) FROM t WHERE dur_ms IS DISTINCT FROM
+    to_milliseconds(1000 - id)
+UNION ALL SELECT 'dur_ns', count(*) FROM t WHERE dur_ns IS DISTINCT FROM id;
 SQL
 )" || true
-if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 15 ]; then
-    echo "    [PASS] all values are right in 10000 rows of 14 columns"
+if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 24 ]; then
+    echo "    [PASS] all values are right in 10000 rows of 22 columns"
 else
     echo "    [FAIL] number of wrong rows per column: ${T_OUT}"
     exit 1

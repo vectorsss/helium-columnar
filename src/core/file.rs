@@ -1953,6 +1953,46 @@ fn concat_logical_columns(pieces: Vec<LogicalColumn>, lt: &LogicalType) -> Resul
             }
             Ok(LC::Datetime { values: all })
         }
+        LogicalType::Time { .. } => {
+            let mut all: Vec<i64> = Vec::new();
+            for p in pieces {
+                let LC::Time { values } = p else {
+                    return Err(schema_err("concat: expected Time pieces"));
+                };
+                all.extend(values);
+            }
+            Ok(LC::Time { values: all })
+        }
+        LogicalType::Duration { .. } => {
+            let mut all: Vec<i64> = Vec::new();
+            for p in pieces {
+                let LC::Duration { values } = p else {
+                    return Err(schema_err("concat: expected Duration pieces"));
+                };
+                all.extend(values);
+            }
+            Ok(LC::Duration { values: all })
+        }
+        LogicalType::Decimal256 { .. } => {
+            let mut all = Vec::new();
+            for p in pieces {
+                let LC::Decimal256 { values } = p else {
+                    return Err(schema_err("concat: expected Decimal256 pieces"));
+                };
+                all.extend(values);
+            }
+            Ok(LC::Decimal256 { values: all })
+        }
+        LogicalType::Uuid => {
+            let mut all = Vec::new();
+            for p in pieces {
+                let LC::Uuid(values) = p else {
+                    return Err(schema_err("concat: expected Uuid pieces"));
+                };
+                all.extend(values);
+            }
+            Ok(LC::Uuid(all))
+        }
     }
 }
 
@@ -2003,6 +2043,10 @@ fn concat_column_data(a: ColumnData, b: ColumnData) -> Result<ColumnData> {
         (ColumnData::U64(mut x), ColumnData::U64(y)) => {
             x.extend(y);
             ColumnData::U64(x)
+        }
+        (ColumnData::F16(mut x), ColumnData::F16(y)) => {
+            x.extend(y);
+            ColumnData::F16(x)
         }
         (ColumnData::F32(mut x), ColumnData::F32(y)) => {
             x.extend(y);
