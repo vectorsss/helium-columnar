@@ -489,7 +489,7 @@ impl<'a> LeafSelection<'a> {
             .map(|stripe_leaves| {
                 stripe_leaves
                     .get(data_idx)
-                    .and_then(|leaf| leaf.min.clone())
+                    .and_then(|leaf| leaf.lower_bound().cloned())
             })
             .collect();
         self.build_array_for_type(&mins)
@@ -504,7 +504,7 @@ impl<'a> LeafSelection<'a> {
             .map(|stripe_leaves| {
                 stripe_leaves
                     .get(data_idx)
-                    .and_then(|leaf| leaf.max.clone())
+                    .and_then(|leaf| leaf.upper_bound().cloned())
             })
             .collect();
         self.build_array_for_type(&maxes)
@@ -609,45 +609,29 @@ impl PruningStatistics for HeliumPruningStatistics {
         // leaf index used for min/max in `LeafSelection`).
         let (data_leaf_idx, _) = LeafSelection::new(lt, &Vec::new(), 0).leaf_indices()?;
 
-        // Convert the incoming `ScalarValue`s to `MinMaxValue`s (for DistinctSet
-        // lookup) and to raw byte sequences (for Bloom lookup).
-        // We build both representations up front once.
-        let mmvs: Vec<MinMaxValue> = values.iter().filter_map(scalar_to_min_max_value).collect();
+        // `MinMaxValue`s for the DistinctSet lookup, raw bytes for the Bloom
+        // lookup. A value the filters cannot represent might be in any stripe,
+        // so one of them makes the whole question unanswerable.
+        let mmvs: Vec<MinMaxValue> = values
+            .iter()
+            .map(scalar_to_min_max_value)
+            .collect::<Option<_>>()?;
         let byte_keys: Vec<Vec<u8>> = mmvs
             .iter()
             .map(crate::min_max_value_to_hash_bytes)
             .collect();
 
-        // If we can't convert any value to MinMaxValue, fall back to None
-        // (DataFusion will keep all stripes conservatively).
-        if mmvs.is_empty() && !values.is_empty() {
-            return None;
-        }
-
-        // Check whether at least one stripe has a filter for this leaf.
-        let any_filter = per_stripe_filters.iter().any(|stripe_leaves| {
-            stripe_leaves
-                .get(data_leaf_idx)
-                .and_then(|f| f.as_ref())
-                .is_some()
-        });
-        if !any_filter {
-            // No filter available for any stripe — return None so DataFusion
-            // treats this path as "stat unavailable" and keeps all stripes.
-            return None;
-        }
-
-        let mut result = Vec::with_capacity(self.stripe_count);
-        for stripe_leaves in per_stripe_filters {
-            let filter = stripe_leaves.get(data_leaf_idx).and_then(|f| f.as_ref());
-            let might_contain = match filter {
-                // No filter for this stripe — conservative: keep it.
-                None => true,
-                Some(f) => filter_might_contain_any(f, &mmvs, &byte_keys),
-            };
-            result.push(might_contain);
-        }
-
+        // `false` means the stripe holds none of `values`. A possible match is
+        // reported as null, never as `true`: `true` would claim the stripe holds
+        // nothing *but* `values`, and DataFusion would then skip it for
+        // `<>` and `NOT IN`.
+        let result: Vec<Option<bool>> = per_stripe_filters
+            .iter()
+            .map(|stripe_leaves| {
+                let filter = stripe_leaves.get(data_leaf_idx)?.as_ref()?;
+                (!filter_might_contain_any(filter, &mmvs, &byte_keys)).then_some(false)
+            })
+            .collect();
         Some(BooleanArray::from(result))
     }
 }

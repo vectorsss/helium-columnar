@@ -119,6 +119,20 @@ pub enum MinMaxValue {
     },
 }
 
+impl MinMaxValue {
+    /// Whether this may be a shortened prefix of the original value.
+    ///
+    /// Truncation backs up to a UTF-8 boundary, so a cut string is at most
+    /// three bytes shorter than the limit.
+    fn may_be_truncated(&self) -> bool {
+        match self {
+            Self::Utf8(s) => s.len() + 3 >= STATS_TRUNCATE_BYTES,
+            Self::Binary(b64) => b64.len() >= STATS_TRUNCATE_BYTES.div_ceil(3) * 4,
+            _ => false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PhysicalColumnStats
 // ---------------------------------------------------------------------------
@@ -128,17 +142,65 @@ pub enum MinMaxValue {
 /// These are read directly from the footer metadata — no column data I/O is
 /// performed. All fields are `None` for files written before stats were added,
 /// or for columns where stats were disabled at write time.
+///
+/// `min` and `max` describe the data for display. They are not always bounds:
+/// NaN and infinities are left out of them, and long strings are truncated. Use
+/// [`lower_bound`](Self::lower_bound) and [`upper_bound`](Self::upper_bound) to
+/// decide whether a stripe can be skipped.
 #[derive(Debug, Clone)]
 pub struct PhysicalColumnStats {
-    /// Minimum value across non-null rows. `None` if empty, all-null, or
-    /// all-NaN (for floats).
+    /// Minimum finite value across non-null rows. `None` if there is none.
     pub min: Option<MinMaxValue>,
-    /// Maximum value across non-null rows. `None` if empty, all-null, or
-    /// all-NaN (for floats).
+    /// Maximum finite value across non-null rows. `None` if there is none.
     pub max: Option<MinMaxValue>,
     /// Number of null rows for this physical column. For non-nullable types
     /// this is always `Some(0)`. `None` if stats were not computed.
     pub null_count: Option<u64>,
+    /// For float columns, whether any row is NaN or infinite. `None` for other
+    /// types, and for files written before this was recorded.
+    pub has_non_finite: Option<bool>,
+}
+
+impl PhysicalColumnStats {
+    /// A value no non-null row sorts before, or `None` if none is known.
+    pub fn lower_bound(&self) -> Option<&MinMaxValue> {
+        self.min.as_ref().filter(|v| self.covers_all_rows(v))
+    }
+
+    /// A value no non-null row sorts after, or `None` if none is known.
+    pub fn upper_bound(&self) -> Option<&MinMaxValue> {
+        // A truncated string is a prefix, so it sorts before the original.
+        self.max
+            .as_ref()
+            .filter(|v| self.covers_all_rows(v) && !v.may_be_truncated())
+    }
+
+    /// The smallest value present, or `None` if it is not known exactly.
+    pub fn exact_min(&self) -> Option<&MinMaxValue> {
+        self.lower_bound().filter(|v| !v.may_be_truncated())
+    }
+
+    /// The largest value present, or `None` if it is not known exactly.
+    pub fn exact_max(&self) -> Option<&MinMaxValue> {
+        self.upper_bound()
+    }
+
+    fn covers_all_rows(&self, v: &MinMaxValue) -> bool {
+        match v {
+            MinMaxValue::F32(_) | MinMaxValue::F64(_) => self.has_non_finite == Some(false),
+            _ => true,
+        }
+    }
+}
+
+/// Whether a physical leaf holds NaN or infinities, which min/max leave out.
+/// `None` for leaves that are not floats.
+pub(super) fn leaf_has_non_finite(part: &ColumnData) -> Option<bool> {
+    match part {
+        ColumnData::F32(v) => Some(v.iter().any(|x| !x.is_finite())),
+        ColumnData::F64(v) => Some(v.iter().any(|x| !x.is_finite())),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -793,8 +855,8 @@ pub(super) fn compute_filters_for_logical_column(
 
 /// Compute (min, max) from a [`ColumnData`].
 ///
-/// For float types, NaN values are excluded. Returns `(None, None)` if the
-/// slice is empty or all values are NaN.
+/// For float types, NaN and infinities are excluded. Returns `(None, None)` if
+/// no value remains.
 fn compute_min_max(part: &ColumnData) -> (Option<MinMaxValue>, Option<MinMaxValue>) {
     // Integer variants are all `min()`/`max()` over `Ord`, re-wrapped in the
     // matching `MinMaxValue` variant. `$variant` names both the `ColumnData`
@@ -816,30 +878,24 @@ fn compute_min_max(part: &ColumnData) -> (Option<MinMaxValue>, Option<MinMaxValu
     int_min_max!(I8, I16, I32, I64, U8, U16, U32, U64);
     match part {
         ColumnData::F32(v) => {
-            // Filter out NaN and non-finite values: JSON cannot represent
-            // infinity, so serde_json would serialize them as null which
-            // breaks footer deserialization.
-            let mut finite = v.iter().copied().filter(|x| x.is_finite());
-            let Some(first) = finite.next() else {
-                return (None, None);
-            };
-            let (min, max) = finite.fold((first, first), |(lo, hi), x| {
-                (if x < lo { x } else { lo }, if x > hi { x } else { hi })
-            });
-            (Some(MinMaxValue::F32(min)), Some(MinMaxValue::F32(max)))
+            // JSON cannot represent NaN or infinity, so they are left out here
+            // and reported by `leaf_has_non_finite` instead. `total_cmp` orders
+            // -0.0 before 0.0, as Arrow's comparison kernels do.
+            let finite = || v.iter().copied().filter(|x| x.is_finite());
+            (
+                finite().min_by(f32::total_cmp).map(MinMaxValue::F32),
+                finite().max_by(f32::total_cmp).map(MinMaxValue::F32),
+            )
         }
         ColumnData::F64(v) => {
-            // Filter out NaN and non-finite values: JSON cannot represent
-            // infinity, so serde_json would serialize them as null which
-            // breaks footer deserialization.
-            let mut finite = v.iter().copied().filter(|x| x.is_finite());
-            let Some(first) = finite.next() else {
-                return (None, None);
-            };
-            let (min, max) = finite.fold((first, first), |(lo, hi), x| {
-                (if x < lo { x } else { lo }, if x > hi { x } else { hi })
-            });
-            (Some(MinMaxValue::F64(min)), Some(MinMaxValue::F64(max)))
+            // JSON cannot represent NaN or infinity, so they are left out here
+            // and reported by `leaf_has_non_finite` instead. `total_cmp` orders
+            // -0.0 before 0.0, as Arrow's comparison kernels do.
+            let finite = || v.iter().copied().filter(|x| x.is_finite());
+            (
+                finite().min_by(f64::total_cmp).map(MinMaxValue::F64),
+                finite().max_by(f64::total_cmp).map(MinMaxValue::F64),
+            )
         }
         // Integer variants returned early above; only `Bytes` remains here and
         // carries no orderable min/max.

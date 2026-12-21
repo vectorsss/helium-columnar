@@ -64,7 +64,7 @@ use super::coder::{ColumnData, DataType};
 use super::error::{HeliumError, Result};
 use super::footer_stats::{
     ContainmentFilter, LeafStats, MinMaxValue, PhysicalColumnStats,
-    compute_filters_for_logical_column, compute_stats_for_logical_column,
+    compute_filters_for_logical_column, compute_stats_for_logical_column, leaf_has_non_finite,
 };
 use super::pipeline::Pipeline;
 use super::registry::CoderRegistry;
@@ -171,6 +171,10 @@ struct PhysicalLocation {
     /// were disabled. Zero for non-nullable columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     null_count: Option<u64>,
+    /// Whether a float leaf holds NaN or infinities, which `min`/`max` leave
+    /// out. `None` for other types, or if stats were disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_non_finite: Option<bool>,
     /// Per-column containment filter for equality pushdown. `None` when
     /// filters were disabled, the column type is unsupported (nested /
     /// Decimal128), or the column was empty.
@@ -491,6 +495,11 @@ impl<W: Write + Seek> HeliumWriter<W> {
 
         let mut phys_locs = Vec::with_capacity(pipes.len());
         for (leaf_idx, (part, pipe)) in physical_parts.into_iter().zip(pipes.iter()).enumerate() {
+            let has_non_finite = if self.stats_enabled {
+                leaf_has_non_finite(&part)
+            } else {
+                None
+            };
             let encoded = pipe.encode(part).map_err(|e| HeliumError::Schema {
                 column: name.into(),
                 reason: e.to_string(),
@@ -518,6 +527,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
                 min,
                 max,
                 null_count,
+                has_non_finite,
                 filter,
             });
         }
@@ -928,6 +938,7 @@ impl<R: Read + Seek> HeliumReader<R> {
                     min: loc.min.clone(),
                     max: loc.max.clone(),
                     null_count: loc.null_count,
+                    has_non_finite: loc.has_non_finite,
                 })
                 .collect(),
         )
@@ -1200,6 +1211,7 @@ impl<R: Read + Seek> HeliumReader<R> {
                         min: p.min.clone(),
                         max: p.max.clone(),
                         null_count: p.null_count,
+                        has_non_finite: p.has_non_finite,
                         filter: p.filter.clone(),
                     });
                 }

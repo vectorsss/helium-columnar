@@ -756,3 +756,135 @@ fn filter_t11_filter_might_contain_mmv() {
         &MinMaxValue::Utf8("zzz_not_inserted_zzz".to_string()),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 12 — Inequality must not prune stripes that hold other values
+// ---------------------------------------------------------------------------
+
+/// `WHERE val <> 'b'` and `NOT IN`: a stripe that contains the excluded value
+/// next to others still has matching rows.
+#[test]
+fn filter_t12_inequality_keeps_matching_rows() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    write_utf8_stripes(
+        tmp.path(),
+        &[vec!["a", "b"], vec!["c", "d"], vec!["b", "e"]],
+    );
+
+    let batches = tokio_run!(run_sql(tmp.path(), "SELECT val FROM t WHERE val <> 'b'"));
+    let mut vals = collect_str(&batches);
+    vals.sort();
+    assert_eq!(vals, vec!["a", "c", "d", "e"]);
+
+    let batches = tokio_run!(run_sql(
+        tmp.path(),
+        "SELECT val FROM t WHERE val NOT IN ('b', 'c')"
+    ));
+    let mut vals = collect_str(&batches);
+    vals.sort();
+    assert_eq!(vals, vec!["a", "d", "e"]);
+}
+
+// ---------------------------------------------------------------------------
+// Test 13 — IN list with a value the filters do not track
+// ---------------------------------------------------------------------------
+
+/// Infinity is not recorded in the filters, so a list that contains it cannot
+/// be answered from them.
+#[test]
+fn filter_t13_in_list_with_untracked_value() {
+    let schema = Schema::new(vec![ColumnSpec::new(
+        "x",
+        LogicalType::Primitive {
+            data_type: DataType::F64,
+        },
+        vec![vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]],
+    )]);
+    let registry = CoderRegistry::default();
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let file = std::fs::File::create(tmp.path()).expect("create");
+    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    for (i, vals) in [vec![1.0, 2.0], vec![3.0, f64::INFINITY], vec![4.0, 5.0]]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            w.finish_stripe().expect("finish_stripe");
+        }
+        w.write_column("x", LogicalColumn::Primitive(ColumnData::F64(vals)))
+            .expect("write");
+    }
+    w.finish().expect("finish");
+
+    let batches = tokio_run!(run_sql(
+        tmp.path(),
+        "SELECT x FROM t WHERE x IN (1.0, CAST('Infinity' AS DOUBLE))"
+    ));
+    assert_eq!(total_rows(&batches), 2, "rows 1.0 and Infinity");
+}
+
+// ---------------------------------------------------------------------------
+// Test 14 — Values the min/max statistics cannot represent exactly
+// ---------------------------------------------------------------------------
+
+fn write_f64_stripes(path: &Path, stripes: &[Vec<f64>]) {
+    let schema = Schema::new(vec![ColumnSpec::new(
+        "x",
+        LogicalType::Primitive {
+            data_type: DataType::F64,
+        },
+        vec![vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]],
+    )]);
+    let registry = CoderRegistry::default();
+    let file = std::fs::File::create(path).expect("create");
+    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    for (i, vals) in stripes.iter().enumerate() {
+        if i > 0 {
+            w.finish_stripe().expect("finish_stripe");
+        }
+        w.write_column("x", LogicalColumn::Primitive(ColumnData::F64(vals.clone())))
+            .expect("write");
+    }
+    w.finish().expect("finish");
+}
+
+/// Infinity lies outside the finite min/max of its stripe.
+#[test]
+fn filter_t14_range_keeps_infinity() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    write_f64_stripes(
+        tmp.path(),
+        &[
+            vec![1.0, 2.0],
+            vec![3.0, f64::INFINITY],
+            vec![f64::NEG_INFINITY, 4.0],
+        ],
+    );
+    let batches = tokio_run!(run_sql(tmp.path(), "SELECT x FROM t WHERE x > 100.0"));
+    assert_eq!(total_rows(&batches), 1, "x > 100 matches Infinity");
+    let batches = tokio_run!(run_sql(tmp.path(), "SELECT x FROM t WHERE x < -100.0"));
+    assert_eq!(total_rows(&batches), 1, "x < -100 matches -Infinity");
+    let batches = tokio_run!(run_sql(tmp.path(), "SELECT max(x) FROM t"));
+    let max = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Float64Array>()
+        .expect("Float64Array")
+        .value(0);
+    assert_eq!(max, f64::INFINITY);
+}
+
+/// A string longer than the stored statistic sorts after its truncated max.
+#[test]
+fn filter_t14_long_strings_are_not_pruned() {
+    let long = "z".repeat(300);
+    let tmp = NamedTempFile::new().expect("tempfile");
+    write_utf8_stripes(tmp.path(), &[vec!["a", "b"], vec!["c", &long]]);
+
+    let sql = format!("SELECT val FROM t WHERE val = '{long}'");
+    let batches = tokio_run!(run_sql(tmp.path(), &sql));
+    assert_eq!(collect_str(&batches), vec![long.clone()]);
+
+    let batches = tokio_run!(run_sql(tmp.path(), "SELECT max(val) FROM t"));
+    assert_eq!(collect_str(&batches), vec![long.clone()]);
+}

@@ -521,7 +521,7 @@ fn build_column_statistics(
         };
 
         // Min value for this stripe.
-        match &data_leaf.min {
+        match data_leaf.exact_min() {
             None => return ColumnStatistics::new_unknown(),
             Some(mmv) => {
                 let sv = match min_max_to_scalar_typed(mmv, logical_type, data_leaf_idx) {
@@ -536,7 +536,7 @@ fn build_column_statistics(
         }
 
         // Max value for this stripe.
-        match &data_leaf.max {
+        match data_leaf.exact_max() {
             None => return ColumnStatistics::new_unknown(),
             Some(mmv) => {
                 let sv = match min_max_to_scalar_typed(mmv, logical_type, data_leaf_idx) {

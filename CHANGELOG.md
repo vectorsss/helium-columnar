@@ -8,6 +8,13 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- SQL queries could silently miss rows because whole stripes were skipped when
+  they should not have been. Affected were `<>` and `NOT IN` on any column with
+  an equality filter; `IN` lists containing NaN, infinity or NULL; range filters
+  and `min`/`max` on float columns containing NaN or infinity; and string columns
+  with values of 253 bytes or more. Existing files do not record whether a float
+  column holds NaN or infinity, so range filters on their float columns now read
+  every stripe; rewrite the file to get skipping back.
 - SQL scans no longer re-parse the file footer for every stripe, which made
   them quadratic in the stripe count. A filter query over 100 stripes × 105
   columns drops from ~7 s to 0.4 s.
@@ -21,6 +28,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- `PhysicalColumnStats::lower_bound`, `upper_bound`, `exact_min` and `exact_max`
+  return a statistic only when it really bounds the data; `min` and `max` leave
+  out NaN and infinity and shorten long strings. `has_non_finite` reports the
+  former.
 - `FileMetadata`, `HeliumReader::metadata` and `HeliumReader::from_metadata`:
   open several readers over one file while parsing its header and footer once.
 
