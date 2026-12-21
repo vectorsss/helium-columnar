@@ -54,10 +54,12 @@
 //!   group as a `Struct`.
 //! * Recursive / self-referential Parquet schemas are not supported.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::{
-    ColumnSpec, DataType, DateUnit, FieldSpec, HeliumError, LogicalType, Result, Schema, TimeUnit,
+    ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumError, LogicalColumn, LogicalType,
+    Result, Schema, TimeUnit,
 };
 use parquet::basic::{ConvertedType, LogicalType as PqLogical, Repetition, Type as PqPhysical};
 use parquet::schema::types::Type as PqType;
@@ -514,8 +516,9 @@ fn translate_plain_group(group: &PqType, depth: usize) -> Result<LogicalType> {
 
 /// Write a Helium schema + columns to a Parquet file.
 ///
-/// Only flat schemas are supported: `Primitive`, `Utf8`, `Binary`, and their
-/// `Nullable<>` wrappers. Nested types (Struct, List, Map, Union) return
+/// Only flat schemas are supported: `Primitive`, `Utf8`, `Binary`, dictionaries of
+/// these, and their `Nullable<>` wrappers. Dictionaries are written as plain columns,
+/// for which Parquet builds its own dictionaries. Nested types (Struct, List, Map, Union) return
 /// [`HeliumError::Schema`] with a message noting the limitation.
 ///
 /// # Parquet file structure
@@ -541,7 +544,12 @@ pub fn write_parquet<W: std::io::Write + Send>(
     let pq_fields: Vec<Arc<PqType>> = schema
         .columns
         .iter()
-        .map(|spec| helium_logical_type_to_parquet_field(&spec.name, &spec.logical_type))
+        .map(|spec| {
+            helium_logical_type_to_parquet_field(
+                &spec.name,
+                &without_dictionary(&spec.logical_type),
+            )
+        })
         .collect::<Result<_>>()?;
 
     let root = PqType::group_type_builder("schema")
@@ -586,7 +594,12 @@ pub fn write_parquet<W: std::io::Write + Send>(
             .map_err(|e| HeliumError::Format(format!("Parquet column writer error: {e}")))?
             .ok_or_else(|| HeliumError::Format("fewer Parquet columns than schema".into()))?;
 
-        write_parquet_column(&mut col_writer, &spec.logical_type, lc, &spec.name)?;
+        write_parquet_column(
+            &mut col_writer,
+            &without_dictionary(&spec.logical_type),
+            decode_dictionary(lc)?.as_ref(),
+            &spec.name,
+        )?;
 
         col_writer
             .close()
@@ -600,6 +613,63 @@ pub fn write_parquet<W: std::io::Write + Send>(
         .close()
         .map_err(|e| HeliumError::Format(format!("Parquet file close error: {e}")))?;
     Ok(())
+}
+
+/// `lt` without a dictionary around its values.
+fn without_dictionary(lt: &LogicalType) -> LogicalType {
+    match lt {
+        LogicalType::Dictionary { inner } => without_dictionary(inner),
+        LogicalType::Nullable { inner } => LogicalType::Nullable {
+            inner: Box::new(without_dictionary(inner)),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `lc` with one value per row in place of a dictionary.
+fn decode_dictionary(lc: &LogicalColumn) -> Result<Cow<'_, LogicalColumn>> {
+    fn take<T: Clone>(values: &[T], indices: &[u32]) -> Result<Vec<T>> {
+        indices
+            .iter()
+            .map(|&i| values.get(i as usize).cloned())
+            .collect::<Option<_>>()
+            .ok_or_else(|| HeliumError::Format("dictionary index out of range".into()))
+    }
+    let (dictionary, indices) = match lc {
+        LogicalColumn::Dictionary {
+            dictionary,
+            indices,
+        } => (dictionary.as_ref(), indices),
+        LogicalColumn::Nullable { present, value } => {
+            return Ok(match decode_dictionary(value)? {
+                Cow::Borrowed(_) => Cow::Borrowed(lc),
+                Cow::Owned(value) => Cow::Owned(LogicalColumn::Nullable {
+                    present: present.clone(),
+                    value: Box::new(value),
+                }),
+            });
+        }
+        _ => return Ok(Cow::Borrowed(lc)),
+    };
+    macro_rules! take_numbers {
+        ($numbers:expr, $($variant:ident),+) => {
+            match $numbers {
+                $(ColumnData::$variant(v) => ColumnData::$variant(take(v, indices)?),)+
+                ColumnData::Bytes(_) => {
+                    return Err(HeliumError::Format("dictionary of raw bytes".into()));
+                }
+            }
+        };
+    }
+    Ok(Cow::Owned(match dictionary {
+        LogicalColumn::Primitive(numbers) => LogicalColumn::Primitive(take_numbers!(
+            numbers, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64
+        )),
+        LogicalColumn::Utf8(strings) => LogicalColumn::Utf8(take(strings, indices)?),
+        LogicalColumn::Binary(blobs) => LogicalColumn::Binary(take(blobs, indices)?),
+        // The caller reports the type as unsupported.
+        _ => return Ok(Cow::Borrowed(lc)),
+    }))
 }
 
 /// Write one Helium logical column to a Parquet `SerializedColumnWriter`.

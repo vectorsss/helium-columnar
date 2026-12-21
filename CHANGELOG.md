@@ -38,6 +38,8 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - pyhelium `write_table` failed with its default settings when the optimizer chose
   a dictionary for a column. `read_table` now returns such columns with the type
   they were written with.
+- Files with dictionary columns, which the optimizer creates, could not be exported
+  to Avro or Parquet, and `convert --schema` could not fill such columns from Avro.
 - Schema inference for JSON reads all records instead of the first 1,000. A null, a
   new field or a different number type further down made loading fail.
 - `write_avro_data` now reports a missing first column instead of writing an

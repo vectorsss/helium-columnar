@@ -1316,48 +1316,15 @@ fn avro_values_to_logical_column(
         // Dictionary{inner} — recursive dictionary encoding
         // ----------------------------------------------------------------
         LogicalType::Dictionary { inner } => {
-            // Read all logical values into the inner type, then
-            // dictionary-encode them to produce the cardinality + indices.
-            let all_lc = avro_values_to_logical_column(values, inner)?;
-            // Use the UTF-8 fast path when inner is Utf8; otherwise materialize
-            // via decompose/compose to build a general dictionary.
-            match all_lc {
-                LogicalColumn::Utf8(strings) => {
-                    // dict_encode_utf8 now returns Dictionary{Utf8} directly.
-                    Ok(LogicalColumn::dict_encode_utf8(strings))
-                }
-                other => {
-                    // For primitive and other inner types, we collect rows and
-                    // build a compact dictionary by walking the materialized column.
-                    // Degenerate but correct: each distinct position gets its own slot.
-                    let row_count = other.row_count();
-                    let mut dict_rows: Vec<LogicalColumn> = Vec::new();
-                    // We just pass all rows as the dictionary (no dedup) for the
-                    // general case when called from Avro data path, since Avro
-                    // enum/dict types always use Utf8 in practice.  For completeness,
-                    // build a simple per-row identity mapping.
-                    let indices: Vec<u32> = (0..row_count as u32).collect();
-                    for i in 0..row_count {
-                        dict_rows.push(other.slice(i, 1).map_err(|e| HeliumError::Schema {
-                            column: "<dict>".into(),
-                            reason: e.to_string(),
-                        })?);
-                    }
-                    // Reconstruct a column from the per-row slices by simple
-                    // concatenation for the dictionary.
-                    let dict_inner = if dict_rows.is_empty() {
-                        other
-                    } else {
-                        // Build dictionary as a concatenation of the first row's
-                        // type template scaled to row_count. Simplest approach:
-                        // use the original column as-is (it IS the dictionary).
-                        other.clone()
-                    };
-                    Ok(LogicalColumn::Dictionary {
-                        dictionary: Box::new(dict_inner),
-                        indices,
-                    })
-                }
+            match avro_values_to_logical_column(values, inner)? {
+                LogicalColumn::Utf8(strings) => Ok(LogicalColumn::dict_encode_utf8(strings)),
+                LogicalColumn::Primitive(numbers) => LogicalColumn::dict_encode_primitive(numbers),
+                // Neither Avro nor the optimizer makes dictionaries of other
+                // types. Give every row its own entry.
+                other => Ok(LogicalColumn::Dictionary {
+                    indices: (0..other.row_count() as u32).collect(),
+                    dictionary: Box::new(other),
+                }),
             }
         }
 
@@ -1879,6 +1846,12 @@ fn logical_column_to_avro_value(
             let inner_val = logical_column_to_avro_value(&view.children[tag], vlt, compact)?;
             Ok(AV::Union(tag as u32, Box::new(inner_val)))
         }
+        (LogicalColumn::Dictionary { indices, .. }, LogicalType::Dictionary { inner }) => {
+            let slot = indices.get(row_idx).ok_or_else(|| {
+                HeliumError::Format(format!("row {row_idx}: dictionary index missing"))
+            })?;
+            logical_column_to_avro_value(&view.children[0], inner, *slot as usize)
+        }
         // Semantic types
         (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
             // Represent as Avro Bytes (big-endian two's-complement i128).
@@ -1907,8 +1880,8 @@ fn logical_column_to_avro_value(
             let v = values.get(row_idx).copied().unwrap_or(0i64);
             Ok(AV::Long(v))
         }
-        (lc, lt) => Err(HeliumError::Format(format!(
-            "cannot convert LogicalColumn to Avro for type {lt:?} (column variant: {lc:?})"
+        (_, lt) => Err(HeliumError::Format(format!(
+            "cannot convert column to Avro: its data does not match type {lt:?}"
         ))),
     }
 }
