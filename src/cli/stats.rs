@@ -433,12 +433,8 @@ fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
 /// Compute `(min, max, rows_non_null)` for a logical column.
 ///
 /// Returns `(NotAvailable, NotAvailable, row_count)` for types that have no
-/// canonical min/max (Struct, List, Map, Union, Dict, Array).
-///
-/// For multi-stripe dict columns `read_column` returns an error — we catch it
-/// and return `NotAvailable` rather than failing the whole stats run, per the
-/// spec: "multi-stripe dict columns: catch and report '—' instead of failing
-/// the whole stats command".
+/// canonical min/max (Struct, List, Map, Union, Dict, Array), and for a column
+/// that cannot be read, so that one bad column does not hide the others.
 fn compute_column_stats(
     reader: &mut HeliumReader<File>,
     name: &str,
@@ -459,10 +455,7 @@ fn compute_column_stats(
 
     let col = match reader.read_column(name) {
         Ok(c) => c,
-        Err(_) => {
-            // Multi-stripe dict or other read error — report gracefully.
-            return (StatValue::NotAvailable, StatValue::NotAvailable, row_count);
-        }
+        Err(_) => return (StatValue::NotAvailable, StatValue::NotAvailable, row_count),
     };
 
     stats_from_logical_column(&col)

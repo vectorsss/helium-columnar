@@ -18,6 +18,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - SQL scans no longer re-parse the file footer for every stripe, which made
   them quadratic in the stripe count. A filter query over 100 stripes × 105
   columns drops from ~7 s to 0.4 s.
+- `read_column` and `read_all` now work for dictionary columns in multi-stripe
+  files, by merging the stripes' dictionaries. Files written with an optimized
+  schema and `--stripe-rows` could not be exported before.
 - CSV export wrote values into the wrong rows for a nullable struct nested in
   another nullable struct: the inner null bitmap was read with the outer row
   number. CSV files exported from such columns should be regenerated.

@@ -509,8 +509,7 @@ let all = reader.read_all()?;  // HashMap<String, LogicalColumn>
 ```
 
 For multi-stripe files (see below), `read_column` concatenates across
-stripes automatically for primitive/utf8/binary/array/nullable types. For
-dict columns it errors — use `read_column_at_stripe(name, idx)` instead.
+stripes automatically.
 
 ---
 
@@ -761,9 +760,9 @@ logical column. Header and footer are always read on open, but the body
 bytes of unselected columns are never loaded. Verified by the test suite's
 counted-reader check.
 
-**Dictionary columns in multi-stripe**: `read_column("dict_col")` errors,
-because different stripes may have different dictionaries. Use
-`read_column_at_stripe` and handle each stripe's dictionary explicitly.
+**Dictionary columns in multi-stripe**: every stripe has its own dictionary.
+`read_column("dict_col")` merges them into one and adjusts the indices;
+`read_column_at_stripe` returns a stripe with the dictionary it was written with.
 
 ---
 

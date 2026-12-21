@@ -441,3 +441,72 @@ fn unknown_bloom_column_leaves_the_output_alone() {
         .stderr(predicates::str::contains("'lable' is not in the schema"));
     assert_eq!(fs::read_to_string(&he).unwrap(), "keep me");
 }
+
+// ---------------------------------------------------------------------------
+// Optimized schema with dictionary columns, several stripes, and back
+// ---------------------------------------------------------------------------
+
+/// The optimizer stores low-cardinality columns as dictionaries, and every
+/// stripe has its own. Exporting must join them.
+#[test]
+fn optimized_multistripe_file_exports() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (csv, schema, he, back) = (
+        path("in.csv"),
+        path("schema.json"),
+        path("out.he"),
+        path("back.csv"),
+    );
+    // Each stripe of 1000 rows sees a different part of the network list.
+    let networks = [
+        "operator-north",
+        "operator-south",
+        "operator-east",
+        "roaming",
+    ];
+    let mut text = String::from("id,network,tac\n");
+    for i in 0..4000 {
+        let network = networks[(i / 700 + i % 2) % networks.len()];
+        let tac = if i % 7 == 0 {
+            String::new()
+        } else {
+            format!("{}", 40_000 + (i / 900) * 10 + i % 3)
+        };
+        text.push_str(&format!("{i},{network},{tac}\n"));
+    }
+    fs::write(&csv, &text).unwrap();
+
+    let run = |args: &[&std::ffi::OsStr]| {
+        helium().args(args).assert().success();
+    };
+    run(&[
+        "optimize-schema".as_ref(),
+        csv.as_ref(),
+        "--out".as_ref(),
+        schema.as_ref(),
+    ]);
+    assert!(
+        fs::read_to_string(&schema).unwrap().contains("dictionary"),
+        "the optimizer should choose a dictionary for this data"
+    );
+    run(&[
+        "convert".as_ref(),
+        csv.as_ref(),
+        "-o".as_ref(),
+        he.as_ref(),
+        "--schema".as_ref(),
+        schema.as_ref(),
+        "--stripe-rows".as_ref(),
+        "1000".as_ref(),
+    ]);
+    assert_eq!(he_meta(&he), (4, 4000));
+    run(&["verify".as_ref(), he.as_ref()]);
+    run(&[
+        "convert".as_ref(),
+        he.as_ref(),
+        "-o".as_ref(),
+        back.as_ref(),
+    ]);
+    assert_eq!(fs::read_to_string(&back).unwrap(), text);
+}

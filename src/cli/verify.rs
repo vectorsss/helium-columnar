@@ -42,27 +42,11 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
     let mut errors = 0usize;
 
     for spec in &schema.columns {
-        // For dict columns in multi-stripe files, read stripe-by-stripe to
-        // avoid the cross-stripe dict constraint.
-        let is_dict = matches!(spec.logical_type, helium::LogicalType::Dictionary { .. });
-
-        if is_dict && stripe_count > 1 {
-            for si in 0..stripe_count {
-                match reader.read_column_at_stripe(&spec.name, si) {
-                    Ok(_) => ok += 1,
-                    Err(e) => {
-                        eprintln!("  FAIL stripe {si} column '{}': {e}", spec.name);
-                        errors += 1;
-                    }
-                }
-            }
-        } else {
-            match reader.read_column(&spec.name) {
-                Ok(_) => ok += 1,
-                Err(e) => {
-                    eprintln!("  FAIL column '{}': {e}", spec.name);
-                    errors += 1;
-                }
+        match reader.read_column(&spec.name) {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                eprintln!("  FAIL column '{}': {e}", spec.name);
+                errors += 1;
             }
         }
     }

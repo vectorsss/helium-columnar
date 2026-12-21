@@ -715,8 +715,8 @@ impl<W: Write + Seek> HeliumWriter<W> {
 /// Reads a Helium `.he` file column-by-column, stripe-by-stripe.
 ///
 /// Obtain one via [`HeliumReader::new`]. Call [`read_column`] to decode a
-/// full logical column across all stripes, or [`read_column_at_stripe`] for
-/// single-stripe access (required for dict columns in multi-stripe files).
+/// full logical column across all stripes, or [`read_column_at_stripe`] for a
+/// single stripe.
 ///
 /// [`read_column`]: HeliumReader::read_column
 /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
@@ -1227,9 +1227,8 @@ impl<R: Read + Seek> HeliumReader<R> {
 
     /// Read a logical column across *all* stripes, concatenating results.
     ///
-    /// For `Dictionary` columns in multi-stripe files, this returns an error
-    /// because different stripes may have different dictionaries.
-    /// Use [`HeliumReader::read_column_at_stripe`] for those.
+    /// Each stripe of a `Dictionary` column has its own dictionary. They are
+    /// merged into one, and the indices refer to the merged dictionary.
     pub fn read_column(&mut self, name: &str) -> Result<LogicalColumn> {
         let idx = self
             .meta
@@ -1245,15 +1244,6 @@ impl<R: Read + Seek> HeliumReader<R> {
         }
 
         let logical_type = self.meta.schema.columns[idx].logical_type.clone();
-        if matches!(logical_type, LogicalType::Dictionary { .. }) {
-            return Err(HeliumError::Schema {
-                column: name.into(),
-                reason:
-                    "dict columns cannot be concatenated across stripes; use read_column_at_stripe"
-                        .into(),
-            });
-        }
-
         let mut pieces = Vec::with_capacity(stripe_count);
         for s_idx in 0..stripe_count {
             pieces.push(self.read_column_piece(idx, s_idx)?);
@@ -1404,11 +1394,9 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// Read all columns across all stripes into a `name → LogicalColumn` map.
     ///
     /// Equivalent to calling [`read_column`] for every column name. Returns an
-    /// error if any column fails to decode. Dict columns in multi-stripe files
-    /// will error here — use [`read_column_at_stripe`] in that case.
+    /// error if any column fails to decode.
     ///
     /// [`read_column`]: HeliumReader::read_column
-    /// [`read_column_at_stripe`]: HeliumReader::read_column_at_stripe
     pub fn read_all(&mut self) -> Result<HashMap<String, LogicalColumn>> {
         let names: Vec<String> = self
             .meta
@@ -1582,9 +1570,59 @@ fn concat_logical_columns(pieces: Vec<LogicalColumn>, lt: &LogicalType) -> Resul
             }
             Ok(LC::Binary(all))
         }
-        LogicalType::Dictionary { .. } => Err(schema_err(
-            "dict columns cannot be concatenated — use read_column_at_stripe",
-        )),
+        LogicalType::Dictionary { inner } => {
+            // Put the stripes' dictionaries one after another and shift each
+            // stripe's indices to match.
+            let mut dictionaries = Vec::with_capacity(pieces.len());
+            let mut indices: Vec<u32> = Vec::new();
+            let mut base: u32 = 0;
+            for piece in pieces {
+                let LC::Dictionary {
+                    dictionary,
+                    indices: piece_indices,
+                } = piece
+                else {
+                    return Err(schema_err("concat: expected Dictionary pieces"));
+                };
+                let next = u32::try_from(dictionary.row_count())
+                    .ok()
+                    .and_then(|len| base.checked_add(len))
+                    .ok_or_else(|| schema_err("concat: merged dictionary exceeds u32 indices"))?;
+                indices.extend(piece_indices.iter().map(|i| base + i));
+                dictionaries.push(*dictionary);
+                base = next;
+            }
+            let all = concat_logical_columns(dictionaries, inner)?;
+
+            // Values that several stripes share are now repeated. Encoding the
+            // joined dictionary finds them, for the types that support it.
+            let encoded = match all {
+                LC::Utf8(values) => LC::dict_encode_utf8(values),
+                LC::Primitive(values) if values.data_type().is_integer() => {
+                    LC::dict_encode_primitive(values)?
+                }
+                other => {
+                    return Ok(LC::Dictionary {
+                        dictionary: Box::new(other),
+                        indices,
+                    });
+                }
+            };
+            let LC::Dictionary {
+                dictionary,
+                indices: merged,
+            } = encoded
+            else {
+                return Err(schema_err("concat: expected a Dictionary encoding"));
+            };
+            for i in &mut indices {
+                *i = merged[*i as usize];
+            }
+            Ok(LC::Dictionary {
+                dictionary,
+                indices,
+            })
+        }
         LogicalType::List { inner } => {
             // Concat outer offsets (rebasing each stripe), then concat inner values.
             let mut acc_offsets: Vec<u32> = vec![0];

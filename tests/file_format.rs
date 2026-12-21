@@ -1173,46 +1173,115 @@ fn finish_stripe_rejects_partial_stripe() {
     assert!(matches!(err, HeliumError::Schema { .. }));
 }
 
-#[test]
-fn dict_multi_stripe_refuses_concat() {
-    let schema = Schema::new(vec![ColumnSpec::new(
-        "s",
-        LogicalType::Dictionary {
-            inner: Box::new(LogicalType::Utf8),
-        },
-        vec![
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],
-            vec![CoderSpec::new("zstd")],
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],
-        ],
-    )]);
+fn dict_schema(logical_type: LogicalType) -> Schema {
+    let leaves = logical_type.physical_fields();
+    let encodings = leaves
+        .iter()
+        .map(|leaf| match leaf.data_type {
+            DataType::Bytes => vec![CoderSpec::new("zstd")],
+            DataType::F64 => vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")],
+            _ => vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],
+        })
+        .collect();
+    Schema::new(vec![ColumnSpec::new("s", logical_type, encodings)])
+}
+
+fn write_stripes(schema: Schema, stripes: Vec<LogicalColumn>) -> Vec<u8> {
     let registry = CoderRegistry::default();
     let mut w = HeliumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    for (i, stripe) in stripes.into_iter().enumerate() {
+        if i > 0 {
+            w.finish_stripe().unwrap();
+        }
+        w.write_column("s", stripe).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
 
-    let s1 = LogicalColumn::dict_encode_utf8(vec!["a".into(); 10]);
-    w.write_column("s", s1).unwrap();
-    w.finish_stripe().unwrap();
-    let s2 = LogicalColumn::dict_encode_utf8(vec!["b".into(); 10]);
-    w.write_column("s", s2).unwrap();
-    let bytes = w.finish().unwrap().into_inner();
+fn read_whole(bytes: Vec<u8>) -> LogicalColumn {
+    HeliumReader::new(Cursor::new(bytes), &CoderRegistry::default())
+        .unwrap()
+        .read_column("s")
+        .unwrap()
+}
 
-    let mut r = HeliumReader::new(Cursor::new(bytes), &registry).unwrap();
-    // Concat read errors.
-    let err = r.read_column("s").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("dict columns cannot be concatenated")
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|s| s.to_string()).collect()
+}
+
+fn dictionary_of(inner: LogicalType) -> LogicalType {
+    LogicalType::Dictionary {
+        inner: Box::new(inner),
+    }
+}
+
+/// Stripes with different dictionaries merge into one without repeated entries.
+#[test]
+fn dict_multi_stripe_merges_dictionaries() {
+    let stripes: [&[&str]; 4] = [&["b", "a", "b"], &["c", "a"], &[], &["c", "b"]];
+    let bytes = write_stripes(
+        dict_schema(dictionary_of(LogicalType::Utf8)),
+        stripes
+            .iter()
+            .map(|v| LogicalColumn::dict_encode_utf8(strings(v)))
+            .collect(),
     );
-    // Per-stripe read works.
-    let s1 = r.read_column_at_stripe("s", 0).unwrap();
-    assert_eq!(
-        s1.materialize_dict_utf8().unwrap(),
-        vec!["a".to_string(); 10]
+    let all = strings(&stripes.concat());
+    assert_eq!(read_whole(bytes), LogicalColumn::dict_encode_utf8(all));
+}
+
+#[test]
+fn dict_multi_stripe_merges_integers_and_floats() {
+    let ints =
+        |v: &[i64]| LogicalColumn::dict_encode_primitive(ColumnData::I64(v.to_vec())).unwrap();
+    let bytes = write_stripes(
+        dict_schema(dictionary_of(LogicalType::Primitive {
+            data_type: DataType::I64,
+        })),
+        vec![ints(&[7, 5, 7]), ints(&[5, 9])],
     );
-    let s2 = r.read_column_at_stripe("s", 1).unwrap();
+    assert_eq!(read_whole(bytes), ints(&[7, 5, 7, 5, 9]));
+
+    // Other value types keep one dictionary after the other.
+    let floats = |values: Vec<f64>, indices| LogicalColumn::Dictionary {
+        dictionary: Box::new(LogicalColumn::Primitive(ColumnData::F64(values))),
+        indices,
+    };
+    let bytes = write_stripes(
+        dict_schema(dictionary_of(LogicalType::Primitive {
+            data_type: DataType::F64,
+        })),
+        vec![
+            floats(vec![0.5, 1.5], vec![1, 0]),
+            floats(vec![1.5], vec![0]),
+        ],
+    );
     assert_eq!(
-        s2.materialize_dict_utf8().unwrap(),
-        vec!["b".to_string(); 10]
+        read_whole(bytes),
+        floats(vec![0.5, 1.5, 1.5], vec![1, 0, 2])
+    );
+}
+
+/// The optimizer turns a nullable column into `Nullable<Dictionary>`.
+#[test]
+fn dict_multi_stripe_merges_below_nullable() {
+    let stripe = |present: &[bool], values: &[&str]| LogicalColumn::Nullable {
+        present: present.to_vec(),
+        value: Box::new(LogicalColumn::dict_encode_utf8(strings(values))),
+    };
+    let bytes = write_stripes(
+        dict_schema(LogicalType::Nullable {
+            inner: Box::new(dictionary_of(LogicalType::Utf8)),
+        }),
+        vec![
+            stripe(&[true, false], &["x"]),
+            stripe(&[false, false], &[]),
+            stripe(&[true, true], &["y", "x"]),
+        ],
+    );
+    assert_eq!(
+        read_whole(bytes),
+        stripe(&[true, false, false, false, true, true], &["x", "y", "x"])
     );
 }
 

@@ -124,9 +124,9 @@ When adding a coder: stable string ID (frozen the moment any `.he` ships with it
 
 The schema vocabulary is fully recursive: nullability, lists, and dictionaries compose via `Nullable`, `List`, `Map`, `Union`, and `Dictionary` rather than dedicated flat variants. (Earlier revisions carried flat `NullablePrim` / `ArrayOf` / `DictPrim` etc.; these were removed before 1.0 — the format makes no on-disk stability promise at 0.x, so regenerate any old files from source.) All recursive variants ship as **struct variants** (`Variant { field: Box<LogicalType> }`), not newtype, because `#[serde(tag = "kind")]` cannot wrap newtypes. The `"kind"` value and inner field names are wire-format-frozen the same way coder IDs are — they appear in every `.he` schema JSON.
 
-### Dict columns + multi-stripe gotcha
+### Dict columns in multi-stripe files
 
-`HeliumReader::read_column("dict_col")` errors on multi-stripe files because each stripe carries its own dictionary. Use `read_column_at_stripe(name, stripe_idx)` and handle each stripe's dictionary explicitly. Tests covering this live in `tests/file_format.rs` / `file_format_modes.rs`.
+Each stripe carries its own dictionary. `HeliumReader::read_column` merges them into one and remaps the indices (duplicates are removed for `Utf8` and integer dictionaries; other value types keep the stripes' dictionaries back to back). `read_column_at_stripe` returns a stripe's own dictionary.
 
 ### Stripe skipping must never lose rows
 
