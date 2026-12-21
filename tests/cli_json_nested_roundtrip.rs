@@ -405,3 +405,37 @@ fn deep_nested_struct_list_nullable_roundtrip() {
         "row 2 score should be a number"
     );
 }
+
+/// Decimals must keep their last digit from JSON to `.he` and back.
+#[test]
+fn json_floats_keep_their_exact_value() {
+    let dir = TempDir::new().unwrap();
+    let (json_in, he, json_out) = (
+        dir.path().join("in.ndjson"),
+        dir.path().join("out.he"),
+        dir.path().join("out.ndjson"),
+    );
+    // Numbers of 17 digits, such as -125.61538461538461.
+    let values: Vec<f64> = (1..500).map(|i| -f64::from(12_001 - i) / 91.0).collect();
+    let lines: Vec<String> = values
+        .iter()
+        .map(|v| format!("{{\"v\":{v:?},\"s\":{{\"w\":{v:?}}}}}\n"))
+        .collect();
+    fs::write(&json_in, lines.concat()).unwrap();
+    for (from, to) in [(&json_in, &he), (&he, &json_out)] {
+        helium()
+            .arg("convert")
+            .arg(from)
+            .arg("-o")
+            .arg(to)
+            .assert()
+            .success();
+    }
+
+    let text = fs::read_to_string(&json_out).unwrap();
+    for (line, value) in text.lines().zip(&values) {
+        // Compare the text, so that the test does not depend on the JSON parser.
+        assert_eq!(line.matches(&format!("{value:?}")).count(), 2, "{line}");
+    }
+    assert_eq!(text.lines().count(), values.len());
+}

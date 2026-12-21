@@ -8,6 +8,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- Floating-point numbers of 17 digits, such as the average -125.61538461538461,
+  could be read with a different last bit from JSON. Importing NDJSON changed such
+  values: regenerate files imported from JSON where that matters. SQL queries that
+  compare a float column missed rows, because the footer keeps its bounds and
+  distinct values as JSON; existing files answer correctly now.
 - SQL queries could silently miss rows because whole stripes were skipped when
   they should not have been. Affected were `<>` and `NOT IN` on any column with
   an equality filter; `IN` lists containing NaN, infinity or NULL; range filters

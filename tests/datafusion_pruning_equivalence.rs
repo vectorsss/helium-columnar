@@ -68,7 +68,7 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 /// `f`: floats with NaN, infinities and both zeros. `n`: nullable integers.
 /// `s`: strings, some longer than the footer keeps. `d`: dictionary strings.
 /// `k`: nullable dictionary integers. `h`: mostly distinct integers, with a Bloom
-/// filter.
+/// filter. `x`: floats with many digits.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -78,7 +78,8 @@ fn schema() -> Schema {
         CoderSpec::new("zstd"),
     ];
     Schema::new(vec![
-        ColumnSpec::new("f", prim(DataType::F64), vec![floats]),
+        ColumnSpec::new("f", prim(DataType::F64), vec![floats.clone()]),
+        ColumnSpec::new("x", prim(DataType::F64), vec![floats]),
         ColumnSpec::new(
             "n",
             nullable(prim(DataType::I64)),
@@ -97,6 +98,11 @@ fn schema() -> Schema {
         ),
         ColumnSpec::new("h", prim(DataType::I64), vec![ints]),
     ])
+}
+
+/// A number that needs 17 digits, such as -125.61538461538461. It grows with `v`.
+fn average(v: i64) -> f64 {
+    (v * 97 - 12_001) as f64 / 91.0
 }
 
 /// Stripe `stripe` draws from a shifted value range, so predicates separate
@@ -139,7 +145,9 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
         .map(|_| base + rng.range(0, 6))
         .collect();
     let h = (0..rows).map(|_| rng.range(0, 2000)).collect();
+    let x = (0..rows).map(|_| average(base + rng.range(0, 6))).collect();
     vec![
+        ("x", LogicalColumn::Primitive(ColumnData::F64(x))),
         ("h", LogicalColumn::Primitive(ColumnData::I64(h))),
         ("f", LogicalColumn::Primitive(ColumnData::F64(f))),
         (
@@ -187,7 +195,7 @@ fn predicate(rng: &mut Rng) -> String {
     let v = rng.range(-1, 24);
     let w = rng.range(-1, 24);
     let not = rng.pick(&["", "NOT "]);
-    match rng.range(0, 16) {
+    match rng.range(0, 18) {
         0 => format!("f {op} {v}.0"),
         1 => format!(
             "f {op} CAST('{}' AS DOUBLE)",
@@ -206,6 +214,8 @@ fn predicate(rng: &mut Rng) -> String {
         12 => format!("k {op} {v}"),
         13 => format!("k {not}IN ({v}, {w})"),
         14 => format!("h {op} {}", rng.range(0, 2000)),
+        15 => format!("x {op} {:?}", average(v)),
+        16 => format!("x {not}IN ({:?}, {:?})", average(v), average(w)),
         _ => format!("h {not}IN ({}, {})", rng.range(0, 2000), rng.range(0, 2000)),
     }
 }
@@ -257,7 +267,9 @@ fn pruned_and_unpruned_queries_agree() {
                 format!("SELECT * FROM t WHERE {filter}")
             })
             .collect();
-        queries.push("SELECT min(f), max(f), min(n), max(n), min(s), max(s) FROM t".into());
+        queries.push(
+            "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
+        );
         queries.push("SELECT count(*), count(n), count(k) FROM t".into());
 
         for query in &queries {
