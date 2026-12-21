@@ -245,6 +245,49 @@ fn flat_json_still_works_after_nested_loader() {
     assert_eq!(rows[2]["score"], serde_json::json!(30));
 }
 
+/// The first 2,000 records do not show that a value can be null, that a number
+/// can have decimals, or that a field exists at all.
+#[test]
+fn json_schema_takes_late_records_into_account() {
+    let dir = TempDir::new().unwrap();
+    let ndjson_in = dir.path().join("late.json");
+    let mut f = fs::File::create(&ndjson_in).unwrap();
+    for i in 0..2_000 {
+        writeln!(f, r#"{{"id":{i},"cell":{{"rsrp":-90}},"near":[1]}}"#).unwrap();
+    }
+    writeln!(f, r#"{{"id":null,"cell":{{"rsrp":-90.5}},"near":[null]}}"#).unwrap();
+    writeln!(
+        f,
+        r#"{{"id":7,"cell":{{"rsrp":null}},"near":[],"extra":"x"}}"#
+    )
+    .unwrap();
+    drop(f);
+
+    let he_path = dir.path().join("late.he");
+    let json_out = dir.path().join("late_out.json");
+    for (from, to) in [(&ndjson_in, &he_path), (&he_path, &json_out)] {
+        helium()
+            .arg("convert")
+            .arg(from)
+            .arg("-o")
+            .arg(to)
+            .assert()
+            .success();
+    }
+
+    let rows = parse_ndjson(&fs::read_to_string(&json_out).unwrap());
+    assert_eq!(rows.len(), 2_002);
+    assert_eq!(rows[1_999]["id"], serde_json::json!(1_999));
+    assert_eq!(
+        rows[2_000],
+        serde_json::json!({"id": null, "cell": {"rsrp": -90.5}, "near": [null], "extra": null})
+    );
+    assert_eq!(
+        rows[2_001],
+        serde_json::json!({"id": 7, "cell": {"rsrp": null}, "near": [], "extra": "x"})
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test 4: Map column round-trip
 // ---------------------------------------------------------------------------
