@@ -2,7 +2,7 @@
 
 Numbers measured on the `helium-columnar` **v0.1.0** release. Methodology + reproduction commands below each table — paste them at your shell, get matching results within ±10% on similar hardware.
 
-> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices.
+> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices. Newer measurements against Vortex are in §1.7: Helium is smaller than its `compact` profile on all 11 files (median 16.5 %).
 
 ## Test environment
 
@@ -92,8 +92,9 @@ Reproduce with `HELIUM_REPORT_MAX_ROWS=1000000` — takes >1 hour on Apple Silic
 
 ## 1.5 Real-data — DoNext 5G/4G, vs csv.zst and the Avro+zstd anchor
 
-> §1.5 and §1.6 were measured with `pco` 1.0. With `pco` 1.1 Helium's files are
-> considerably smaller (`H-Bahn/cell_data`: 1.81 MB instead of 2.94 MB); §1.7 has
+> §1.5 and §1.6 were measured with `pco` 1.0 and before the `decimal_float` coder.
+> Helium's files are considerably smaller now (`H-Bahn/cell_data`: 1.63 MB instead of
+> 2.94 MB); §1.7 has
 > current numbers.
 
 The ClickBench numbers above are web-analytics data. This section uses real
@@ -198,25 +199,33 @@ per Helium stripe and Parquet row group. All formats get the same Arrow table,
 and every file is read back and compared with it. Booleans are the exception:
 Helium has no boolean type and stores 0 and 1.
 
-**On large files the two are about equal.** First 100 k rows of each file, sizes
+**Helium is smaller on all 11 files.** First 100 k rows of each file, sizes
 in MB:
 
 | file | parquet zstd-3 | vortex default | vortex compact | helium default | helium optimized | optimized vs compact |
 |---|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.850 | 1.808 | -1.5% |
-| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.974 | 2.949 | +0.5% |
-| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.987 | 2.964 | +0.0% |
-| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.270 | 1.117 | +29.3% |
-| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.640 | 1.636 | -2.3% |
-| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.394 | 1.340 | +2.7% |
-| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 4.613 | 4.553 | -10.1% |
-| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 2.241 | 1.892 | +2.9% |
-| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.973 | 0.967 | +7.7% |
-| static/cell_data | 0.716 | 0.776 | 0.156 | 0.142 | 0.115 | +26.1% |
-| static/latency_data | 2.350 | 2.136 | 1.050 | 1.068 | 1.007 | +4.1% |
+| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.703 | 1.633 | +8.3% |
+| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.873 | 2.807 | +5.3% |
+| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.876 | 2.823 | +4.8% |
+| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.034 | 0.991 | +37.2% |
+| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.353 | 1.335 | +16.5% |
+| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.112 | 1.062 | +22.8% |
+| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.955 | 3.496 | +15.5% |
+| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.809 | 1.446 | +25.8% |
+| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.713 | 0.678 | +35.2% |
+| static/cell_data | 0.716 | 0.776 | 0.156 | 0.120 | 0.106 | +31.9% |
+| static/latency_data | 2.350 | 2.136 | 1.050 | 0.989 | 0.961 | +8.5% |
 
-Median +2.7 %. With the first 1 M rows of each file the median is +0.5 % (range
-−10.5 % to +17.6 %).
+Median +16.5 %. With the first 1 M rows of each file the median is +18.0 % (range
++4.8 % to +31.3 %).
+
+Most of the lead comes from floating-point columns. Loggers print numbers as decimal
+text, often with six significant digits, and `decimal_float` stores those digits
+instead of the binary fraction. Averages repeat, so they go into dictionaries. Before
+Helium had either, the two formats were about equal (median +2.7 %).
+
+The price is writing time: with the optimizer, Helium needs 3 to 5 times the CPU
+time of Vortex.
 
 **Measurement Reports** (nested): 500,000 serving-cell rows from `Mobile`, each
 with the list of neighbour cells from the same scan (413,546 in total):
@@ -225,12 +234,12 @@ with the list of neighbour cells from the same scan (413,546 in total):
 |---|---:|---:|---:|---:|---:|
 | avro + zstd-3 | 23.79 | +162.1% |  |  |  |
 | parquet zstd-3 | 20.70 | +128.0% | 0.58 | 0.12 | 0.02 |
-| vortex default | 17.49 | +92.6% | 0.61 | 0.10 | 0.01 |
-| vortex compact | 9.08 | 0.0% | 0.90 | 0.13 | 0.02 |
-| helium default | 8.85 | -2.5% | 0.78 | 0.27 | 0.27 |
-| helium optimized | 8.65 | -4.7% | 2.18 | 0.15 | 0.15 |
+| vortex default | 17.49 | +92.6% | 0.63 | 0.09 | 0.01 |
+| vortex compact | 9.08 | +0.0% | 0.88 | 0.14 | 0.02 |
+| helium default | 7.18 | -20.9% | 0.90 | 0.27 | 0.27 |
+| helium optimized | 6.93 | -23.6% | 3.01 | 0.16 | 0.16 |
 
-"Avro + zstd-3" is how such reports are commonly stored; Helium needs 64 % less
+"Avro + zstd-3" is how such reports are commonly stored; Helium needs 71 % less
 space. Vortex reads with several threads, Helium with one, so compare the CPU
 time for the work done and the wall time for the wait.
 
@@ -240,22 +249,23 @@ the file:
 
 | rows per file | avro + zstd-3 | parquet zstd-3 | vortex compact | helium | avro records + zstd-3 | vortex compact, no schema | helium, shared schema |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 | 6,261 | 19,199 | 25,407 | 9,826 | 5,752 | 24,343 | 9,206 |
-| 1,000 | 59,741 | 65,574 | 45,110 | 29,148 | 59,214 | 44,046 | 28,529 |
-| 10,000 | 524,089 | 475,782 | 208,371 | 191,168 | 523,550 | 207,307 | 190,549 |
-| 100,000 | 4,745,396 | 4,036,805 | 1,735,336 | 1,716,976 | 4,743,313 | 1,734,272 | 1,716,357 |
+| 100 | 6,261 | 19,199 | 25,407 | 10,352 | 5,752 | 24,343 | 9,617 |
+| 1,000 | 59,741 | 65,574 | 45,110 | 26,536 | 59,214 | 44,046 | 25,801 |
+| 10,000 | 524,095 | 475,782 | 208,371 | 159,758 | 523,550 | 207,307 | 159,023 |
+| 100,000 | 4,745,459 | 4,036,805 | 1,735,336 | 1,336,956 | 4,743,313 | 1,734,272 | 1,336,220 |
 
-- With 1,000 rows per file Helium is 35 % smaller than Vortex, with 100 rows 61 %.
-  The difference is per-file overhead, not better encoding, and fades as files
-  grow.
-- Keeping the schema outside saves only about 620 bytes per file, because the
+- With 100,000 rows per file Helium is 23 % smaller than Vortex, with 1,000 rows
+  41 %, with 100 rows 59 %. The growing difference is per-file overhead.
+- The encodings here were chosen on a sample of 100,000 rows. For small files, give
+  `optimize-schema` a sample of about the size of one file: dictionaries that pay off
+  in a large file cost space in a small one. With a sample of 100 rows, files of 100
+  rows are 10 % smaller; with a sample of 1,000 rows, files of 1,000 rows are 3 %
+  smaller.
+- Keeping the schema outside saves only about 735 bytes per file, because the
   embedded schema is compressed. It is also not unique to Helium: Vortex can leave
   its schema out too (`exclude_dtype` in Rust). Its Python package cannot, so that
   column subtracts the size of the schema from the file.
 - With 100 rows per file, Avro + zstd is smaller than every columnar format.
-
-**Where Helium loses** it is on two kinds of floating-point columns. Both have a
-known remedy; see "Floating-point columns" in [`ROADMAP.md`](ROADMAP.md).
 
 Reproduce (each part takes less than a minute):
 ```bash

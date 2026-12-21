@@ -51,9 +51,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   of decimal places (`%.3f`) and a fixed number of significant digits (`%g`, the
   default of C++ streams), and falls back to `pcodec` for anything else. The idea is
   that of ALP, with an exact division instead of a multiplication. It is now the
-  default for float columns and a candidate for the optimizer. Reading is as fast as
-  with `pcodec`; writing a float column takes 1.2 to 2.3 times as long, and more in
-  stripes of about 1,000 rows. Older builds cannot read files that use it.
+  default for float columns and a candidate for the optimizer. Reading is about as
+  fast as with `pcodec`. Writing a float column takes up to twice as long, and three
+  to five times as long in stripes of 1,000 rows. Together with the dictionaries for
+  floats (see below) the 11 DoNext files shrink by 15 % (first 100,000 rows) and 18 %
+  (first 1 M rows). Older builds cannot read files that use it.
 - `PhysicalColumnStats::lower_bound`, `upper_bound`, `exact_min` and `exact_max`
   return a statistic only when it really bounds the data; `min` and `max` leave
   out NaN and infinity and shorten long strings. `has_non_finite` reports the

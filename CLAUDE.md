@@ -126,7 +126,7 @@ The schema vocabulary is fully recursive: nullability, lists, and dictionaries c
 
 ### Dict columns in multi-stripe files
 
-Each stripe carries its own dictionary. `HeliumReader::read_column` merges them into one and remaps the indices (duplicates are removed for `Utf8` and integer dictionaries; other value types keep the stripes' dictionaries back to back). `read_column_at_stripe` returns a stripe's own dictionary.
+Each stripe carries its own dictionary. `HeliumReader::read_column` merges them into one and remaps the indices (duplicates are removed for `Utf8` and all numbers, floats by their bits; `Binary` keeps the stripes' dictionaries back to back). `read_column_at_stripe` returns a stripe's own dictionary.
 
 ### Stripe skipping must never lose rows
 
