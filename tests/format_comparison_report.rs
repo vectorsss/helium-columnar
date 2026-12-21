@@ -2141,7 +2141,6 @@ fn format_comparison_report() {
     writeln!(&mut report, "**Build**: --release").unwrap();
     writeln!(&mut report).unwrap();
     writeln!(&mut report, "**Dataset**: {}", dataset.source_label).unwrap();
-    writeln!(&mut report, "**Date**: 2026-05-05").unwrap();
     writeln!(
         &mut report,
         "**Multi-stripe size**: {} rows/stripe ({} stripes; computed as `min(10_000, total_rows/4)`)",

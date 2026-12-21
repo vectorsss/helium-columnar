@@ -1,4 +1,4 @@
-//! End-to-end sanity check for Path A step 1 (Arrow bridge).
+//! End-to-end check of the Arrow bridge.
 //!
 //! Exercises the Helium ↔ Arrow bridge against a real file (`hits_1.he`,
 //! 1 M rows × 105 cols). Verifies four things any downstream Arrow consumer

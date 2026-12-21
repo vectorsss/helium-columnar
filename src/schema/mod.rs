@@ -15,16 +15,15 @@
 //! Cargo.toml examples:
 //! ```toml
 //! # All adapters:
-//! helium = { features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet"] }
+//! helium-columnar = { version = "0.1", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet"] }
 //! # CSV only (no Avro):
-//! helium = { default-features = false, features = ["schema-csv"] }
+//! helium-columnar = { version = "0.1", default-features = false, features = ["schema-csv"] }
 //! ```
 //!
 //! # Architecture
 //!
-//! This module is **write-side only** — it converts formats and produces
-//! [`crate::Schema`] values.  It is never on the `.he` read/write hot
-//! path.  Format-specific dependencies (e.g. `csv`, `parquet`) are optional
+//! The adapters read other formats into Helium's types, and write them back. They
+//! are not needed to read and write `.he` files.  Format-specific dependencies (e.g. `csv`, `parquet`) are optional
 //! and stay out of the default dependency closure.
 //!
 //! # Default encoding policy

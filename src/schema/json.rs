@@ -1,9 +1,9 @@
 //! JSON / NDJSON → Helium [`crate::Schema`] type inferrer.
 //!
-//! # Feature flag: `json`
+//! # Feature flag: `schema-json`
 //!
 //! ```toml
-//! helium-schema = { features = ["json"] }
+//! helium-columnar = { version = "0.1", features = ["schema-json"] }
 //! ```
 //!
 //! # Input format

@@ -6,7 +6,7 @@ use anyhow::Context;
 
 /// Run the `infer-schema` subcommand.
 ///
-/// Calls the appropriate `helium-schema` adapter, serialises the resulting
+/// Calls the appropriate schema adapter, serialises the resulting
 /// schema to JSON, and writes it to `out_path` (or stdout if `None`).
 ///
 /// `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs).

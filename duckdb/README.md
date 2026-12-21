@@ -14,7 +14,7 @@ SELECT * FROM read_he('path/to/file.he', catalog := '/path/to/catalog');
 
 ## Status
 
-The extension ships the `read_he` table function over the full recursive type set,
+The extension ships the `read_he` table function for every type except `Union`,
 read-only, with:
 
 - **Projection pushdown** — only the columns you select are decoded. Selecting
@@ -77,13 +77,12 @@ yet.
 
 | Tool | Minimum version | Install |
 |---|---|---|
-| Rust toolchain | 1.85 | `rustup update stable` |
+| Rust toolchain | 1.88 | `rustup update stable` |
 | DuckDB CLI | 2.0 | `brew install duckdb` (macOS) |
 | `cargo-duckdb-ext-tools` | 0.5.0 | `cargo install cargo-duckdb-ext-tools` |
 
 The extension is an **independent Cargo project** inside `helium-core/duckdb/`.
-It depends on the `helium` library via a `path` dependency, so it does not need
-to be published to crates.io.
+It depends on the `helium` library via a `path` dependency.
 
 ## Building
 
@@ -114,7 +113,7 @@ bash duckdb/packaging/package.sh -p linux_amd64
 EXT_VERSION=v0.1.0 CAPI_VERSION=v1.2.0 bash duckdb/packaging/package.sh
 ```
 
-Both produce `duckdb/helium_duckdb.duckdb_extension`. The supported platform
+All of these produce `duckdb/helium_duckdb.duckdb_extension`. The supported platform
 tuples and the ABI-coupling rationale live in
 [`packaging/matrix.md`](packaging/matrix.md); the per-platform CI build+load job
 is [`ci/extension-matrix.yml`](ci/extension-matrix.yml); the steps to publish
@@ -135,8 +134,8 @@ cargo-duckdb-ext package \
 
 ## Loading the extension in DuckDB
 
-DuckDB requires the `-unsigned` flag (or `SET allow_unsigned_extensions=true`)
-to load locally-built extensions that are not signed by DuckDB Labs:
+DuckDB loads extensions that it has not signed itself, such as locally built ones,
+only when it is started with the `-unsigned` flag:
 
 ```bash
 # Interactive shell

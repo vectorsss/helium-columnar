@@ -1,4 +1,4 @@
-//! `helium-optimizer` — encoding picker library for helium-core.
+//! Encoding picker.
 //!
 //! Automatically selects optimal compression pipelines per column by measuring
 //! compressed size on sample data.  The main entry point is [`crate::optimizer::Optimizer`], which
@@ -7,7 +7,7 @@
 //!
 //! # Quick start
 //!
-//! ```rust,ignore
+//! ```rust
 //! use helium::{ColumnData, LogicalColumn, LogicalType, DataType};
 //! use helium::optimizer::Optimizer;
 //!

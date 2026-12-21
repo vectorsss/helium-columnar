@@ -823,8 +823,7 @@ fn sqlite_comparison_report() {
         100 k–10 M rows (dataset-dependent) where: \
         (a) Helium's column pruning saves more decode work than the planner overhead costs; \
         (b) multi-stripe statistics enable skipping large fractions of the file; \
-        (c) columnar decompression pipelines (delta, leb128, gorilla + zstd) \
-        produce narrower data ranges than SQLite's page-level LZ4 equivalent. \
+        (c) compressed columns need less I/O than SQLite's uncompressed pages. \
         For SQLite's sweet spots — mutable, transactional, small-dataset workloads — \
         SQLite remains the right choice. \
         For append-only analytical workloads with wide schemas and selective column access, \

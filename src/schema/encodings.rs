@@ -12,7 +12,9 @@
 //! | `U8` — other values, union tags | `leb128 → zstd` |
 //! | `Bool` | `pcodec` |
 //! | `I8`–`I64`, `U16`–`U64` — integer **data** | `pcodec` |
+//! | `F16` | `pcodec` |
 //! | `F32`, `F64` — floating-point **data** | `decimal_float` |
+//! | `Uuid` | `uuid` |
 //! | `Bytes` — string/binary data payloads | `zstd` |
 //! | `U32` offsets (list, map, utf8, binary) | `delta → leb128 → zstd` |
 //!

@@ -1,6 +1,6 @@
 # Roadmap
 
-Forward-looking plans for Helium beyond the **v0.3.0** release. None of these
+Forward-looking plans for Helium beyond the **v0.1.0** release. None of these
 block the current use cases (analytical queries over fits-in-memory or
 streaming-converted columnar data); they are where the largest headroom is.
 This document is self-contained.
@@ -32,16 +32,16 @@ Two design implications:
 ## Random access as a first-class coder property
 
 Point lookups within a stripe currently require decoding the whole physical
-column. Exposing an access pattern per coder (sequential vs randomly
-addressable) — where a pipeline's capability is that of its weakest stage —
-would let selective queries (`WHERE pk = X`) decode only the needed values.
+column. Coders can already declare an access pattern (`Coder::access_pattern`),
+but every coder is sequential today. Randomly addressable ones would let selective
+queries (`WHERE pk = X`) decode only the needed values.
 This pairs naturally with the SIMD/MicroBlock work, since fixed batches are
 randomly addressable.
 
 ## Query engine
 
 - **Footer parse time.** Opening a file parses the whole footer. At 100 stripes
-  × 105 columns that is 0.6 MB and ~25 ms, and it grows with stripes × columns
+  × 105 columns that is 0.5 MB and ~25 ms, and it grows with stripes × columns
   even for queries that touch one column. A binary index that can be read one
   column at a time would remove that, for files with thousands of stripes.
 
@@ -49,11 +49,9 @@ randomly addressable.
 
 The two language bindings live in `python/` and `duckdb/` as independent Cargo
 projects (path-deps on `helium-columnar`, not published, gated by the `bindings`
-CI job). **helium-duckdb** can *read* the full recursive type set but cannot write or
-push down — that is its decisive next step. **pyhelium** has gained Arrow /
-pandas interop: `write_table` / `read_table` round-trip nullable, nested
-(Struct / List), and semantic (Date / Datetime / Decimal) columns, with
-optimizer-chosen encodings and streaming / projected reads.
+CI job). **helium-duckdb** reads every type except `Union`, and only the selected
+columns; it cannot write or skip stripes. **pyhelium** exchanges tables with Arrow
+and pandas, with optimizer-chosen encodings and streaming / projected reads.
 
 ### helium-duckdb — pushdown status
 
@@ -96,7 +94,7 @@ of that gap is now closed; what landed and what remains:
 - **Distribution — scaffolded.** `duckdb/packaging/package.sh` builds + packages
   one platform; `duckdb/packaging/matrix.md` documents the platform tuples and
   the C-API/`Cargo.lock` ABI coupling; `duckdb/ci/extension-matrix.yml` is a
-  ready-to-merge per-platform build+load CI job; and
+  per-platform build+load CI job that has not run yet; and
   `duckdb/packaging/community-extension-submission.md` documents the manual
   community-extensions submission (including the one prerequisite: swap the
   `path = ".."` core dependency for a pinned git/crates.io ref). No external
@@ -105,9 +103,9 @@ of that gap is now closed; what landed and what remains:
 ### pyhelium — Arrow / pandas interop
 
 **Done.** `write_table(table_or_df)` / `read_table() -> pyarrow.Table` reuse
-Helium's `arrow` bridge over the Arrow C Data Interface, lifting the old
-flat-only limit: nullable, nested (Struct / List / Map), and semantic
-(Date / Datetime / Decimal) columns round-trip. The original numpy API
+Helium's `arrow` bridge over the Arrow C Data Interface, so nullable, nested
+(Struct / List / Map), and semantic (Date, Datetime, Time, Duration, Decimal, UUID)
+columns round-trip. The original numpy API
 (`compress` / `decompress`, `write_he` / `read_he`) is unchanged. Also landed:
 
 - **Encoding control.** `write_table` runs Helium's optimizer by default
@@ -118,18 +116,18 @@ flat-only limit: nullable, nested (Struct / List / Map), and semantic
   decodes only the requested columns / stripes.
 - **Packaging.** abi3 wheels (`cp39-abi3`, one per platform) + a `cibuildwheel`
   matrix and a `pyhelium-wheels.yml` workflow; PyPI publishing is prepared and
-  documented in `python/PACKAGING.md` but left disabled until the project is
-  registered.
+  documented in `python/PACKAGING.md`, but not enabled.
 
 Remaining:
 
 - **Dictionary-encoding control** — exposing dict encoding as a Python option.
-- Turning on the **PyPI publish** job once the package is registered.
+- **Publishing on PyPI.** The name `pyhelium` belongs to another project there, so
+  the package needs a different name first.
 
 ### Shared
 
-- **Benchmarks.** Neither binding has throughput/latency numbers. The DuckDB
-  numbers are only meaningful *after* pushdown lands, so sequence it that way.
+- **Benchmarks.** The DuckDB extension has no throughput or latency numbers.
+  pyhelium's are in [`PERFORMANCE.md`](PERFORMANCE.md) §1.6.
 - **CI depth.** CI loads the DuckDB extension and compares query results on Linux
   with DuckDB 2.0.1; the other platforms are not tested yet
   (`duckdb/ci/extension-matrix.yml`). The pyhelium wheel-build matrix now exists
@@ -137,10 +135,8 @@ Remaining:
 
 ## Type system
 
-- `f16`, `Decimal256`, `Time`, `Duration` and `Uuid` are supported since v0.3.0.
 - **`bf16`.** Only model weights use it, and Arrow, Parquet, NumPy and DuckDB have
   no type for it. Store its 16 bits as `u16` until there is a need.
-- Decimal128 / Date / Datetime semantic types already ship in v0.1.0.
 
 ## Storage backends
 

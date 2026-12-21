@@ -3,7 +3,7 @@
 //! # Feature flag: `csv`
 //!
 //! ```toml
-//! helium-schema = { features = ["csv"] }
+//! helium-columnar = { version = "0.1", features = ["schema-csv"] }
 //! ```
 //!
 //! # Algorithm

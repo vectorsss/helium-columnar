@@ -1,6 +1,5 @@
 //! Core compression framework: coders, pipelines, schema, file format.
 //!
-//! These modules were previously the top-level `helium-core` library.
 //! All public items are re-exported at the crate root for convenience.
 
 /// Schema canonicalization and BLAKE3 hashing for catalog mode.

@@ -11,7 +11,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! helium — columnar compression framework.
 //!
-//! Implements the core mechanism from `helium-design.md`:
+//! The main parts:
 //!
 //! - [`Coder`] + [`NonBlockCoder`] / [`BlockCoder`] traits with the two-way split.
 //! - [`Pipeline`] executor that statically validates non-block-then-block ordering.
@@ -23,10 +23,10 @@
 //!
 //! | Feature | Module | Description |
 //! |---|---|---|
-//! | `schema-avro` *(default)* | `schema::avro` | Avro `.avsc` → Schema |
-//! | `schema-csv` | `schema::csv` | CSV type inferrer |
-//! | `schema-json` | `schema::json` | JSON / NDJSON type inferrer |
-//! | `schema-parquet` | `schema::parquet` | Parquet schema translator |
+//! | `schema-avro` *(default)* | `schema::avro` | Avro files and `.avsc` schemas |
+//! | `schema-csv` | `schema::csv` | CSV files |
+//! | `schema-json` | `schema::json` | JSON and NDJSON files |
+//! | `schema-parquet` | `schema::parquet` | Parquet files |
 //! | `cli` | — | Enables the `helium` binary |
 //! | `arrow` | `arrow` | Arrow `ArrayRef` ↔ `LogicalColumn` bridge |
 //! | `datafusion` | `sql` | DataFusion `TableProvider` for `.he` files |
@@ -68,9 +68,7 @@ pub mod schema;
 #[cfg(feature = "datafusion")]
 pub mod sql;
 
-// Convenience re-exports — keep these matching the old helium-core public API
-// so external code that did `use helium_core::Schema` only has to swap the
-// crate name to `helium::Schema`.
+// Convenience re-exports.
 pub use codec::{
     TypedCodec, compress, compress_with, compress_with_pipeline, decompress,
     decompress_with_pipeline,

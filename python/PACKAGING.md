@@ -25,14 +25,16 @@ loads on every CPython >= 3.9 — no per-minor-version wheel needed.
   (see below).
 
 - **Per-PR smoke.** The existing `bindings` job in `ci.yml` builds the wheel
-  and runs `pytest` on every PR (now with `pyarrow` + `pandas` installed for the
-  Arrow tests). The full matrix is reserved for the wheels workflow to keep PR
+  and runs `pytest` on every PR. The full matrix is reserved for the wheels workflow to keep PR
   CI fast.
 
 ## Publishing to PyPI — manual steps (NOT yet enabled)
 
 Publishing is intentionally **not** automated until the project is registered
 on PyPI. To enable it:
+
+0. **Choose another name.** `pyhelium` on PyPI is a different project. Change `name` in
+   `pyproject.toml`; the import name can stay `pyhelium`.
 
 1. **Register the project on PyPI** (or TestPyPI first) and choose one of:
    - **Trusted publishing (recommended).** Configure a PyPI "trusted publisher"

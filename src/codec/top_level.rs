@@ -16,15 +16,12 @@ use super::header::{Hec0Header, read_header, write_header};
 ///
 /// The default pipeline for the data's type is selected automatically:
 ///
-/// | DataType      | Pipeline              |
-/// |---------------|-----------------------|
-/// | I8 / I16      | leb128 → zstd         |
-/// | I32 / I64     | delta → leb128 → zstd |
-/// | U8 / U16      | leb128 → zstd         |
-/// | U32 / U64     | delta → leb128 → zstd |
-/// | F16           | pcodec                |
-/// | F32 / F64     | gorilla → zstd        |
-/// | Bytes         | zstd                  |
+/// | DataType                 | Pipeline        |
+/// |--------------------------|-----------------|
+/// | I8 – I64, U16 – U64, F16 | pcodec          |
+/// | U8                       | leb128 → zstd   |
+/// | F32 / F64                | decimal_float   |
+/// | Bytes                    | zstd            |
 ///
 /// The output starts with the 4-byte magic `HEC0` and is round-trippable
 /// with [`decompress`] without any out-of-band metadata.

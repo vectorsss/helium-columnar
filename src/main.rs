@@ -8,6 +8,8 @@
 //! | `infer-schema` | Emit a Tier-1 default schema for the given input file |
 //! | `optimize-schema` | Emit a measured-optimal schema (runs optimizer) |
 //! | `compare` | Compression-rate table across codec terminals |
+//! | `slice` | Copy some columns of a `.he` file into a new one |
+//! | `stats` | Sizes and value ranges of the columns of a `.he` file |
 //! | `verify` | Read all columns from a `.he` file and verify integrity |
 //! | `catalog list` | List all BLAKE3 hashes registered in a catalog directory |
 //! | `catalog verify` | Verify catalog directory consistency |
@@ -136,7 +138,7 @@ enum Commands {
     /// Writes to `--out` file if specified, otherwise to stdout.
     #[command(arg_required_else_help = true)]
     InferSchema {
-        /// Input file (.csv / .json / .parquet / .avsc)
+        /// Input file (.csv / .json / .parquet / .avro / .avsc)
         input: PathBuf,
         /// Write schema JSON to this file (stdout if omitted)
         #[arg(long, value_name = "SCHEMA.json")]
@@ -157,7 +159,7 @@ enum Commands {
     /// Writes to `--out` file if specified, otherwise to stdout.
     #[command(arg_required_else_help = true)]
     OptimizeSchema {
-        /// Input file (.csv / .json / .parquet / .avsc)
+        /// Input file (.csv / .json / .parquet / .avro)
         input: PathBuf,
         /// Write schema JSON to this file (stdout if omitted)
         #[arg(long, value_name = "SCHEMA.json")]
@@ -181,7 +183,7 @@ enum Commands {
     /// Emits a Markdown table with one row per codec.
     #[command(arg_required_else_help = true)]
     Compare {
-        /// Input file (.csv / .json / .parquet)
+        /// Input file (.csv / .json / .parquet / .avro)
         input: PathBuf,
         /// Comma-separated codec names (default: zstd,lz4,snappy)
         #[arg(long, default_value = "zstd,lz4,snappy", value_name = "CODEC,...")]

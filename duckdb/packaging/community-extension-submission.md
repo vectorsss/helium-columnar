@@ -10,8 +10,8 @@ deliberate, manual action against an external repo.
 - [x] `cargo build --release` clean.
 - [x] `cargo clippy --all-targets -- -D warnings` clean.
 - [x] `bash duckdb/smoke.sh` ends with `=== All smoke tests passed ===`.
-- [x] The build/load matrix (`duckdb/ci/extension-matrix.yml`) is green for all
-      target platforms.
+- [ ] The build/load matrix (`duckdb/ci/extension-matrix.yml`) is green for all
+      target platforms. So far only `linux_amd64` runs in CI.
 - [ ] A tagged release of `helium-columnar` the extension can pin to (community
       builds run from a fixed git ref, not a local path dependency — see below).
 
@@ -25,12 +25,10 @@ helium = { path = "..", package = "helium-columnar", default-features = false }
 
 The community-extensions build system checks out *only* the extension repo at a
 pinned ref and builds it in isolation, so a `path = ".."` dependency will not
-resolve. Before submission, switch to a git or crates.io dependency pinned to a
-released ref, e.g.:
+resolve. Once the crate is on crates.io, switch to the released version:
 
 ```toml
-helium = { git = "https://github.com/helium-rs/helium", tag = "v0.2.0", \
-           package = "helium-columnar", default-features = false }
+helium = { version = "0.1", package = "helium-columnar", default-features = false }
 ```
 
 Keep the path dep for local development on a branch; flip to the pinned dep in
@@ -53,7 +51,7 @@ the submission commit.
        - <your-github-handle>
 
    repo:
-     github: helium-rs/helium
+     github: vectorsss/helium-columnar
      ref: <commit-sha-or-tag>          # the pinned ref from the step above
      # The extension crate lives in a subdirectory of the repo.
      subdirectory: duckdb

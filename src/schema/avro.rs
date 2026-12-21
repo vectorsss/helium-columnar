@@ -58,7 +58,7 @@
 //! 4. A type with no identifiable name falls back to `"unknown"`.
 //!
 //! Variant names become wire-format-frozen in the resulting Helium schema (per
-//! `Union` semantics in `helium_core`).
+//! `Union` semantics).
 //!
 //! # Limitations
 //!
@@ -717,7 +717,7 @@ fn parse_union(
 ///
 /// These names become **wire-format-frozen** variant identifiers in the
 /// resulting Helium `Union` schema. Changing them produces an incompatible
-/// schema (per `Union` semantics in `helium_core`).
+/// schema (per `Union` semantics).
 fn avro_variant_name(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),

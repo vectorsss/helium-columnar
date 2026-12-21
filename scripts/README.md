@@ -70,22 +70,16 @@ script prints the other rows and notes the Avro rows were skipped.
 ```
 format                          bytes     vs raw   vs csv.zst
 raw csv                      19697621      1.00x            -
-csv.zst (-3)                  4177224      4.72x        1.00x
-avro (deflate)                6109903      3.22x        0.68x
-avro (null)+zstd              5065726      3.89x        0.82x
-helium default                5192497      3.79x        0.80x
-helium optimized              2937033      6.71x        1.42x
+csv.zst (-3)                  4175073      4.72x        1.00x
+avro (deflate)                6105184      3.23x        0.68x
+avro (null)+zstd              5065593      3.89x        0.82x
+helium default                1653439     11.91x        2.53x
+helium optimized              1605892     12.27x        2.60x
 
-helium-optimized vs csv.zst:       +30%
-helium-optimized vs avro+zstd:     +42%
+helium-optimized vs csv.zst:       +62%
+helium-optimized vs avro+zstd:     +68%
 round-trip verify (opt.he):        OK
 ```
-
-Read: helium **default** loses to plain `csv.zst` (the per-column framing
-overhead exceeds the pipeline savings) — the **optimized** schema is the
-differentiator, beating both `csv.zst` (+30%) and the `avro+zstd` 5G
-storage anchor (+42%) on this real telemetry data. See
-[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) for the broader picture.
 
 ## `donext_benchmark_all.sh` — comprehensive (all categories × types)
 
@@ -106,11 +100,8 @@ scripts/donext_benchmark_all.sh --fetch-all 100000
 
 Args: `<dataset_dir> [max_rows]` or `--fetch-all [max_rows]` (default 100000
 rows per file). The combined table prints to stdout and is saved to
-`target/donext-benchmark-all.md`. Per-file the takeaway is consistent: helium
-**optimized** beats the `avro+zstd` 5G-storage anchor on every file type, and
-beats `csv.zst` once there are enough rows to amortize per-column framing
-(≥ ~100k; at small caps the lighter formats can win — see *When NOT to use
-Helium* in the README).
+`target/donext-benchmark-all.md`. Results are in
+[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
 
 ## `donext_format_comparison.py` — helium vs parquet vs orc vs zstd
 
@@ -129,8 +120,7 @@ python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
 Args: `<dataset_dir> [n_rows=100000]`. Both Parquet and Helium are pinned to
 zstd level 3; pyarrow's ORC writer does not expose a zstd level, so the ORC
 column uses Apache ORC's default level (the Parquet comparison is the exact one).
-On the 12 DoNext files (100k rows): Helium is smaller than Parquet on 11/12
-(median ~13%, up to 58%) and smaller than ORC on 10/12 (median ~9%).
+Results are in [`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.5.
 
 ## `vortex_comparison.py` — helium vs Vortex, Parquet and Avro
 
@@ -139,7 +129,7 @@ Measurement Reports built from the serving-cell and neighbour tables (`nested`,
 also read and write time), and on many small files with the schema inside and
 outside the file (`small`). `speed` compares write times with the same number of
 threads for both formats. Results are in
-[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.7.
+[`../docs/PERFORMANCE.md`](../docs/PERFORMANCE.md) §1.6.
 
 ```bash
 cargo build --release --features cli
