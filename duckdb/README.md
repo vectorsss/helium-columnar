@@ -187,6 +187,7 @@ on Linux with DuckDB 2.0.1.
 | `Primitive { U64 }` | `UBIGINT` |
 | `Primitive { F32 }` | `FLOAT` |
 | `Primitive { F64 }` | `DOUBLE` |
+| `Bool` | `BOOLEAN` |
 | `Utf8` | `VARCHAR` |
 | `Binary` | `BLOB` |
 | `Dictionary { T }` | same as `T` (dictionary expanded) |

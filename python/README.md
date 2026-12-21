@@ -55,8 +55,8 @@ result = pyhelium.read_he("events.he")
 print(result["label"][:3])   # ['row-0', 'row-1', 'row-2']
 ```
 
-`write_he` accepts `numpy.ndarray` (numeric → `Primitive`), `list[str]`
-(→ `Utf8`), and `list[bytes]` (→ `Binary`). `read_he` returns numpy arrays /
+`write_he` accepts `numpy.ndarray` (numeric → `Primitive`, bool → `Bool`),
+`list[str]` (→ `Utf8`), and `list[bytes]` (→ `Binary`). `read_he` returns numpy arrays /
 lists. For nullable, nested, or semantic columns use the Arrow API below;
 `read_he` raises `NotImplementedError` and points you to `read_table`.
 
@@ -140,11 +140,6 @@ window = pyhelium.read_table("big.he", stripe_range=(2, 5))
 
 ## Scope & limitations
 
-- **Map columns** do not yet round-trip through a `.he` file (the value type is
-  paired with the key column on read). This is a limitation in the main crate's
-  Map/Arrow composition, not the binding; `Struct` and `List` nesting work. The
-  corresponding test is marked `xfail`.
-- **Boolean** columns are not supported; cast them to `uint8` first.
 - **Dictionary** columns are written/read through their decoded form; the
   binding does not yet expose dictionary encoding as a Python-level option.
 - `read_he` / `write_he` remain numpy/flat only by design; use `read_table` /

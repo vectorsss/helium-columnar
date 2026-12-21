@@ -1,7 +1,7 @@
 //! Generate `.he` test fixtures that the CLI converters cannot easily produce:
 //! a `Map`-typed column, a multi-stripe `Nullable` column whose non-null values
-//! straddle stripe and chunk boundaries, and a file with nested columns, decimals and
-//! times that is long enough to need several chunks per stripe.
+//! straddle stripe and chunk boundaries, and a file with nested columns, booleans,
+//! decimals and times that is long enough to need several chunks per stripe.
 //!
 //! Used by `smoke.sh`.
 //!
@@ -209,6 +209,7 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
         timezone: zone.map(str::to_owned),
     };
     let times = |values: Vec<i64>| LogicalColumn::Datetime { values };
+    let even = |ids: &[i64]| LogicalColumn::Bool(ids.iter().map(|id| id % 2 == 0).collect());
 
     vec![
         ("id", int(), ints(ids.to_vec())),
@@ -288,6 +289,12 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
                     ),
                 ],
             }),
+        ),
+        ("flag", LogicalType::Bool, even(ids)),
+        (
+            "nflag",
+            nullable_type(LogicalType::Bool),
+            nullable(even(&present_ids)),
         ),
         ("dec4", decimal_type(4, 0), decimals(ids)),
         ("dec9", decimal_type(9, 2), decimals(ids)),

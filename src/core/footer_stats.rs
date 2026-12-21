@@ -48,9 +48,9 @@ pub(super) const MAX_BLOOM_BYTES: usize = 1024 * 1024;
 ///
 /// # Wire-format stability
 ///
-/// All existing variant names (`i8`..`binary`) are frozen.  The three semantic
-/// variants added in the recursive-schema era (`decimal128`, `date`, `datetime`) are
-/// likewise frozen — do not rename them.
+/// All existing variant names (`i8`..`binary`) are frozen.  The semantic
+/// variants (`bool`, `decimal128`, `date`, `datetime`) are likewise frozen — do not
+/// rename them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MinMaxValue {
@@ -70,6 +70,8 @@ pub enum MinMaxValue {
     U32(u32),
     /// Unsigned 64-bit integer.
     U64(u64),
+    /// Boolean. `false` is less than `true`.
+    Bool(bool),
     /// 32-bit float (NaN excluded — if all values were NaN the field is absent).
     F32(f32),
     /// 64-bit float (NaN excluded — if all values were NaN the field is absent).
@@ -343,6 +345,7 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
         MinMaxValue::U16(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::U32(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::U64(x) => x.to_le_bytes().to_vec(),
+        MinMaxValue::Bool(x) => vec![u8::from(*x)],
         MinMaxValue::F32(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::F64(x) => x.to_le_bytes().to_vec(),
         MinMaxValue::Utf8(s) => s.as_bytes().to_vec(),
@@ -450,7 +453,8 @@ fn build_filter(
 /// The physical leaf that holds a column's values, for types with at most one
 /// value per row that filters can track.
 ///
-/// `None` for nested types and `Decimal128`, whose value is split in two leaves.
+/// `None` for nested types, for `Decimal128`, whose value is split in two leaves, and
+/// for `Bool`, whose min/max already say which values occur.
 pub(crate) fn equality_leaf(lt: &LogicalType) -> Option<usize> {
     match lt {
         LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
@@ -484,6 +488,7 @@ fn mmv_discriminant(v: &MinMaxValue) -> u8 {
         MinMaxValue::Decimal128 { .. } => 12,
         MinMaxValue::Date { .. } => 13,
         MinMaxValue::Datetime { .. } => 14,
+        MinMaxValue::Bool(_) => 15,
     }
 }
 
@@ -511,6 +516,7 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
         (U16(x), U16(y)) => x.cmp(y),
         (U32(x), U32(y)) => x.cmp(y),
         (U64(x), U64(y)) => x.cmp(y),
+        (Bool(x), Bool(y)) => x.cmp(y),
         (F32(x), F32(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (F64(x), F64(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
         (Utf8(x), Utf8(y)) => x.cmp(y),
@@ -578,6 +584,7 @@ impl std::hash::Hash for MinMaxValue {
             MinMaxValue::U16(v) => v.hash(state),
             MinMaxValue::U32(v) => v.hash(state),
             MinMaxValue::U64(v) => v.hash(state),
+            MinMaxValue::Bool(v) => v.hash(state),
             // For floats: use bit representation so NaN==NaN and -0==+0 are distinct.
             MinMaxValue::F32(v) => v.to_bits().hash(state),
             MinMaxValue::F64(v) => v.to_bits().hash(state),
@@ -972,6 +979,12 @@ pub(super) fn compute_stats_for_logical_column(
                 result.extend(compute_stats_for_logical_column(col, spec_lt));
             }
             result
+        }
+        // --- Bool ---
+        (LogicalColumn::Bool(values), LogicalType::Bool) => {
+            let min = values.iter().min().map(|&v| MinMaxValue::Bool(v));
+            let max = values.iter().max().map(|&v| MinMaxValue::Bool(v));
+            vec![(min, max, Some(0))]
         }
         // --- Decimal128: two I64 leaves; stats on both raw halves.
         //     Store as typed Decimal128 variants for correct value-level comparison.

@@ -164,6 +164,9 @@ fn write(
         (Type::Binary, Column::Binary(blobs)) => {
             write_bytes(target.flat(), rows, |r| Ok(at(blobs, r)?.as_slice()))
         }
+        (Type::Bool, Column::Bool(values)) => {
+            write_values(target.flat(), rows, |r| at(values, r).copied())
+        }
         (Type::Decimal128 { precision, .. }, Column::Decimal128 { values }) => {
             write_decimals(target.flat(), *precision, values, rows)
         }

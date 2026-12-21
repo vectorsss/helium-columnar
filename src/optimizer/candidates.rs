@@ -88,6 +88,20 @@ pub fn structural_candidates(
         }
 
         // -----------------------------------------------------------------------
+        // U8 values of a Bool column. pcodec is best for nearly all data;
+        // bitpack finds patterns that repeat, such as true, false, true, false.
+        // -----------------------------------------------------------------------
+        "bool" => {
+            vec![
+                LeafCandidate::new("bool:pcodec", vec![CoderSpec::new("pcodec")]),
+                LeafCandidate::new(
+                    "bool:bitpack_auto",
+                    vec![CoderSpec::new("bitpack_auto"), tc()],
+                ),
+            ]
+        }
+
+        // -----------------------------------------------------------------------
         // U8 tag column (Union).  Low cardinality — RLE is usually best.
         // -----------------------------------------------------------------------
         "tag" => {

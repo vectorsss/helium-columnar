@@ -29,6 +29,7 @@
 //! | `Struct { fields }` | `Struct(fields)` |
 //! | `Union { variants }` | `Union(variants, dense)` — dense union |
 //! | `Dictionary { inner }` | `Dictionary(UInt32, inner)` |
+//! | `Bool` | `Boolean` |
 //!
 //! # Null handling
 //!

@@ -837,6 +837,18 @@ pub fn json_values_to_logical_column(
             Ok(LogicalColumn::Utf8(strings))
         }
 
+        LogicalType::Bool => {
+            let bools: Vec<bool> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match v {
+                    serde_json::Value::Bool(b) => Ok(*b),
+                    other => bail!("row {i}: expected true or false, got {other}"),
+                })
+                .collect::<anyhow::Result<_>>()?;
+            Ok(LogicalColumn::Bool(bools))
+        }
+
         LogicalType::Binary => {
             // Binary values are hex-encoded strings (mirrors write_json's hex_encode).
             let blobs: Vec<Vec<u8>> = values
@@ -1061,7 +1073,7 @@ pub fn json_values_to_logical_column(
 /// Matching priority (first match wins):
 /// 1. Null values are handled by the caller (prefer Nullable variant).
 /// 2. Number → Primitive variant.
-/// 3. Bool → Primitive(U8) variant, else Utf8.
+/// 3. Bool → Bool variant.
 /// 4. String → Utf8 variant.
 /// 5. Object → Struct or Map variant.
 /// 6. Array → List variant.
@@ -1073,7 +1085,7 @@ fn pick_union_variant(
         matches!(
             (val, lt),
             (serde_json::Value::Number(_), LogicalType::Primitive { .. })
-                | (serde_json::Value::Bool(_), LogicalType::Primitive { .. })
+                | (serde_json::Value::Bool(_), LogicalType::Bool)
                 | (serde_json::Value::String(_), LogicalType::Utf8)
                 | (serde_json::Value::String(_), LogicalType::Binary)
                 | (serde_json::Value::Object(_), LogicalType::Struct { .. })
@@ -1219,7 +1231,8 @@ fn parquet_field_to_string(f: &parquet::record::Field) -> String {
 /// - `Primitive { data_type }`
 /// - `Utf8`
 /// - `Binary`
-/// - `Nullable { inner: Primitive | Utf8 | Binary }`
+/// - `Bool`
+/// - `Nullable { inner: Primitive | Bool | Utf8 | Binary }`
 ///
 /// Other types return an error with a clear message.
 pub fn strings_to_logical_column(
@@ -1244,6 +1257,13 @@ pub fn strings_to_logical_column(
                 Ok(LogicalColumn::Nullable {
                     present,
                     value: Box::new(LogicalColumn::Primitive(cd)),
+                })
+            }
+            LogicalType::Bool => {
+                let (present, non_null_strs) = split_nullable(values, nulls);
+                Ok(LogicalColumn::Nullable {
+                    present,
+                    value: Box::new(parse_bools(&non_null_strs)?),
                 })
             }
             LogicalType::Utf8 => {
@@ -1276,7 +1296,7 @@ pub fn strings_to_logical_column(
             }
             inner => bail!(
                 "unsupported nullable inner type for data loading: {:?} \
-                 (only Primitive / Utf8 / Binary are supported for flat-file loading)",
+                 (only Primitive / Bool / Utf8 / Binary are supported for flat-file loading)",
                 inner
             ),
         },
@@ -1296,6 +1316,7 @@ pub fn strings_to_logical_column(
             Ok(reshape_to_schema_type(inner_col, lt)?)
         }
         // Semantic types: parse from string representation.
+        LogicalType::Bool => parse_bools(values),
         LogicalType::Decimal128 { .. } => {
             let v: Vec<i128> = values
                 .iter()
@@ -1355,6 +1376,19 @@ pub fn strings_to_logical_column(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn parse_bools(values: &[String]) -> anyhow::Result<LogicalColumn> {
+    let bools: Vec<bool> = values
+        .iter()
+        .enumerate()
+        .map(|(i, s)| match s.as_str() {
+            "true" | "True" | "TRUE" | "1" => Ok(true),
+            "false" | "False" | "FALSE" | "0" => Ok(false),
+            _ => bail!("row {i}: expected true or false, got {s:?}"),
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(LogicalColumn::Bool(bools))
+}
 
 /// Split nullable: return `(present_bitmap, non_null_values)`.
 ///
@@ -1433,6 +1467,7 @@ pub fn raw_bytes(lc: &LogicalColumn) -> usize {
         LogicalColumn::Union { tags, variants } => {
             tags.len() + variants.iter().map(|(_, lc)| raw_bytes(lc)).sum::<usize>()
         }
+        LogicalColumn::Bool(v) => v.len(),
         // Semantic types: fixed-width payloads.
         LogicalColumn::Decimal128 { values } => values.len() * 16,
         LogicalColumn::Date32 { values } => values.len() * 4,

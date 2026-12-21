@@ -17,7 +17,7 @@
 //!
 //! | Avro type | Helium `LogicalType` |
 //! |---|---|
-//! | `boolean` | `Primitive(U8)` (0 = false, 1 = true) |
+//! | `boolean` | `Bool` |
 //! | `int` | `Primitive(I32)` |
 //! | `long` | `Primitive(I64)` |
 //! | `float` | `Primitive(F32)` |
@@ -302,9 +302,7 @@ fn parse_type_string(s: &str, ctx: &mut ParseContext, depth: usize) -> Result<Lo
             column: "<root>".into(),
             reason: "Avro \"null\" type is only valid inside a union".into(),
         }),
-        "boolean" => Ok(LogicalType::Primitive {
-            data_type: DataType::U8,
-        }),
+        "boolean" => Ok(LogicalType::Bool),
         "int" => Ok(LogicalType::Primitive {
             data_type: DataType::I32,
         }),
@@ -371,9 +369,7 @@ fn parse_type_object(
             column: "<root>".into(),
             reason: "Avro \"null\" type is only valid inside a union".into(),
         }),
-        "boolean" => Ok(LogicalType::Primitive {
-            data_type: DataType::U8,
-        }),
+        "boolean" => Ok(LogicalType::Bool),
         "int" => {
             match logical_type {
                 Some("date") => Ok(LogicalType::Date {
@@ -776,7 +772,7 @@ fn avro_variant_name(v: &serde_json::Value) -> String {
 /// | `["null", T]` / `[T, "null"]` | `Nullable { inner: T }` |
 /// | `["null", A, B, ...]` | `Nullable { inner: Union { variants } }` |
 /// | `[A, B, ...]` (no null) | `Union { variants }` |
-/// | `boolean` | `Primitive(U8)` |
+/// | `boolean` | `Bool` |
 /// | `int` / `long` | `Primitive(I32 / I64)` |
 /// | `float` / `double` | `Primitive(F32 / F64)` |
 /// | `bytes` / `fixed` | `Binary` |
@@ -896,9 +892,9 @@ where
 /// | `Map { key: Utf8, value }` | `map` (non-Utf8 key is an error) |
 /// | `Nullable { inner }` | `["null", inner_type]` union |
 /// | `Union { variants }` | multi-variant union |
-/// | `Primitive(U8)` | `boolean` |
-/// | `Primitive(I32)` | `int` |
-/// | `Primitive(I64 / U64)` | `long` |
+/// | `Bool` | `boolean` |
+/// | `Primitive(I8 / I16 / I32 / U8 / U16)` | `int` |
+/// | `Primitive(I64 / U32 / U64)` | `long` |
 /// | `Primitive(F32)` | `float` |
 /// | `Primitive(F64)` | `double` |
 /// | `Utf8` / `Dictionary { inner: Utf8 }` | `string` |
@@ -1358,6 +1354,20 @@ fn avro_values_to_logical_column(
             }
             Ok(LogicalColumn::Decimal128 { values: out })
         }
+        LogicalType::Bool => {
+            let v: Vec<bool> = values
+                .iter()
+                .enumerate()
+                .map(|(i, val)| match val {
+                    AV::Boolean(b) => Ok(*b),
+                    other => Err(HeliumError::Format(format!(
+                        "row {i}: expected an Avro boolean, got {}",
+                        avro_value_kind(other)
+                    ))),
+                })
+                .collect::<Result<_>>()?;
+            Ok(LogicalColumn::Bool(v))
+        }
         LogicalType::Date {
             unit: DateUnit::Days,
         } => {
@@ -1450,17 +1460,14 @@ fn pick_union_variant_by_shape(
     let shape_matches = |lt: &LogicalType, v: &AV| -> bool {
         matches!(
             (lt, v),
-            (
-                LogicalType::Primitive {
-                    data_type: DataType::U8
-                },
-                AV::Boolean(_)
-            ) | (
-                LogicalType::Primitive {
-                    data_type: DataType::I32
-                },
-                AV::Int(_)
-            ) | (LogicalType::Primitive { .. }, AV::Long(_))
+            (LogicalType::Bool, AV::Boolean(_))
+                | (
+                    LogicalType::Primitive {
+                        data_type: DataType::I32
+                    },
+                    AV::Int(_)
+                )
+                | (LogicalType::Primitive { .. }, AV::Long(_))
                 | (
                     LogicalType::Primitive {
                         data_type: DataType::F32
@@ -1710,6 +1717,7 @@ fn helium_lt_to_avro_json(lt: &LogicalType, context: &str) -> Result<serde_json:
         // Dictionary{inner} — serialize as the inner type (expand on Avro round-trip).
         LogicalType::Dictionary { inner } => helium_lt_to_avro_json(inner, context),
 
+        LogicalType::Bool => Ok(serde_json::Value::String("boolean".into())),
         // Semantic types — emit Avro logical type annotations.
         LogicalType::Decimal128 { precision, scale } => Ok(serde_json::json!({
             "type": "bytes",
@@ -1752,8 +1760,7 @@ fn helium_lt_to_avro_json(lt: &LogicalType, context: &str) -> Result<serde_json:
 
 fn helium_dt_to_avro_type_name(dt: DataType) -> &'static str {
     match dt {
-        DataType::U8 => "boolean",
-        DataType::I8 | DataType::I16 | DataType::I32 | DataType::U16 => "int",
+        DataType::I8 | DataType::I16 | DataType::I32 | DataType::U8 | DataType::U16 => "int",
         DataType::I64 | DataType::U32 | DataType::U64 => "long",
         DataType::F32 => "float",
         DataType::F64 => "double",
@@ -1773,8 +1780,8 @@ fn logical_column_to_avro_value(
     use apache_avro::types::Value as AV;
 
     match (view.col, lt) {
-        (LogicalColumn::Primitive(cd), LogicalType::Primitive { data_type }) => {
-            Ok(column_data_row_to_avro(cd, *data_type, row_idx))
+        (LogicalColumn::Primitive(cd), LogicalType::Primitive { .. }) => {
+            Ok(column_data_row_to_avro(cd, row_idx))
         }
         (LogicalColumn::Utf8(v), LogicalType::Utf8) => {
             Ok(AV::String(v.get(row_idx).cloned().unwrap_or_default()))
@@ -1853,6 +1860,9 @@ fn logical_column_to_avro_value(
             logical_column_to_avro_value(&view.children[0], inner, *slot as usize)
         }
         // Semantic types
+        (LogicalColumn::Bool(v), LogicalType::Bool) => {
+            Ok(AV::Boolean(v.get(row_idx).copied().unwrap_or(false)))
+        }
         (LogicalColumn::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
             // Represent as Avro Bytes (big-endian two's-complement i128).
             let v = values.get(row_idx).copied().unwrap_or(0i128);
@@ -1886,13 +1896,10 @@ fn logical_column_to_avro_value(
     }
 }
 
-fn column_data_row_to_avro(cd: &ColumnData, dt: DataType, row: usize) -> apache_avro::types::Value {
+fn column_data_row_to_avro(cd: &ColumnData, row: usize) -> apache_avro::types::Value {
     use apache_avro::types::Value as AV;
     match cd {
-        ColumnData::U8(v) => match dt {
-            DataType::U8 => AV::Boolean(*v.get(row).unwrap_or(&0) != 0),
-            _ => AV::Int(*v.get(row).unwrap_or(&0) as i32),
-        },
+        ColumnData::U8(v) => AV::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::I8(v) => AV::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::I16(v) => AV::Int(*v.get(row).unwrap_or(&0) as i32),
         ColumnData::I32(v) => AV::Int(*v.get(row).unwrap_or(&0)),
@@ -1955,6 +1962,7 @@ fn logical_column_row_count(lc: &LogicalColumn) -> usize {
             .map(|(_, lc)| logical_column_row_count(lc))
             .unwrap_or(0),
         LogicalColumn::Union { tags, .. } => tags.len(),
+        LogicalColumn::Bool(v) => v.len(),
         LogicalColumn::Decimal128 { values } => values.len(),
         LogicalColumn::Date32 { values } => values.len(),
         LogicalColumn::Date64 { values } => values.len(),

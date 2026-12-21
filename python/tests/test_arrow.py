@@ -125,6 +125,38 @@ def test_map_column(tmp_path):
     assert out.equals(tab)
 
 
+@pytest.mark.parametrize("optimize", [True, False])
+def test_bool_columns(tmp_path, optimize):
+    rows = 5000
+    tab = pa.table({
+        "random": pa.array(np.random.default_rng(3).random(rows) < 0.1),
+        "constant": pa.array([True] * rows),
+        "alternating": pa.array([i % 2 == 0 for i in range(rows)]),
+        "nullable": pa.array([None if i % 3 == 0 else i % 7 == 0 for i in range(rows)]),
+        "nulls": pa.nulls(rows, pa.bool_()),
+        "struct": pa.array([{"b": i % 5 == 0} for i in range(rows)]),
+    })
+    path = str(tmp_path / "bool.he")
+    pyhelium.write_table(path, tab, optimize=optimize, stripe_rows=1999)
+    assert pyhelium.read_table(path).equals(tab)
+    # Arrow stores booleans as bits, which may start in the middle of a byte.
+    pyhelium.write_table(path, tab.slice(3, 1001), optimize=optimize)
+    assert pyhelium.read_table(path).equals(tab.slice(3, 1001))
+
+
+def test_pandas_bool_columns(tmp_path):
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame({
+        "plain": [True, False, True],
+        "nullable": pd.array([True, None, False], dtype="boolean"),
+    })
+    path = str(tmp_path / "bool.he")
+    pyhelium.write_table(path, df)
+    back = pyhelium.read_table(path)
+    assert back["plain"].to_pylist() == [True, False, True]
+    assert back["nullable"].to_pylist() == [True, None, False]
+
+
 # ---------------------------------------------------------------------------
 # Semantic types: Date, Datetime, Decimal
 # ---------------------------------------------------------------------------
@@ -469,6 +501,7 @@ def test_zstd_level_kwarg(tmp_path):
     [
         (pa.int64(), [[1, None, 3], None, [], [None]]),
         (pa.string(), [["a", None], None, [""], [None]]),
+        (pa.bool_(), [[True, None, False], None, [], [None]]),
         (pa.timestamp("ms"), [[1, None], None]),
         (pa.struct([("a", pa.int64())]), [[{"a": 1}, None], [{"a": None}]]),
         (pa.list_(pa.int64()), [[[1, None], None], [[]], None]),

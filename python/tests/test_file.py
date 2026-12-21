@@ -57,6 +57,17 @@ def test_all_numeric_dtypes(tmp_path):
         assert out[name].dtype == arr.dtype, f"dtype mismatch in {name}"
 
 
+def test_bool_column(tmp_path):
+    flags = np.arange(3000) % 7 == 0
+    path = str(tmp_path / "bool.he")
+    # Every second value, so the array is not contiguous.
+    pyhelium.write_he(path, {"flag": flags, "half": np.repeat(flags, 2)[::2]})
+    out = pyhelium.read_he(path)
+    for name in ["flag", "half"]:
+        assert out[name].dtype == np.bool_
+        np.testing.assert_array_equal(out[name], flags)
+
+
 # ---------------------------------------------------------------------------
 # String (Utf8) column
 # ---------------------------------------------------------------------------

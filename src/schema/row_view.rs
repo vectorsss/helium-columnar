@@ -134,6 +134,7 @@ impl<'a> RowView<'a> {
             LogicalColumn::Primitive(_)
             | LogicalColumn::Utf8(_)
             | LogicalColumn::Binary(_)
+            | LogicalColumn::Bool(_)
             | LogicalColumn::Decimal128 { .. }
             | LogicalColumn::Date32 { .. }
             | LogicalColumn::Date64 { .. }

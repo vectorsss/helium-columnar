@@ -368,15 +368,10 @@ fn json_flat_int_string() {
 }
 
 #[test]
-fn json_boolean_becomes_u8() {
+fn json_boolean_becomes_bool() {
     let json = r#"[{"flag": true}, {"flag": false}]"#;
     let schema = schema_from_json_str(json).expect("infer");
-    assert_eq!(
-        schema.columns[0].logical_type,
-        LogicalType::Primitive {
-            data_type: DataType::U8
-        }
-    );
+    assert_eq!(schema.columns[0].logical_type, LogicalType::Bool);
 }
 
 #[test]
@@ -618,14 +613,9 @@ fn parquet_float_double_columns() {
 }
 
 #[test]
-fn parquet_boolean_becomes_u8() {
+fn parquet_boolean_becomes_bool() {
     let schema = helium_from_parquet_str("message m { required boolean flag; }");
-    assert_eq!(
-        schema.columns[0].logical_type,
-        LogicalType::Primitive {
-            data_type: DataType::U8
-        }
-    );
+    assert_eq!(schema.columns[0].logical_type, LogicalType::Bool);
 }
 
 #[test]

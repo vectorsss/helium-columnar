@@ -10,6 +10,7 @@
 //! - `Nullable { inner }`: 1 (present bitmap) + `inner.expected_encodings_len()`.
 //! - `Union { variants }`: 1 (tag) + sum of each variant's `expected_encodings_len()`.
 //! - `Dictionary { inner }`: `inner.expected_encodings_len()` + 1 (indices leaf).
+//! - `Bool`: 1 — `[values: U8]`.
 //! - `Decimal128`: 2 — `[high: I64, low: I64]`.
 //! - `Date { Days }`: 1 — `[values: I32]`.
 //! - `Date { Millis }`: 1 — `[values: I64]`.
@@ -250,6 +251,13 @@ pub enum LogicalType {
     // enum member names for `DateUnit` / `TimeUnit` are wire-format-frozen
     // the same way coder IDs are — never rename or repurpose them.
     // -----------------------------------------------------------------------
+    /// True or false.
+    ///
+    /// **Wire-format-frozen**: on-disk JSON `{"kind":"bool"}`.
+    ///
+    /// Physical leaf: `[values: U8]` (1 = true, 0 = false).
+    Bool,
+
     /// Fixed-precision decimal backed by a 128-bit integer split into two
     /// `i64` leaves (`high` = upper 64 bits, `low` = lower 64 bits, both
     /// as signed two's-complement with the high word carrying the sign).
@@ -421,6 +429,10 @@ impl LogicalType {
                 result
             }
             // Semantic type extensions — decompose into existing primitive leaves.
+            Self::Bool => vec![PhysicalField {
+                role: "values".to_string(),
+                data_type: DataType::U8,
+            }],
             Self::Decimal128 { .. } => vec![
                 PhysicalField {
                     role: "high".to_string(),
@@ -677,6 +689,11 @@ impl ColumnSpec {
             LogicalType::Decimal128 { precision, scale },
             vec![high_enc, low_enc],
         )
+    }
+
+    /// Boolean column. `enc` is the pipeline for its U8 leaf.
+    pub fn bool(name: impl Into<String>, enc: Vec<CoderSpec>) -> Self {
+        Self::new(name, LogicalType::Bool, vec![enc])
     }
 
     /// Date column backed by `i32` days (matches Arrow `Date32`).
@@ -1263,6 +1280,9 @@ pub enum LogicalColumn {
     },
 
     // Semantic type extensions — mirrors the `LogicalType` additions.
+    /// A column of booleans.
+    Bool(Vec<bool>),
+
     /// Fixed-precision 128-bit decimal. Each `i128` value is the integer
     /// representation (value × 10^(-scale)).  On write this is split into
     /// two `i64` physical leaves (high 64 bits + low 64 bits); on read they
@@ -1319,6 +1339,7 @@ impl LogicalColumn {
             Self::Nullable { present, .. } => present.len(),
             Self::Union { tags, .. } => tags.len(),
             // Semantic types
+            Self::Bool(v) => v.len(),
             Self::Decimal128 { values } => values.len(),
             Self::Date32 { values } => values.len(),
             Self::Date64 { values } => values.len(),
@@ -1546,7 +1567,7 @@ impl LogicalColumn {
                         value.row_count()
                     )));
                 }
-                let mut result = vec![ColumnData::U8(present_to_bytes(&present))];
+                let mut result = vec![ColumnData::U8(bools_to_bytes(&present))];
                 result.extend(value.decompose(inner).map_err(|e| match e {
                     HeliumError::Schema { reason, .. } => {
                         schema_error(&format!("in Nullable inner: {reason}"))
@@ -1609,6 +1630,10 @@ impl LogicalColumn {
                     })?);
                 }
                 Ok(result)
+            }
+            // --- Bool → U8 ---
+            (Self::Bool(values), LogicalType::Bool) => {
+                Ok(vec![ColumnData::U8(bools_to_bytes(&values))])
             }
             // --- Decimal128 ---
             (Self::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
@@ -1796,7 +1821,7 @@ impl LogicalColumn {
                     it.next()
                         .ok_or_else(|| schema_error("Nullable present missing"))?,
                 )?;
-                let present = bytes_to_present(&present_bytes, row_count)?;
+                let present = bytes_to_bools(&present_bytes, row_count, "present")?;
                 let present_count = present.iter().filter(|&&p| p).count();
                 let inner_parts: Vec<ColumnData> = it.collect();
                 let value = LogicalColumn::compose(inner_parts, inner, present_count).map_err(
@@ -1850,6 +1875,12 @@ impl LogicalColumn {
                     tags: tag_bytes,
                     variants: result_variants,
                 })
+            }
+            // --- Decimal128 ---
+            LogicalType::Bool => {
+                let mut it = parts.into_iter();
+                let bytes = expect_u8(take_part(&mut it)?)?;
+                Ok(Self::Bool(bytes_to_bools(&bytes, row_count, "Bool")?))
             }
             // --- Decimal128 ---
             LogicalType::Decimal128 { .. } => {
@@ -1951,9 +1982,10 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
     }
     match lt {
         // Primitive leaf: row count = length of the single leaf.
-        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
-            Ok(parts[0].len())
-        }
+        LogicalType::Primitive { .. }
+        | LogicalType::Bool
+        | LogicalType::Date { .. }
+        | LogicalType::Datetime { .. } => Ok(parts[0].len()),
         // Decimal128 has two I64 leaves of equal length.
         LogicalType::Decimal128 { .. } => Ok(parts[0].len()),
         // Utf8 / Binary: first leaf is offsets; n rows → n+1 offsets.
@@ -2104,14 +2136,14 @@ fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
     Ok(())
 }
 
-fn present_to_bytes(present: &[bool]) -> Vec<u8> {
-    present.iter().map(|&b| b as u8).collect()
+fn bools_to_bytes(values: &[bool]) -> Vec<u8> {
+    values.iter().map(|&b| b as u8).collect()
 }
 
-fn bytes_to_present(bytes: &[u8], row_count: usize) -> Result<Vec<bool>> {
+fn bytes_to_bools(bytes: &[u8], row_count: usize, what: &str) -> Result<Vec<bool>> {
     if bytes.len() != row_count {
         return Err(schema_error(&format!(
-            "present column length {} != row_count {row_count}",
+            "{what} column length {} != row_count {row_count}",
             bytes.len()
         )));
     }
@@ -2244,6 +2276,7 @@ impl LogicalColumn {
             Self::Binary(v) => Ok(Self::Binary(v[start..start + len].to_vec())),
 
             // ---- Semantic leaf types -----------------------------------------
+            Self::Bool(v) => Ok(Self::Bool(v[start..start + len].to_vec())),
             Self::Decimal128 { values } => Ok(Self::Decimal128 {
                 values: values[start..start + len].to_vec(),
             }),

@@ -8,7 +8,8 @@
 //!
 //! | Physical column type | Default pipeline |
 //! |---|---|
-//! | `U8` — booleans, present bitmaps, union tags | `leb128 → zstd` |
+//! | `U8` — present bitmaps, union tags | `leb128 → zstd` |
+//! | `Bool` | `pcodec` |
 //! | `I8`–`I64`, `U16`–`U64` — integer **data** | `pcodec` |
 //! | `F32`, `F64` — floating-point **data** | `decimal_float` |
 //! | `Bytes` — string/binary data payloads | `zstd` |
@@ -64,6 +65,9 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
         LogicalType::Struct { .. } => vec![],
 
         // Semantic type extensions.
+        // Bool: one U8 leaf. pcodec needs at most one bit per value, and less when
+        // values repeat.
+        LogicalType::Bool => vec![vec![CoderSpec::new("pcodec")]],
         // Decimal128: two I64 leaves (high + low), both use the integer pipeline.
         LogicalType::Decimal128 { .. } => vec![
             prim_coders(DataType::I64), // high
@@ -106,17 +110,16 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
 /// (see [`offset_coders`]).
 pub(crate) fn prim_coders(dt: DataType) -> Vec<CoderSpec> {
     match dt {
-        // present bitmaps / union tags / booleans surface as U8; they don't
-        // benefit from pcodec's numeric modes — keep the light boolean pipeline.
+        // present bitmaps / union tags surface as U8; keep the light pipeline.
         DataType::U8 => u8_coders(),
         DataType::F32 | DataType::F64 => vec![CoderSpec::new("decimal_float")],
         _ => vec![CoderSpec::new("pcodec")],
     }
 }
 
-/// Pipeline for `U8` columns (present bitmaps, union tags, booleans).
+/// Pipeline for `U8` columns (present bitmaps, union tags).
 ///
-/// Skips `delta` — 0/1 boolean values and small tag indices don't benefit from
+/// Skips `delta` — 0/1 values and small tag indices don't benefit from
 /// differencing (delta of alternating 0/1 produces large unsigned wraps).
 pub(crate) fn u8_coders() -> Vec<CoderSpec> {
     vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")]

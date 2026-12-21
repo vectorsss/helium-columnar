@@ -163,6 +163,7 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
         }
 
         // Semantic type extensions.
+        LogicalType::Bool => ArrowDataType::Boolean,
         // Arrow uses `u8` for precision and `i8` for scale; precision fits u8 (1..=38);
         // scale fits i8 (0..=precision ≤ 38 ≤ 127).
         LogicalType::Decimal128 { precision, scale } => {
@@ -319,6 +320,7 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
         }
 
         // Semantic type extensions.
+        ArrowDataType::Boolean => Ok(LogicalType::Bool),
         ArrowDataType::Decimal128(precision, scale) => {
             // Arrow scale is i8 (can be negative for "super-integer" scaling);
             // Helium restricts to 0..=precision. Reject negative scale.
@@ -357,7 +359,7 @@ fn arrow_data_type_to_helium(dt: &ArrowDataType) -> Result<LogicalType> {
             column: "<arrow_schema>".into(),
             reason: format!(
                 "Arrow DataType {other} has no Helium equivalent; \
-                 supported types include all integers, floats, Utf8, Binary, \
+                 supported types include all integers, floats, Boolean, Utf8, Binary, \
                  Decimal128, Date32/64, Timestamp, List, Map, Struct, Union"
             ),
         }),

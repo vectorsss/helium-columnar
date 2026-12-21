@@ -1848,6 +1848,16 @@ fn concat_logical_columns(pieces: Vec<LogicalColumn>, lt: &LogicalType) -> Resul
         }
 
         // Semantic types: simple Vec concatenation.
+        LogicalType::Bool => {
+            let mut all: Vec<bool> = Vec::new();
+            for p in pieces {
+                let LC::Bool(values) = p else {
+                    return Err(schema_err("concat: expected Bool pieces"));
+                };
+                all.extend(values);
+            }
+            Ok(LC::Bool(all))
+        }
         LogicalType::Decimal128 { .. } => {
             let mut all: Vec<i128> = Vec::new();
             for p in pieces {

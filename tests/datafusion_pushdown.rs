@@ -673,6 +673,42 @@ fn range_filters_skip_stripes_of_dictionary_columns() {
     assert_eq!(keep(col("s").gt(lit("v10"))), Some(vec![1, 2]));
 }
 
+#[test]
+fn filters_on_booleans_skip_stripes() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let schema = Schema::new(vec![
+        ColumnSpec::bool("a", vec![CoderSpec::new("pcodec")]),
+        ColumnSpec::nullable(
+            "b",
+            LogicalType::Bool,
+            vec![vec![CoderSpec::new("pcodec")]; 2],
+        ),
+    ]);
+    let registry = CoderRegistry::default();
+    let file = std::fs::File::create(tmp.path()).expect("create file");
+    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    // Only false, only true, and both.
+    for values in [vec![false; 9], vec![true; 9], vec![true, false, true]] {
+        let nullable = LogicalColumn::Nullable {
+            present: [vec![false], vec![true; values.len() - 1]].concat(),
+            value: Box::new(LogicalColumn::Bool(values[1..].to_vec())),
+        };
+        w.write_column("a", LogicalColumn::Bool(values))
+            .expect("write_column");
+        w.write_column("b", nullable).expect("write_column");
+        w.finish_stripe().expect("finish_stripe");
+    }
+    w.finish().expect("finish");
+
+    let keep = |filter| tokio_run!(get_keep_stripes(tmp.path(), filter));
+    for name in ["a", "b"] {
+        assert_eq!(keep(col(name)), Some(vec![1, 2]));
+        assert_eq!(keep(!col(name)), Some(vec![0, 2]));
+        assert_eq!(keep(col(name).eq(lit(true))), Some(vec![1, 2]));
+        assert_eq!(keep(col(name).not_eq(lit(true))), Some(vec![0, 2]));
+    }
+}
+
 /// DataFusion's math functions do not accept dictionaries of numbers.
 #[test]
 fn math_works_on_dictionary_floats() {

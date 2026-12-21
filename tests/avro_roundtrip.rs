@@ -43,13 +43,8 @@ fn lt_err(avsc: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn boolean_to_u8() {
-    assert_eq!(
-        lt(r#""boolean""#),
-        LogicalType::Primitive {
-            data_type: DataType::U8
-        }
-    );
+fn boolean_to_bool() {
+    assert_eq!(lt(r#""boolean""#), LogicalType::Bool);
 }
 
 #[test]

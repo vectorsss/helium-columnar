@@ -258,6 +258,7 @@ fn default_data_coders() -> Vec<CoderSpec> {
 ///
 /// Supports:
 /// - `numpy.ndarray` (numeric dtypes) → `Primitive`
+/// - `numpy.ndarray` (bool) → `Bool`
 /// - `list[str]` → `Utf8`
 /// - `list[bytes]` → `Binary`
 ///
@@ -270,6 +271,12 @@ fn extract_logical_column(
     // --- numpy ndarray path ---
     // Check if the object has a `dtype` attribute (numpy-like).
     if value.hasattr("dtype")? && value.hasattr("ravel")? {
+        if value.getattr("dtype")?.getattr("kind")?.extract::<String>()? == "b" {
+            let flat: PyReadonlyArray1<bool> = value.call_method0("ravel")?.extract()?;
+            let col = LogicalColumn::Bool(flat.as_slice()?.to_vec());
+            let spec = ColumnSpec::bool("__placeholder__", vec![CoderSpec::new("pcodec")]);
+            return Ok((col, spec));
+        }
         let cd = array_to_column_data(py, value)?;
         let data_type = cd.data_type();
         let col = LogicalColumn::Primitive(cd);
@@ -338,7 +345,7 @@ fn extract_logical_column(
     }
 
     Err(PyTypeError::new_err(
-        "column values must be a numpy.ndarray (numeric) or a list of str/bytes",
+        "column values must be a numpy.ndarray (numeric or bool) or a list of str/bytes",
     ))
 }
 
@@ -414,6 +421,7 @@ fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<PyObject> {
 ///     Column name → column values.  Values may be:
 ///
 ///     - ``numpy.ndarray`` with a numeric dtype → ``Primitive`` column.
+///     - ``numpy.ndarray`` of bool → ``Bool`` column.
 ///     - ``list[str]`` → ``Utf8`` column.
 ///     - ``list[bytes]`` → ``Binary`` column.
 ///
@@ -453,7 +461,7 @@ fn write_he(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResult<()
 
 /// Read a flat-column ``.he`` file as a dict of numpy arrays / Python lists.
 ///
-/// Primitive columns are returned as numpy ndarrays; ``Utf8`` columns as
+/// Primitive and boolean columns are returned as numpy ndarrays; ``Utf8`` columns as
 /// ``list[str]``; ``Binary`` columns as ``list[bytes]``.
 ///
 /// Raises ``NotImplementedError`` for nullable / nested / dict / semantic
@@ -486,6 +494,7 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
             let arr = column_data_to_array(py, cd)?;
             Ok(arr.into())
         }
+        LogicalColumn::Bool(values) => Ok(PyArray1::from_vec(py, values).into_any().unbind()),
         LogicalColumn::Utf8(strings) => {
             let list = PyList::new(py, strings.iter().map(|s| s.as_str()))?;
             Ok(list.into())
@@ -506,7 +515,7 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
         | LogicalColumn::Date32 { .. }
         | LogicalColumn::Date64 { .. }
         | LogicalColumn::Datetime { .. } => Err(PyNotImplementedError::new_err(
-            "read_he returns numpy/list only for flat Primitive/Utf8/Binary columns; \
+            "read_he returns numpy/list only for flat Primitive/Bool/Utf8/Binary columns; \
              this file has nullable, nested, dict, or semantic-type columns — \
              use read_table() to get a pyarrow.Table instead",
         )),
