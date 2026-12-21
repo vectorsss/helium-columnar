@@ -30,6 +30,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - Converting a sliced Arrow list, map or union column failed or picked up rows
   outside the slice. pyhelium `write_table(..., stripe_rows=N)` could not write
   list columns because of it.
+- pyhelium `write_table` failed with its default settings when the optimizer chose
+  a dictionary for a column. `read_table` now returns such columns with the type
+  they were written with.
 - Schema inference for JSON reads all records instead of the first 1,000. A null, a
   new field or a different number type further down made loading fail.
 - `write_avro_data` now reports a missing first column instead of writing an

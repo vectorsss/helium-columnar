@@ -271,6 +271,24 @@ def test_bloom_filters(tmp_path):
         pyhelium.write_table(bloom, tab, bloom_filters=["nope"])
 
 
+def test_optimizer_dictionary_columns(tmp_path):
+    """Repeated values make the optimizer store a dictionary; the caller still
+    gets back the column type they wrote."""
+    n = 5000
+    cells = [f"cell-{i % 7}-with-a-long-common-name" for i in range(n)]
+    tab = pa.table({
+        "cell": pa.array(cells),
+        "nullable": pa.array([None if i % 5 == 0 else c for i, c in enumerate(cells)]),
+        "nested": pa.array([[{"cell": c}] * (i % 3) for i, c in enumerate(cells)]),
+        "wide_int": pa.array([(i * 2654435761 % 11) * 10**15 for i in range(n)]),
+    })
+    path = str(tmp_path / "dict.he")
+    pyhelium.write_table(path, tab, stripe_rows=2000)
+    back = pyhelium.read_table(path).combine_chunks()
+    assert back.schema.types == tab.schema.types
+    assert back.to_pydict() == tab.to_pydict()
+
+
 def test_projection(tmp_path):
     tab = pa.table({
         "a": pa.array(np.arange(300, dtype=np.int64)),

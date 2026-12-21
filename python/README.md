@@ -129,6 +129,7 @@ window = pyhelium.read_table("big.he", stripe_range=(2, 5))
   paired with the key column on read). This is a limitation in the main crate's
   Map/Arrow composition, not the binding; `Struct` and `List` nesting work. The
   corresponding test is marked `xfail`.
+- **Boolean** columns are not supported; cast them to `uint8` first.
 - **Dictionary** columns are written/read through their decoded form; the
   binding does not yet expose dictionary encoding as a Python-level option.
 - `read_he` / `write_he` remain numpy/flat only by design; use `read_table` /
