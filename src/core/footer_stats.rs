@@ -25,19 +25,17 @@ use super::schema::{DateUnit, LogicalColumn, LogicalType, TimeUnit};
 /// footer. Values longer than this are silently truncated.
 pub(super) const STATS_TRUNCATE_BYTES: usize = 256;
 
-/// Maximum number of distinct values tracked before switching to a Bloom filter.
-///
-/// When the distinct-value set for a physical column exceeds this threshold
-/// during a stripe write, the writer abandons the exact set and builds a Bloom
-/// filter instead.
+/// Most distinct values a [`ContainmentFilter::DistinctSet`] holds.
 pub(super) const MAX_DISTINCT_SET_SIZE: usize = 256;
 
-/// Maximum byte size for a Bloom filter payload (bits / 8).
-///
-/// Caps the per-filter memory and footer-size cost at 64 KB per stripe per
-/// physical column.  Stripes with more rows will have a higher FPP but
-/// equality pruning is still useful for very selective predicates.
-pub(super) const MAX_BLOOM_BYTES: usize = 65_536; // 64 KB = 524 288 bits
+/// Most string or binary bytes a [`ContainmentFilter::DistinctSet`] holds. The
+/// sets live in the footer, which every reader loads, so long values must not
+/// inflate it.
+pub(super) const MAX_DISTINCT_SET_BYTES: usize = 8 * 1024;
+
+/// Largest Bloom filter per stripe and physical column. Up to about 875 000
+/// distinct values fit at a 1 % false-positive rate; beyond that the rate rises.
+pub(super) const MAX_BLOOM_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // MinMaxValue
@@ -209,31 +207,27 @@ pub(super) fn leaf_has_non_finite(part: &ColumnData) -> Option<bool> {
 
 /// Per-physical-column containment filter for equality pushdown.
 ///
-/// Stored alongside min/max in the `.he` footer.  Used to answer
-/// `WHERE col = x` and `WHERE col IN (...)` predicates at stripe granularity.
+/// Answers "might this stripe contain value x", so `WHERE col = x` and
+/// `WHERE col IN (...)` can skip stripes.
+///
+/// The writer records a `DistinctSet` for every column that has few distinct
+/// values in a stripe, and stores it in the footer. A `Bloom` filter for columns
+/// with more values is written only on request
+/// ([`crate::HeliumWriter::with_bloom_filters`]) and is stored outside the footer,
+/// so readers that do not use it do not load it.
 ///
 /// # Wire format
 ///
 /// The `kind` tag is **frozen** once any `.he` file is written with this
 /// filter — do not rename or repurpose variants without a file-format version
-/// bump.  The `content` field carries the variant payload.
+/// bump.  The `content` field carries the variant payload. Files written before
+/// Bloom filters moved out of the footer carry them inline in this form.
 ///
 /// # False negatives
 ///
-/// `DistinctSet` is exact (zero false negatives).  `Bloom` may have false
-/// positives (≈1% FPP for typical sizing) but **never** false negatives —
-/// if a value is present it will always be reported as `might_contain = true`.
-///
-/// # Size
-///
-/// - `DistinctSet` with N ≤ 256 entries × ≈40 bytes each (JSON) ≈ 10 KB max.
-/// - `Bloom` is capped at 64 KB per filter (524 288 bits).
-///   For a 10 000-row stripe at 1 % FPP: m ≈ 9.585 × 10 000 ≈ 96 000 bits
-///   ≈ 12 KB — well below the cap.
-///
-/// Users with very wide (100-col) × very deep (1000-stripe) files should
-/// consider [`crate::HeliumWriter::with_filters_disabled`] until per-column
-/// opt-in heuristics are added.
+/// `DistinctSet` is exact.  `Bloom` may have false positives (about 1 % unless
+/// the stripe exceeds the size limit) but **never** false negatives — if a value
+/// is present it will always be reported as `might_contain = true`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ContainmentFilter {
@@ -293,51 +287,39 @@ fn murmur64(data: &[u8]) -> u64 {
     h
 }
 
-/// Compute two independent 64-bit hashes for a byte slice using the
-/// `(h1, h2)` seed-split technique.
+/// The bit positions of a key in a Bloom filter of `m` bits with `k` hash
+/// functions, given the key's hash.
 ///
-/// `h1` and `h2` are combined via `h1_i + i * h2_i` to derive the k bit
-/// positions without calling the hash function k times.
-fn double_hash(data: &[u8]) -> (u64, u64) {
-    let h1 = murmur64(data);
-    // A second independent hash produced by XOR-shifting h1 with a large
-    // prime seed.  This provides sufficient independence for Bloom filters.
+/// The second hash is derived from the first, and the two are combined as
+/// `h1 + i * h2`, so a key is hashed once and only its 64-bit hash is needed to
+/// insert it.
+fn bloom_positions(h1: u64, m: u32, k: u8) -> impl Iterator<Item = usize> {
     let h2 = murmur64(&h1.to_le_bytes());
-    (h1, h2)
+    (0..k as u64).map(move |i| (h1.wrapping_add(i.wrapping_mul(h2)) % m as u64) as usize)
 }
 
-/// Build a Bloom filter over a slice of byte keys.
+/// Build a Bloom filter over the hashes of the distinct keys.
 ///
 /// Sizing: `m = ceil(9.585 * n)` bits rounded to the next multiple of 64,
 /// then capped at `MAX_BLOOM_BYTES * 8` bits.
 /// `k = max(1, round((m / n) * ln(2)))`.
-fn build_bloom(keys: &[Vec<u8>]) -> ContainmentFilter {
-    let n = keys.len().max(1);
+fn build_bloom(hashes: &HashSet<u64>) -> ContainmentFilter {
+    let n = hashes.len().max(1);
     // m = ceil(-n * ln(0.01) / ln(2)^2) ≈ 9.585 * n bits
     let m_raw = (9.585_f64 * n as f64).ceil() as usize;
-    // Round up to next multiple of 64 bits.
-    let m_bits = m_raw.div_ceil(64) * 64;
-    // Cap at MAX_BLOOM_BYTES * 8 bits.
-    let m_bits = m_bits.min(MAX_BLOOM_BYTES * 8);
+    let m_bits = (m_raw.div_ceil(64) * 64).min(MAX_BLOOM_BYTES * 8);
     let m = m_bits as u32;
     let k = ((m as f64 / n as f64) * std::f64::consts::LN_2)
         .round()
         .clamp(1.0, 30.0) as u8;
 
     let mut bits = vec![0u8; m_bits / 8];
-    for key in keys {
-        bloom_insert(&mut bits, m, k, key);
+    for &hash in hashes {
+        for pos in bloom_positions(hash, m, k) {
+            bits[pos / 8] |= 1 << (pos % 8);
+        }
     }
     ContainmentFilter::Bloom { bits, m, k }
-}
-
-/// Insert `key` bytes into a Bloom filter bit array.
-fn bloom_insert(bits: &mut [u8], m: u32, k: u8, key: &[u8]) {
-    let (h1, h2) = double_hash(key);
-    for i in 0..k as u64 {
-        let bit_pos = (h1.wrapping_add(i.wrapping_mul(h2)) % m as u64) as usize;
-        bits[bit_pos / 8] |= 1 << (bit_pos % 8);
-    }
 }
 
 /// Query whether `key` bytes might be present in a Bloom filter.
@@ -345,14 +327,7 @@ fn bloom_insert(bits: &mut [u8], m: u32, k: u8, key: &[u8]) {
 /// Returns `true` if all k bits are set (might be present, with FPP ≈1 %).
 /// Returns `false` only if at least one bit is unset (definitely not present).
 pub fn bloom_might_contain(bits: &[u8], m: u32, k: u8, key: &[u8]) -> bool {
-    let (h1, h2) = double_hash(key);
-    for i in 0..k as u64 {
-        let bit_pos = (h1.wrapping_add(i.wrapping_mul(h2)) % m as u64) as usize;
-        if bits[bit_pos / 8] & (1 << (bit_pos % 8)) == 0 {
-            return false;
-        }
-    }
-    true
+    bloom_positions(murmur64(key), m, k).all(|pos| bits[pos / 8] & (1 << (pos % 8)) != 0)
 }
 
 /// Encode a `MinMaxValue` as the canonical byte sequence used for Bloom
@@ -439,50 +414,59 @@ pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue)
 // Per-column filter computation
 // ---------------------------------------------------------------------------
 
-/// Accumulator used during a single stripe write to build a
-/// `ContainmentFilter` for one physical column.
-enum FilterAccumulator {
-    /// Still tracking the exact distinct set.
-    Tracking(HashSet<MinMaxValue>),
-    /// Overflowed MAX_DISTINCT_SET_SIZE; collecting raw byte keys for Bloom.
-    Overflow(Vec<Vec<u8>>),
+/// Build the filter for one physical column of one stripe.
+///
+/// Few distinct values give an exact set. More give a Bloom filter if `bloom` is
+/// set, and otherwise nothing, in which case the rest of `values` is not read.
+fn build_filter(
+    mut values: impl Iterator<Item = MinMaxValue>,
+    bloom: bool,
+) -> Option<ContainmentFilter> {
+    let mut set: HashSet<MinMaxValue> = HashSet::new();
+    let mut text_bytes = 0;
+    while let Some(v) = values.next() {
+        let len = match &v {
+            MinMaxValue::Utf8(s) | MinMaxValue::Binary(s) => s.len(),
+            _ => 0,
+        };
+        if set.insert(v) {
+            text_bytes += len;
+        }
+        if set.len() > MAX_DISTINCT_SET_SIZE || text_bytes > MAX_DISTINCT_SET_BYTES {
+            if !bloom {
+                return None;
+            }
+            let hash = |v: &MinMaxValue| murmur64(&min_max_value_to_hash_bytes(v));
+            let mut hashes: HashSet<u64> = set.iter().map(hash).collect();
+            hashes.extend(values.map(|v| hash(&v)));
+            return Some(build_bloom(&hashes));
+        }
+    }
+    if set.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<MinMaxValue> = set.into_iter().collect();
+    // Sort for deterministic serialisation (easier to compare in tests).
+    sorted.sort_by(mmv_cmp);
+    Some(ContainmentFilter::DistinctSet(sorted))
 }
 
-impl FilterAccumulator {
-    fn new() -> Self {
-        Self::Tracking(HashSet::new())
-    }
-
-    fn insert_mmv(&mut self, v: MinMaxValue) {
-        match self {
-            FilterAccumulator::Tracking(set) => {
-                set.insert(v.clone());
-                if set.len() > MAX_DISTINCT_SET_SIZE {
-                    // Promote to Bloom: re-hash all existing values.
-                    let keys: Vec<Vec<u8>> = set.iter().map(min_max_value_to_hash_bytes).collect();
-                    *self = FilterAccumulator::Overflow(keys);
-                }
-            }
-            FilterAccumulator::Overflow(keys) => {
-                keys.push(min_max_value_to_hash_bytes(&v));
-            }
+/// The physical leaf that holds a column's values, for types with at most one
+/// value per row that filters can track.
+///
+/// `None` for nested types and `Decimal128`, whose value is split in two leaves.
+pub(crate) fn equality_leaf(lt: &LogicalType) -> Option<usize> {
+    match lt {
+        LogicalType::Primitive { .. } | LogicalType::Date { .. } | LogicalType::Datetime { .. } => {
+            Some(0)
         }
-    }
-
-    fn finish(self) -> Option<ContainmentFilter> {
-        match self {
-            FilterAccumulator::Tracking(set) => {
-                if set.is_empty() {
-                    None
-                } else {
-                    let mut sorted: Vec<MinMaxValue> = set.into_iter().collect();
-                    // Sort for deterministic serialisation (easier to compare in tests).
-                    sorted.sort_by(mmv_cmp);
-                    Some(ContainmentFilter::DistinctSet(sorted))
-                }
-            }
-            FilterAccumulator::Overflow(keys) => Some(build_bloom(&keys)),
-        }
+        // Offsets come first.
+        LogicalType::Utf8 | LogicalType::Binary => Some(1),
+        // The present bitmap comes first.
+        LogicalType::Nullable { inner } => equality_leaf(inner).map(|leaf| leaf + 1),
+        // The dictionary comes first; its entries are the column's values.
+        LogicalType::Dictionary { inner } => equality_leaf(inner),
+        _ => None,
     }
 }
 
@@ -638,137 +622,69 @@ impl std::hash::Hash for MinMaxValue {
 /// Compute a `ContainmentFilter` from a `ColumnData` leaf.
 ///
 /// Returns `None` for `Bytes` leaves (no typed values to hash) or empty slices.
-fn compute_filter_for_column_data(data: &ColumnData) -> Option<ContainmentFilter> {
-    let mut acc = FilterAccumulator::new();
+/// NaN and infinities are left out: JSON cannot represent them, and readers do
+/// not ask filters about them.
+fn compute_filter_for_column_data(data: &ColumnData, bloom: bool) -> Option<ContainmentFilter> {
     match data {
-        ColumnData::I8(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::I8(x));
-            }
-        }
-        ColumnData::I16(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::I16(x));
-            }
-        }
-        ColumnData::I32(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::I32(x));
-            }
-        }
-        ColumnData::I64(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::I64(x));
-            }
-        }
-        ColumnData::U8(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::U8(x));
-            }
-        }
-        ColumnData::U16(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::U16(x));
-            }
-        }
-        ColumnData::U32(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::U32(x));
-            }
-        }
-        ColumnData::U64(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                acc.insert_mmv(MinMaxValue::U64(x));
-            }
-        }
-        ColumnData::F32(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            // Skip NaN (same policy as min/max stats).
-            for &x in v {
-                if x.is_finite() {
-                    acc.insert_mmv(MinMaxValue::F32(x));
-                }
-            }
-        }
-        ColumnData::F64(v) => {
-            if v.is_empty() {
-                return None;
-            }
-            for &x in v {
-                if x.is_finite() {
-                    acc.insert_mmv(MinMaxValue::F64(x));
-                }
-            }
-        }
-        // Bytes leaves have no typed representation; no filter is produced.
-        ColumnData::Bytes(_) => return None,
+        ColumnData::I8(v) => build_filter(v.iter().map(|&x| MinMaxValue::I8(x)), bloom),
+        ColumnData::I16(v) => build_filter(v.iter().map(|&x| MinMaxValue::I16(x)), bloom),
+        ColumnData::I32(v) => build_filter(v.iter().map(|&x| MinMaxValue::I32(x)), bloom),
+        ColumnData::I64(v) => build_filter(v.iter().map(|&x| MinMaxValue::I64(x)), bloom),
+        ColumnData::U8(v) => build_filter(v.iter().map(|&x| MinMaxValue::U8(x)), bloom),
+        ColumnData::U16(v) => build_filter(v.iter().map(|&x| MinMaxValue::U16(x)), bloom),
+        ColumnData::U32(v) => build_filter(v.iter().map(|&x| MinMaxValue::U32(x)), bloom),
+        ColumnData::U64(v) => build_filter(v.iter().map(|&x| MinMaxValue::U64(x)), bloom),
+        ColumnData::F32(v) => build_filter(
+            v.iter()
+                .filter(|x| x.is_finite())
+                .map(|&x| MinMaxValue::F32(x)),
+            bloom,
+        ),
+        ColumnData::F64(v) => build_filter(
+            v.iter()
+                .filter(|x| x.is_finite())
+                .map(|&x| MinMaxValue::F64(x)),
+            bloom,
+        ),
+        ColumnData::Bytes(_) => None,
     }
-    acc.finish()
 }
 
 /// Compute containment filters for a `LogicalColumn`.
 ///
+/// `bloom` allows a Bloom filter where there are too many values for an exact set.
 /// Returns one `Option<ContainmentFilter>` per physical leaf in the same order
 /// as `LogicalType::physical_fields()`.  Returns `None` for offset/bitmap leaves
 /// and nested types (same policy as min/max stats).
 pub(super) fn compute_filters_for_logical_column(
     data: &LogicalColumn,
     lt: &LogicalType,
+    bloom: bool,
 ) -> Vec<Option<ContainmentFilter>> {
     match (data, lt) {
         // --- Primitive leaf ---
         (LogicalColumn::Primitive(d), _) => {
-            vec![compute_filter_for_column_data(d)]
+            vec![compute_filter_for_column_data(d, bloom)]
         }
         // --- Utf8 ---
         (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
             // offsets leaf: no filter
-            let mut acc = FilterAccumulator::new();
-            for s in strings {
-                acc.insert_mmv(MinMaxValue::Utf8(s.clone()));
-            }
-            vec![None, acc.finish()]
+            let values = strings.iter().map(|s| MinMaxValue::Utf8(s.clone()));
+            vec![None, build_filter(values, bloom)]
         }
         // --- Binary ---
         (LogicalColumn::Binary(blobs), LogicalType::Binary) => {
             // offsets leaf: no filter; data leaf: Binary
-            let mut acc = FilterAccumulator::new();
-            for b in blobs {
-                acc.insert_mmv(MinMaxValue::Binary(encode_binary_stat(b)));
-            }
-            vec![None, acc.finish()]
+            let values = blobs
+                .iter()
+                .map(|b| MinMaxValue::Binary(encode_binary_stat(b)));
+            vec![None, build_filter(values, bloom)]
         }
         // --- Dictionary{inner} ---
         (LogicalColumn::Dictionary { dictionary, .. }, LogicalType::Dictionary { inner }) => {
             // Delegate to the inner column's filter computation, then append
             // None for the trailing indices leaf.
-            let mut result = compute_filters_for_logical_column(dictionary, inner);
+            let mut result = compute_filters_for_logical_column(dictionary, inner, bloom);
             result.push(None); // indices leaf: no filter
             result
         }
@@ -781,27 +697,31 @@ pub(super) fn compute_filters_for_logical_column(
         ) => {
             let mut result = Vec::new();
             for ((_, col), spec) in col_fields.iter().zip(spec_fields.iter()) {
-                result.extend(compute_filters_for_logical_column(col, &spec.logical_type));
+                result.extend(compute_filters_for_logical_column(
+                    col,
+                    &spec.logical_type,
+                    bloom,
+                ));
             }
             result
         }
         // --- List: offsets + inner ---
         (LogicalColumn::List { values, .. }, LogicalType::List { inner }) => {
             let mut result = vec![None]; // offsets
-            result.extend(compute_filters_for_logical_column(values, inner));
+            result.extend(compute_filters_for_logical_column(values, inner, bloom));
             result
         }
         // --- Map: offsets + keys + values ---
         (LogicalColumn::Map { keys, values, .. }, LogicalType::Map { key, value }) => {
             let mut result = vec![None]; // offsets
-            result.extend(compute_filters_for_logical_column(keys, key));
-            result.extend(compute_filters_for_logical_column(values, value));
+            result.extend(compute_filters_for_logical_column(keys, key, bloom));
+            result.extend(compute_filters_for_logical_column(values, value, bloom));
             result
         }
         // --- Nullable (recursive): present + inner ---
         (LogicalColumn::Nullable { value, .. }, LogicalType::Nullable { inner }) => {
             let mut result = vec![None]; // present bitmap
-            result.extend(compute_filters_for_logical_column(value, inner));
+            result.extend(compute_filters_for_logical_column(value, inner, bloom));
             result
         }
         // --- Union: tag + per-variant ---
@@ -816,7 +736,7 @@ pub(super) fn compute_filters_for_logical_column(
         ) => {
             let mut result = vec![None]; // tag
             for ((_, col), (_, spec_lt)) in col_variants.iter().zip(spec_variants.iter()) {
-                result.extend(compute_filters_for_logical_column(col, spec_lt));
+                result.extend(compute_filters_for_logical_column(col, spec_lt, bloom));
             }
             result
         }
@@ -828,21 +748,24 @@ pub(super) fn compute_filters_for_logical_column(
         }
         // --- Date32 ---
         (LogicalColumn::Date32 { values }, _) => {
-            vec![compute_filter_for_column_data(&ColumnData::I32(
-                values.clone(),
-            ))]
+            vec![compute_filter_for_column_data(
+                &ColumnData::I32(values.clone()),
+                bloom,
+            )]
         }
         // --- Date64 ---
         (LogicalColumn::Date64 { values }, _) => {
-            vec![compute_filter_for_column_data(&ColumnData::I64(
-                values.clone(),
-            ))]
+            vec![compute_filter_for_column_data(
+                &ColumnData::I64(values.clone()),
+                bloom,
+            )]
         }
         // --- Datetime ---
         (LogicalColumn::Datetime { values }, _) => {
-            vec![compute_filter_for_column_data(&ColumnData::I64(
-                values.clone(),
-            ))]
+            vec![compute_filter_for_column_data(
+                &ColumnData::I64(values.clone()),
+                bloom,
+            )]
         }
         // Fallback: no filters.
         _ => lt.physical_fields().iter().map(|_| None).collect(),
@@ -919,7 +842,7 @@ fn truncate_str(s: &str) -> String {
 }
 
 /// Encode binary data for storage: truncate then base64.
-pub(super) fn encode_binary_stat(b: &[u8]) -> String {
+pub(crate) fn encode_binary_stat(b: &[u8]) -> String {
     use std::fmt::Write as FmtWrite;
     let slice = if b.len() > STATS_TRUNCATE_BYTES {
         &b[..STATS_TRUNCATE_BYTES]

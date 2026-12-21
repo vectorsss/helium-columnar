@@ -22,9 +22,17 @@
 //!
 //! Unsupported types simply return `None` from `min_values` / `max_values`,
 //! which causes `PruningPredicate::prune` to conservatively keep those stripes.
+//!
+//! # Equality filters
+//!
+//! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
+//! type above except `Decimal128`, and for `Dictionary`. They are read from the
+//! file the first time a query compares the column and kept for later queries.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::{
     ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -36,6 +44,8 @@ use datafusion::common::Column;
 use datafusion::common::ScalarValue;
 use datafusion::physical_optimizer::pruning::PruningStatistics;
 
+use crate::core::file::{FileMetadata, HeliumReader};
+use crate::core::footer_stats::{encode_binary_stat, equality_leaf};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
 
@@ -127,11 +137,42 @@ pub struct HeliumPruningStatistics {
     /// Logical type per column — used to pick the right leaf and build the
     /// correct Arrow array type.
     pub column_types: HashMap<String, LogicalType>,
-    /// `column_name → per-stripe per-physical-leaf containment filters`.
-    ///
-    /// Same shape as `column_stats`.  `None` at the inner level means no
-    /// filter was written for that leaf (disabled, unsupported type, or empty).
-    pub column_filters: HashMap<String, Vec<Vec<Option<ContainmentFilter>>>>,
+    /// Equality filters, loaded per column on first use.
+    pub(super) filters: FilterCache,
+}
+
+/// One filter per stripe; `None` where the stripe has none.
+type StripeFilters = Arc<Vec<Option<ContainmentFilter>>>;
+
+/// Loads the equality filters of the columns that queries compare.
+#[derive(Debug)]
+pub(super) struct FilterCache {
+    path: PathBuf,
+    metadata: FileMetadata,
+    loaded: Mutex<HashMap<String, StripeFilters>>,
+}
+
+impl FilterCache {
+    pub(super) fn new(path: PathBuf, metadata: FileMetadata) -> Self {
+        Self {
+            path,
+            metadata,
+            loaded: Mutex::default(),
+        }
+    }
+
+    /// The filters of `column`, whose values are in physical leaf `leaf`.
+    fn get(&self, column: &str, leaf: usize) -> crate::Result<StripeFilters> {
+        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(filters) = loaded.get(column) {
+            return Ok(Arc::clone(filters));
+        }
+        let file = File::open(&self.path)?;
+        let mut reader = HeliumReader::from_metadata(file, self.metadata.clone())?;
+        let filters = Arc::new(reader.leaf_filters(column, leaf)?);
+        loaded.insert(column.to_owned(), Arc::clone(&filters));
+        Ok(filters)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,11 +644,7 @@ impl PruningStatistics for HeliumPruningStatistics {
     fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         let col_name = &column.name;
         let lt = self.column_types.get(col_name.as_str())?;
-        let per_stripe_filters = self.column_filters.get(col_name.as_str())?;
-
-        // Determine which physical leaf is the one carrying data values (same
-        // leaf index used for min/max in `LeafSelection`).
-        let (data_leaf_idx, _) = LeafSelection::new(lt, &Vec::new(), 0).leaf_indices()?;
+        let leaf = equality_leaf(lt)?;
 
         // `MinMaxValue`s for the DistinctSet lookup, raw bytes for the Bloom
         // lookup. A value the filters cannot represent might be in any stripe,
@@ -625,10 +662,14 @@ impl PruningStatistics for HeliumPruningStatistics {
         // reported as null, never as `true`: `true` would claim the stripe holds
         // nothing *but* `values`, and DataFusion would then skip it for
         // `<>` and `NOT IN`.
-        let result: Vec<Option<bool>> = per_stripe_filters
+        //
+        // Filters only save work, so one that cannot be read means "unknown"
+        // rather than a failed query.
+        let filters = self.filters.get(col_name, leaf).ok()?;
+        let result: Vec<Option<bool>> = filters
             .iter()
-            .map(|stripe_leaves| {
-                let filter = stripe_leaves.get(data_leaf_idx)?.as_ref()?;
+            .map(|filter| {
+                let filter = filter.as_ref()?;
                 (!filter_might_contain_any(filter, &mmvs, &byte_keys)).then_some(false)
             })
             .collect();
@@ -667,9 +708,13 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
                 None
             }
         }
-        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
-            Some(MinMaxValue::Utf8(s.clone()))
-        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(MinMaxValue::Utf8(s.clone())),
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b)) => Some(MinMaxValue::Binary(encode_binary_stat(b))),
+        ScalarValue::Dictionary(_, value) => scalar_to_min_max_value(value),
         // Date32: days since epoch stored as i32
         ScalarValue::Date32(Some(v)) => Some(MinMaxValue::I32(*v)),
         // Date64: millis since epoch stored as i64

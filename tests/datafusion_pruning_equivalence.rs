@@ -67,7 +67,8 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 
 /// `f`: floats with NaN, infinities and both zeros. `n`: nullable integers.
 /// `s`: strings, some longer than the footer keeps. `d`: dictionary strings.
-/// `k`: nullable dictionary integers.
+/// `k`: nullable dictionary integers. `h`: mostly distinct integers, with a Bloom
+/// filter.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -92,8 +93,9 @@ fn schema() -> Schema {
         ColumnSpec::new(
             "k",
             nullable(dictionary(prim(DataType::I64))),
-            vec![zstd(), ints, zstd()],
+            vec![zstd(), ints.clone(), zstd()],
         ),
+        ColumnSpec::new("h", prim(DataType::I64), vec![ints]),
     ])
 }
 
@@ -102,7 +104,7 @@ fn schema() -> Schema {
 fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str, LogicalColumn)> {
     let base = stripe * 4;
     let f = (0..rows)
-        .map(|_| match rng.range(0, 40) {
+        .map(|_| match rng.range(0, 400) {
             0 => f64::NAN,
             1 => f64::INFINITY,
             2 => f64::NEG_INFINITY,
@@ -136,7 +138,9 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
         .filter(|&&p| p)
         .map(|_| base + rng.range(0, 6))
         .collect();
+    let h = (0..rows).map(|_| rng.range(0, 2000)).collect();
     vec![
+        ("h", LogicalColumn::Primitive(ColumnData::I64(h))),
         ("f", LogicalColumn::Primitive(ColumnData::F64(f))),
         (
             "n",
@@ -161,15 +165,17 @@ fn write(path: &Path, seed: u64, pruning: bool) {
     let registry = CoderRegistry::default();
     let file = std::fs::File::create(path).unwrap();
     let mut w = HeliumWriter::new(file, schema(), &registry).unwrap();
-    if !pruning {
-        w = w.with_stats_disabled().with_filters_disabled();
-    }
+    w = if pruning {
+        w.with_bloom_filters(&["h"]).unwrap()
+    } else {
+        w.with_stats_disabled().with_filters_disabled()
+    };
     let mut rng = Rng(seed);
     for stripe in 0..5 {
         if stripe > 0 {
             w.finish_stripe().unwrap();
         }
-        for (name, col) in stripe_columns(&mut rng, stripe, 30) {
+        for (name, col) in stripe_columns(&mut rng, stripe, 300) {
             w.write_column(name, col).unwrap();
         }
     }
@@ -181,7 +187,7 @@ fn predicate(rng: &mut Rng) -> String {
     let v = rng.range(-1, 24);
     let w = rng.range(-1, 24);
     let not = rng.pick(&["", "NOT "]);
-    match rng.range(0, 13) {
+    match rng.range(0, 16) {
         0 => format!("f {op} {v}.0"),
         1 => format!(
             "f {op} CAST('{}' AS DOUBLE)",
@@ -197,7 +203,10 @@ fn predicate(rng: &mut Rng) -> String {
         9 => format!("s {not}IN ('v{:02}', 'v{:02}')", v.max(0), w.max(0)),
         10 => format!("d {op} 'v{:02}'", v.max(0)),
         11 => format!("d {not}IN ('v{:02}', 'v{:02}')", v.max(0), w.max(0)),
-        _ => format!("k {op} {v}"),
+        12 => format!("k {op} {v}"),
+        13 => format!("k {not}IN ({v}, {w})"),
+        14 => format!("h {op} {}", rng.range(0, 2000)),
+        _ => format!("h {not}IN ({}, {})", rng.range(0, 2000), rng.range(0, 2000)),
     }
 }
 

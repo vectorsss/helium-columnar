@@ -204,7 +204,7 @@ fn filter_t1_distinct_set_roundtrip() {
     w.finish().expect("finish");
 
     let file2 = std::fs::File::open(tmp.path()).expect("open");
-    let r = HeliumReader::new(file2, &registry).expect("reader");
+    let mut r = HeliumReader::new(file2, &registry).expect("reader");
     // Physical leaves for Utf8: [offsets, data]
     let filters = r.stripe_column_filter(0, "col").expect("filter present");
     assert_eq!(filters.len(), 2, "two physical leaves");
@@ -237,8 +237,8 @@ fn filter_t1_distinct_set_roundtrip() {
 // Test 2 — Bloom round-trip
 // ---------------------------------------------------------------------------
 
-/// Write 1000 distinct Utf8 values — should produce a Bloom filter since
-/// cardinality > MAX_DISTINCT_SET_SIZE (256).
+/// 1000 distinct values are too many for an exact set, so a column that asks for
+/// Bloom filters gets one.
 #[test]
 fn filter_t2_bloom_roundtrip() {
     let schema = Schema::new(vec![ColumnSpec::new(
@@ -249,7 +249,10 @@ fn filter_t2_bloom_roundtrip() {
     let registry = CoderRegistry::default();
     let tmp = NamedTempFile::new().expect("tempfile");
     let file = std::fs::File::create(tmp.path()).expect("create");
-    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    let mut w = HeliumWriter::new(file, schema, &registry)
+        .expect("writer")
+        .with_bloom_filters(&["col"])
+        .expect("bloom");
     // 1000 distinct values → must overflow to Bloom.
     let vals: Vec<String> = (0..1000).map(|i| format!("val_{i:04}")).collect();
     w.write_column("col", LogicalColumn::Utf8(vals))
@@ -257,7 +260,7 @@ fn filter_t2_bloom_roundtrip() {
     w.finish().expect("finish");
 
     let file2 = std::fs::File::open(tmp.path()).expect("open");
-    let r = HeliumReader::new(file2, &registry).expect("reader");
+    let mut r = HeliumReader::new(file2, &registry).expect("reader");
     let filters = r.stripe_column_filter(0, "col").expect("filter");
     let data_filter = filters[1].as_ref().expect("data leaf has filter");
     match data_filter {
@@ -327,7 +330,10 @@ fn filter_t4_equality_prune_bloom() {
     )]);
     let registry = CoderRegistry::default();
     let file = std::fs::File::create(tmp.path()).expect("create");
-    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    let mut w = HeliumWriter::new(file, schema, &registry)
+        .expect("writer")
+        .with_bloom_filters(&["val"])
+        .expect("bloom");
     w.write_column("val", LogicalColumn::Utf8(stripe0))
         .expect("write 0");
     w.finish_stripe().expect("finish_stripe 0");
@@ -339,7 +345,7 @@ fn filter_t4_equality_prune_bloom() {
     w.finish().expect("finish");
 
     // Verify that stripes 1 and 2 use Bloom filters.
-    let r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
+    let mut r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
         .expect("reader");
     let f1 = r.stripe_column_filter(1, "val").expect("filter 1");
     assert!(
@@ -425,12 +431,15 @@ fn filter_t6_no_false_negatives() {
     )]);
     let registry = CoderRegistry::default();
     let file = std::fs::File::create(tmp.path()).expect("create");
-    let mut w = HeliumWriter::new(file, schema, &registry).expect("writer");
+    let mut w = HeliumWriter::new(file, schema, &registry)
+        .expect("writer")
+        .with_bloom_filters(&["val"])
+        .expect("bloom");
     w.write_column("val", LogicalColumn::Utf8(known_values.clone()))
         .expect("write");
     w.finish().expect("finish");
 
-    let r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
+    let mut r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
         .expect("reader");
     let filters = r.stripe_column_filter(0, "val").expect("filter");
     let data_filter = filters[1].as_ref().expect("data leaf filter");
@@ -486,7 +495,7 @@ fn filter_t7_filters_disabled() {
     assert_eq!(vals, vec!["b"]);
 
     // No filter in footer → no filter-based pruning.
-    let r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
+    let mut r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
         .expect("reader");
     for stripe_idx in 0..3 {
         let filters = r.stripe_column_filter(stripe_idx, "val").expect("filter");
@@ -590,7 +599,7 @@ fn filter_t9_numeric_equality() {
     write_i64_stripes(tmp.path(), &[stripe0, stripe1, stripe2]);
 
     // Check DistinctSet content for stripe 0.
-    let r = HeliumReader::new(
+    let mut r = HeliumReader::new(
         std::fs::File::open(tmp.path()).expect("open"),
         &registry_default(),
     )
@@ -730,12 +739,15 @@ fn filter_t11_filter_might_contain_mmv() {
     // Write 300 distinct values to force a Bloom filter.
     let vals: Vec<String> = (0..300).map(|i| format!("word_{i:03}")).collect();
     let file = std::fs::File::create(tmp.path()).expect("create");
-    let mut w = HeliumWriter::new(file, schema, &registry).expect("w");
+    let mut w = HeliumWriter::new(file, schema, &registry)
+        .expect("w")
+        .with_bloom_filters(&["col"])
+        .expect("bloom");
     w.write_column("col", LogicalColumn::Utf8(vals.clone()))
         .expect("write");
     w.finish().expect("finish");
 
-    let r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
+    let mut r = HeliumReader::new(std::fs::File::open(tmp.path()).expect("open"), &registry)
         .expect("reader");
     let filters = r.stripe_column_filter(0, "col").expect("filters");
     let bloom = filters[1].as_ref().expect("bloom filter");
@@ -887,4 +899,133 @@ fn filter_t14_long_strings_are_not_pruned() {
 
     let batches = tokio_run!(run_sql(tmp.path(), "SELECT max(val) FROM t"));
     assert_eq!(collect_str(&batches), vec![long.clone()]);
+}
+
+// ---------------------------------------------------------------------------
+// Test 15 — Dictionary and binary columns
+// ---------------------------------------------------------------------------
+
+/// The optimizer turns low-cardinality columns into dictionaries; equality on
+/// them must still skip stripes.
+#[test]
+fn filter_t15_dictionary_columns_prune() {
+    let bytes = || vec![CoderSpec::new("zstd")];
+    let ints = || vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")];
+    let dict = |inner| LogicalType::Dictionary {
+        inner: Box::new(inner),
+    };
+    let schema = Schema::new(vec![
+        ColumnSpec::new("d", dict(LogicalType::Utf8), vec![ints(), bytes(), ints()]),
+        ColumnSpec::new(
+            "k",
+            LogicalType::Nullable {
+                inner: Box::new(dict(LogicalType::Primitive {
+                    data_type: DataType::I64,
+                })),
+            },
+            vec![ints(), int64_pipeline(), ints()],
+        ),
+        ColumnSpec::new("b", LogicalType::Binary, vec![ints(), bytes()]),
+    ]);
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let file = std::fs::File::create(tmp.path()).expect("create");
+    let mut w = HeliumWriter::new(file, schema, &CoderRegistry::default()).expect("writer");
+    for (i, (word, number)) in [("lte", 4), ("nr", 5), ("gsm", 2)].into_iter().enumerate() {
+        if i > 0 {
+            w.finish_stripe().expect("finish_stripe");
+        }
+        w.write_column("d", LogicalColumn::dict_encode_utf8(vec![word.into(); 2]))
+            .expect("write d");
+        w.write_column(
+            "k",
+            LogicalColumn::Nullable {
+                present: vec![true, false],
+                value: Box::new(
+                    LogicalColumn::dict_encode_primitive(ColumnData::I64(vec![number]))
+                        .expect("dict"),
+                ),
+            },
+        )
+        .expect("write k");
+        w.write_column("b", LogicalColumn::Binary(vec![word.into(); 2]))
+            .expect("write b");
+    }
+    w.finish().expect("finish");
+
+    for (sql, rows) in [
+        ("SELECT * FROM t WHERE d = 'nr'", 2),
+        ("SELECT * FROM t WHERE k = 5", 1),
+        ("SELECT * FROM t WHERE b = X'6e72'", 2),
+    ] {
+        assert_eq!(
+            total_rows(&tokio_run!(run_sql(tmp.path(), sql))),
+            rows,
+            "{sql}"
+        );
+        assert_eq!(
+            tokio_run!(scanned_stripes(tmp.path(), sql)),
+            vec![1],
+            "{sql}"
+        );
+    }
+}
+
+/// The stripes a query reads, after DataFusion has optimized its filters.
+async fn scanned_stripes(path: &Path, query: &str) -> Vec<usize> {
+    let ctx = SessionContext::new();
+    let provider = HeliumTableProvider::try_new(path).expect("try_new");
+    ctx.register_table("t", Arc::new(provider))
+        .expect("register_table");
+    let df = ctx.sql(query).await.expect("sql");
+    let mut plan = df.create_physical_plan().await.expect("plan");
+    loop {
+        if let Some(exec) = plan.as_any().downcast_ref::<HeliumExec>() {
+            return exec.keep_stripes().expect("keep_stripes").to_vec();
+        }
+        let child = Arc::clone(plan.children().first().expect("scan below"));
+        plan = child;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 16 — A damaged Bloom filter must not change results
+// ---------------------------------------------------------------------------
+
+#[test]
+fn filter_t16_damaged_bloom_is_ignored() {
+    let tmp = NamedTempFile::new().expect("tempfile");
+    let schema = Schema::new(vec![ColumnSpec::new(
+        "val",
+        LogicalType::Utf8,
+        utf8_pipeline(),
+    )]);
+    let registry = CoderRegistry::default();
+    let file = std::fs::File::create(tmp.path()).expect("create");
+    let mut w = HeliumWriter::new(file, schema, &registry)
+        .expect("writer")
+        .with_bloom_filters(&["val"])
+        .expect("bloom");
+    let stripe = |s: usize| (0..400).map(|i| format!("id{}", i * 2 + s)).collect();
+    w.write_column("val", LogicalColumn::Utf8(stripe(0)))
+        .expect("write 0");
+    w.finish_stripe().expect("finish_stripe");
+    w.write_column("val", LogicalColumn::Utf8(stripe(1)))
+        .expect("write 1");
+    w.finish().expect("finish");
+
+    let sql = "SELECT val FROM t WHERE val = 'id7'";
+    assert_eq!(tokio_run!(scanned_stripes(tmp.path(), sql)), vec![1]);
+
+    // The filters end where the footer starts; clear the last one.
+    let mut bytes = std::fs::read(tmp.path()).expect("read");
+    let (_, _, footer) = HeliumReader::new(std::io::Cursor::new(&bytes), &registry)
+        .expect("reader")
+        .region_sizes();
+    let end = bytes.len() - footer as usize;
+    bytes[end - 64..end].fill(0);
+    std::fs::write(tmp.path(), &bytes).expect("write");
+
+    assert_eq!(tokio_run!(scanned_stripes(tmp.path(), sql)), vec![0, 1]);
+    let batches = tokio_run!(run_sql(tmp.path(), sql));
+    assert_eq!(collect_str(&batches), vec!["id7"]);
 }

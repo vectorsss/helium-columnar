@@ -62,6 +62,7 @@ cargo run --release --features cli -- convert events.json -o events.he          
 cargo run --release --features cli -- convert in.txt --from csv -o out.he                    # --from/--to override extension
 cargo run --release --features cli -- convert euro.csv -o euro.he --delimiter ';'            # non-comma CSV (European-style)
 cargo run --release --features cli -- convert events.csv -o events.he --stripe-rows 10000    # multi-stripe + streaming (bounded memory)
+cargo run --release --features cli -- convert events.csv -o events.he --stripe-rows 10000 --bloom user_id  # Bloom filters for lookups by user_id
 cargo run --release --features cli -- convert events.csv -o events.he --catalog ./catalog    # write catalog mode
 cargo run --release --features cli -- verify file.he                                          # self-contained
 cargo run --release --features cli -- verify file.he --catalog ./catalog                     # catalog mode
@@ -126,6 +127,16 @@ The schema vocabulary is fully recursive: nullability, lists, and dictionaries c
 ### Dict columns + multi-stripe gotcha
 
 `HeliumReader::read_column("dict_col")` errors on multi-stripe files because each stripe carries its own dictionary. Use `read_column_at_stripe(name, stripe_idx)` and handle each stripe's dictionary explicitly. Tests covering this live in `tests/file_format.rs` / `file_format_modes.rs`.
+
+### Stripe skipping must never lose rows
+
+- `PhysicalColumnStats::min`/`max` are not bounds: they leave out NaN and infinity and shorten long strings. Use `lower_bound()` / `upper_bound()` to skip data and `exact_min()` / `exact_max()` to answer a query.
+- `PruningStatistics::contained` must return null for "might contain". `true` means "contains nothing else" and makes DataFusion skip the stripe for `<>`.
+- `tests/datafusion_pruning_equivalence.rs` compares every predicate against a file without statistics. Extend it when a new type or predicate becomes prunable.
+
+### Equality filters
+
+A stripe's distinct values go in the footer when there are at most 256 (and 8 KB of text). Bloom filters are opt-in per column (`HeliumWriter::with_bloom_filters`, `convert --bloom`), stored between the body and the footer, and read by `stripe_column_filter` on demand. Do not put per-stripe data that grows with the row count in the footer: every reader parses all of it.
 
 ## Anti-patterns (do not propose without new evidence)
 

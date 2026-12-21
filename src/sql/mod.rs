@@ -88,7 +88,7 @@ use crate::arrow::schema_to_arrow;
 use crate::core::file::FileMetadata;
 use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as HeliumSchema;
-use crate::sql::pruning::min_max_to_scalar;
+use crate::sql::pruning::{FilterCache, min_max_to_scalar};
 
 /// DataFusion [`TableProvider`] for a Helium `.he` file.
 ///
@@ -207,27 +207,18 @@ impl HeliumTableProvider {
         let mut column_stats: HashMap<String, Vec<Vec<crate::PhysicalColumnStats>>> =
             HashMap::new();
         let mut column_types: HashMap<String, crate::LogicalType> = HashMap::new();
-        let mut column_filters: HashMap<String, Vec<Vec<Option<crate::ContainmentFilter>>>> =
-            HashMap::new();
 
         for col_spec in &helium_schema.columns {
             let mut per_stripe_stats: Vec<Vec<crate::PhysicalColumnStats>> =
-                Vec::with_capacity(stripe_count);
-            let mut per_stripe_filters: Vec<Vec<Option<crate::ContainmentFilter>>> =
                 Vec::with_capacity(stripe_count);
             for stripe_idx in 0..stripe_count {
                 let leaves = reader
                     .stripe_column_stats(stripe_idx, &col_spec.name)
                     .unwrap_or_default();
                 per_stripe_stats.push(leaves);
-                let filters = reader
-                    .stripe_column_filter(stripe_idx, &col_spec.name)
-                    .unwrap_or_default();
-                per_stripe_filters.push(filters);
             }
             column_stats.insert(col_spec.name.clone(), per_stripe_stats);
             column_types.insert(col_spec.name.clone(), col_spec.logical_type.clone());
-            column_filters.insert(col_spec.name.clone(), per_stripe_filters);
         }
 
         let pruning_stats = HeliumPruningStatistics {
@@ -235,7 +226,7 @@ impl HeliumTableProvider {
             stripe_row_counts: stripe_row_counts.clone(),
             column_stats,
             column_types,
-            column_filters,
+            filters: FilterCache::new(path.clone(), metadata.clone()),
         };
 
         // ----------------------------------------------------------------

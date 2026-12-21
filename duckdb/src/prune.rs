@@ -38,6 +38,9 @@ pub enum CompareOp {
 /// Decide whether a stripe with statistics `[min, max]` **might** contain a row
 /// satisfying `col <op> literal`.
 ///
+/// Pass `PhysicalColumnStats::lower_bound` and `upper_bound`, not the `min` and
+/// `max` fields: those leave out NaN and infinity and shorten long strings.
+///
 /// Returns `true` if the stripe must be scanned (might match) and `false` only
 /// when it can be safely skipped. Conservative: returns `true` whenever the
 /// statistics are missing, the literal type does not match the column type, or

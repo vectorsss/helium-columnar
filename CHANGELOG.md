@@ -32,10 +32,29 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   return a statistic only when it really bounds the data; `min` and `max` leave
   out NaN and infinity and shorten long strings. `has_non_finite` reports the
   former.
+- `HeliumWriter::with_bloom_filters`, `helium convert --bloom COLUMNS` and
+  pyhelium `write_table(..., bloom_filters=[...])` write Bloom filters for the
+  named columns.
+- `=` and `IN` on dictionary and binary columns can skip stripes.
+- `HeliumReader::bloom_filter_bytes`; `helium stats` shows the size of the Bloom
+  filters, and `helium verify` checks them.
 - `FileMetadata`, `HeliumReader::metadata` and `HeliumReader::from_metadata`:
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- **Bloom filters are no longer written by default.** They were up to 22 % of a
+  file, and every query had to load them. Files now keep only small sets of
+  distinct values (at most 256 values and 8 KB of text per column and stripe) in
+  the footer; Bloom filters are opt-in per column, stored outside the footer, and
+  read only by queries that compare the column. `=` on a column with many
+  distinct values reads every stripe that min/max cannot rule out, unless the
+  file was written with a Bloom filter for it. On the DoNext `cell_data` set with
+  24 stripes the footer shrinks from 16.0 MB to 46 KB; opening a file with 100
+  stripes × 105 columns takes 0.04 s instead of 0.39 s. Filters in existing files
+  still work, and older builds can read new files.
+- `HeliumReader::stripe_column_filter` takes `&mut self` and returns a `Result`,
+  because it may read from the file.
+- `HeliumPruningStatistics::column_filters` is gone; filters are loaded on demand.
 - `pco` upgraded from 1.0 to 1.1, which recognises more decimal-like floating
   point data. On the DoNext `cell_data` set the column data shrinks 28 % (55.2 MB
   to 39.9 MB). Builds using either

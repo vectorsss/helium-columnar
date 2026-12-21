@@ -751,8 +751,13 @@ fn build_write_schema(
 ///     uses the zstd default (3). The level is a single global setting, not
 ///     picked per column. Only takes effect when ``optimize`` is True (the
 ///     default-encoding path always uses level 3).
+/// bloom_filters : list[str], optional
+///     Columns to write Bloom filters for, so that equality predicates can skip
+///     stripes without the value. Worth it for columns with many distinct
+///     values that are looked up by value; costs about 1.2 bytes per distinct
+///     value per stripe.
 #[pyfunction]
-#[pyo3(signature = (path, table, optimize=true, stripe_rows=None, zstd_level=None))]
+#[pyo3(signature = (path, table, optimize=true, stripe_rows=None, zstd_level=None, bloom_filters=None))]
 fn write_table(
     py: Python<'_>,
     path: &str,
@@ -760,13 +765,16 @@ fn write_table(
     optimize: bool,
     stripe_rows: Option<usize>,
     zstd_level: Option<i32>,
+    bloom_filters: Option<Vec<String>>,
 ) -> PyResult<()> {
     let (arrow_schema, batches) = coerce_to_batches(py, table)?;
     let schema = build_write_schema(&arrow_schema, &batches, optimize, zstd_level)?;
     let registry = CoderRegistry::with_builtins();
 
     let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
-    let mut writer = HeliumWriter::new(file, schema, &registry).map_err(he_err)?;
+    let mut writer = HeliumWriter::new(file, schema, &registry)
+        .and_then(|w| w.with_bloom_filters(&bloom_filters.unwrap_or_default()))
+        .map_err(he_err)?;
 
     let col_names: Vec<String> = arrow_schema
         .fields()

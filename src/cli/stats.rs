@@ -53,6 +53,7 @@ pub fn run(
         row_count: reader.row_count(),
         stripe_count: reader.stripe_count(),
         region: reader.region_sizes(),
+        bloom_filter_bytes: reader.bloom_filter_bytes(),
     };
     let col_byte_sizes = reader.column_byte_sizes();
     let schema = reader.schema().clone();
@@ -123,6 +124,8 @@ struct FileMeta {
     stripe_count: usize,
     /// `(header_bytes, body_bytes, footer_bytes)` from [`HeliumReader::region_sizes`].
     region: (u64, u64, u64),
+    /// Bloom filters, which [`HeliumReader::region_sizes`] counts as body.
+    bloom_filter_bytes: u64,
 }
 
 impl FileMeta {
@@ -132,8 +135,9 @@ impl FileMeta {
     fn header_bytes(&self) -> u64 {
         self.region.0
     }
+    /// Encoded column data.
     fn body_bytes(&self) -> u64 {
-        self.region.1
+        self.region.1.saturating_sub(self.bloom_filter_bytes)
     }
     fn footer_bytes(&self) -> u64 {
         self.region.2
@@ -572,6 +576,7 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
             "size_bytes": meta.size_bytes(),
             "schema_header_bytes": meta.header_bytes(),
             "body_bytes": meta.body_bytes(),
+            "bloom_filter_bytes": meta.bloom_filter_bytes,
             "footer_bytes": meta.footer_bytes(),
             "stripes": meta.stripe_count,
             "rows": meta.row_count,
@@ -584,6 +589,9 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
         println!("Size:     {}", fmt_bytes(meta.size_bytes()));
         println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
         println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
+        if meta.bloom_filter_bytes > 0 {
+            println!("  Bloom filters: {}", fmt_bytes(meta.bloom_filter_bytes));
+        }
         println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
         println!("Stripes:  {}", meta.stripe_count);
         println!("Rows:     {}", fmt_number(meta.row_count));
@@ -603,6 +611,9 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
     println!("Size:     {} total", fmt_bytes(meta.size_bytes()));
     println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
     println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
+    if meta.bloom_filter_bytes > 0 {
+        println!("  Bloom filters: {}", fmt_bytes(meta.bloom_filter_bytes));
+    }
     println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
     println!("Stripes:  {}", meta.stripe_count);
     println!("Rows:     {}", fmt_number(meta.row_count));
@@ -729,6 +740,7 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
         "size_bytes": meta.size_bytes(),
         "schema_header_bytes": meta.header_bytes(),
         "body_bytes": meta.body_bytes(),
+        "bloom_filter_bytes": meta.bloom_filter_bytes,
         "footer_bytes": meta.footer_bytes(),
         "stripes": meta.stripe_count,
         "rows": meta.row_count,

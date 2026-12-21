@@ -40,12 +40,10 @@ randomly addressable.
 
 ## Query engine
 
-- **Footer size and parse time.** Opening a file parses the whole footer, and
-  equality filters dominate it: at 100 stripes × 105 columns the footer is
-  23.6 MB (19 % of the file) and takes ~370 ms to parse. That is now the floor
-  for every query, including `count(*)`. Filters should move out of the footer
-  JSON into their own section, be read only for columns that appear in an
-  equality predicate, and be written only where they pay for themselves.
+- **Footer parse time.** Opening a file parses the whole footer. At 100 stripes
+  × 105 columns that is 0.6 MB and ~25 ms, and it grows with stripes × columns
+  even for queries that touch one column. A binary index that can be read one
+  column at a time would remove that, for files with thousands of stripes.
 
 ## Bindings (pyhelium / helium-duckdb)
 

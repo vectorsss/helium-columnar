@@ -72,8 +72,10 @@ That's the end-to-end path. A few things worth knowing:
   imported from Parquet typically carry PascalCase column names.
 - **Pruning kicks in for free** when stripes are present: `WHERE EventTime >
   X` reads only the stripes whose `[min, max]` overlaps the predicate.
-  `WHERE col = 'foo'` likewise consults a per-stripe DistinctSet (≤ 256
-  cardinality) or Bloom filter.
+  `WHERE col = 'foo'` also skips stripes where the column has at most 256
+  distinct values and `'foo'` is not among them. For columns with more values
+  that you look up by value, such as subscriber IDs, ask for Bloom filters when
+  writing: `helium convert … --stripe-rows 100000 --bloom imsi,cell_id`.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
   constant-fold (no scan; the cost is parsing the footer).
@@ -770,8 +772,8 @@ because different stripes may have different dictionaries. Use
 To write a new `.he` file containing only a subset of an existing file's
 columns, use `HeliumReader::project_to` (or the `helium slice` CLI). This is
 a **zero-copy** operation: the already-encoded leaf bytes are copied
-verbatim and each leaf's stored CRC, min/max, null-count and containment
-filter are reused from the footer — no coder runs, no stats are recomputed.
+verbatim and each leaf's stored CRC, min/max, null-count and equality
+filters are reused — no coder runs, no stats are recomputed.
 Stripe boundaries are preserved, every logical type is supported (including
 `Dictionary`), and the output is a fresh self-contained file.
 
@@ -1042,6 +1044,9 @@ body_start = 12 + S
 
 [body_start..]  per-stripe runs of physical-column encoded bytes
 
+[..footer]      Bloom filters of the columns that asked for them, if any: one bit
+                array per stripe, those of one column next to each other
+
 [..tail-20]     zstd-compressed footer JSON; decompressed contents:
                 {
                   "stripes": [
@@ -1059,6 +1064,10 @@ body_start = 12 + S
 [tail-12..-8]   footer_crc32c: u32 LE       (CRC32C of the compressed footer bytes)
 [tail-8..]      the 8-byte header, echoed as a completeness sentinel
 ```
+
+A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
+`has_non_finite`), the leaf's distinct values (`filter`), and the place of its
+Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
 
 Footer-compression savings on a wide schema (50 columns × 3 stripes):
 9.6 KB raw → 0.7 KB on disk (~92%).
@@ -1080,6 +1089,8 @@ body_start = 44
 
 [body_start..]  per-stripe runs of physical-column encoded bytes
                 (identical to self-contained)
+
+[..footer]      Bloom filters, if any (identical to self-contained)
 
 [..tail-20]     zstd-compressed footer JSON (identical to self-contained)
 [tail-20..-12]  footer_len: u64 LE          (compressed footer length)

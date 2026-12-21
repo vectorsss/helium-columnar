@@ -96,6 +96,15 @@ pyhelium.write_table("events.he", table)                  # optimized (default)
 pyhelium.write_table("events.he", table, optimize=False)  # fast defaults
 ```
 
+#### Bloom filters
+
+Name the columns that will be looked up by value and have many distinct values
+(subscriber or session IDs, say). Equality queries on them can then skip stripes:
+
+```python
+pyhelium.write_table("calls.he", table, stripe_rows=100_000, bloom_filters=["imsi"])
+```
+
 #### Streaming + projection (bounded memory)
 
 Write large tables in stripes (row groups) and read back only the columns /

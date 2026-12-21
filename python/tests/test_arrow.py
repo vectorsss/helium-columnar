@@ -258,6 +258,19 @@ def test_streaming_multistripe(tmp_path):
     assert out.combine_chunks().equals(tab.combine_chunks())
 
 
+def test_bloom_filters(tmp_path):
+    n = 2000
+    tab = pa.table({"imsi": pa.array(np.arange(n, dtype=np.int64) * 7919)})
+    plain, bloom = str(tmp_path / "plain.he"), str(tmp_path / "bloom.he")
+    pyhelium.write_table(plain, tab, stripe_rows=1000)
+    pyhelium.write_table(bloom, tab, stripe_rows=1000, bloom_filters=["imsi"])
+    # About 1.2 bytes per distinct value.
+    assert os.path.getsize(bloom) - os.path.getsize(plain) > n
+    assert pyhelium.read_table(bloom).combine_chunks().equals(tab.combine_chunks())
+    with pytest.raises(Exception, match="not in schema"):
+        pyhelium.write_table(bloom, tab, bloom_filters=["nope"])
+
+
 def test_projection(tmp_path):
     tab = pa.table({
         "a": pa.array(np.arange(300, dtype=np.int64)),

@@ -206,23 +206,21 @@ Steady-state numbers (after one warmup run; cold-start adds ~1 s for Tokio runti
 
 | Query | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---|
-| `SELECT count(*) FROM hits_1_ms` | 0.40 s | 0.04 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
-| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.39 s | 0.04 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
-| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.39 s | 0.07 s | reads only the projected columns |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.39 s | 0.04 s | all stripes pruned by min/max — body bytes never read |
-| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.39 s | 0.05 s | matches ~22 % of rows; reads only EventTime (column pruning) |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.40 s | 0.04 s | impossible value, all stripes pruned |
-| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.39 s | 0.05 s | matches ~20 % of rows; filter can't help, full column scan |
-
-Every query on the 100-stripe file costs about the same because parsing its
-23.6 MB footer (~0.37 s) dominates; the queries themselves take milliseconds.
-Shrinking the footer is tracked in [`ROADMAP.md`](ROADMAP.md).
+| `SELECT count(*) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `Statistics::num_rows` constant-folded by DataFusion |
+| `SELECT max(EventTime), min(EventTime) FROM hits_1_ms` | 0.04 s | 0.01 s | metadata only — `ColumnStatistics::{min,max}_value` constant-folded |
+| `SELECT WatchID, EventTime FROM hits_1_ms LIMIT 5` | 0.04 s | 0.03 s | reads only the projected columns |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 9999999999` | 0.04 s | 0.01 s | all stripes pruned by min/max — body bytes never read |
+| `SELECT count(*) FROM hits_1_ms WHERE EventTime > 1373893800` | 0.04 s | 0.02 s | matches ~22 % of rows; reads only EventTime (column pruning) |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 9999999` | 0.04 s | 0.01 s | impossible value, all stripes pruned |
+| `SELECT count(*) FROM hits_1_ms WHERE RegionID = 229` | 0.04 s | 0.03 s | matches ~20 % of rows; no stripe can be skipped |
+| `SELECT URL, Title FROM hits_1_ms WHERE WatchID = <one row>` | 0.12 s | 0.40 s | every stripe's range covers the value, so all are read |
+| same, written with `--bloom WatchID,UserID,URLHash` | 0.04 s | — | reads the one stripe that holds the value |
 
 Takeaways:
 - **`COUNT(*)` / `MIN` / `MAX` are O(1)** — they read footer bytes only. No data scan.
-- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped. Pruning saves column reads, not the footer parse.
-- **Equality pushdown works for impossible values** via the per-stripe DistinctSet / Bloom filter; the remaining time is footer parsing, which every query pays once.
-- **Filter that doesn't prune anything** (`RegionID = 229` matches values inside every stripe's range) falls back to a full scan of the predicate column. This took ~7 s up to v0.2.0, because each stripe re-parsed the whole footer; the footer is now parsed once per table.
+- **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped.
+- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.2 MB to a 102.6 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
+- Opening the 100-stripe file parses a 0.6 MB footer, which is most of the 0.04 s. Up to v0.2.0 the footer held a Bloom filter for every column with many values; it was 23.6 MB and took ~0.37 s to parse.
 
 ## 3. Memory profile — `convert` with chunked I/O
 
@@ -283,12 +281,13 @@ For a 1 M-row × 105-column `.he` file with default writer settings:
 |---|---:|---:|---|
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `SCHEMA_ZSTD_LEVEL = 3` |
 | Body (encoded column data) | ~93 MB | ~99.6 % | Per-column pipeline output |
-| Footer (zstd-compressed JSON) | ~1.4 MB single-stripe / ~23.6 MB at 100 stripes | 1–19 % | Per-stripe per-column index entries, min/max and equality filters; the filters dominate |
+| Footer (zstd-compressed JSON) | 17 KB single-stripe / 0.6 MB at 100 stripes | < 0.6 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
 | Per-stripe min/max stats | included in footer | — | ~3 bytes per leaf after zstd |
-| Per-stripe Bloom / DistinctSet | included in footer | — | Up to 64 KB per column per stripe before encoding |
+| Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
+| Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |
 
 On `hits_1.he` with `--stripe-rows 10000`:
-- `helium stats hits_1_ms.he --no-values` reports actual layout in ~400 ms (no body bytes read).
+- `helium stats hits_1_ms.he --no-values` reports actual layout in ~40 ms (no body bytes read).
 - `helium stats hits_1_ms.he` (with min/max scan) reports the same plus per-column min/max — uses footer stats first, falls back to scan if stats absent. ~1.5 s on 1 M rows.
 
 ## 6. Reproducing this document

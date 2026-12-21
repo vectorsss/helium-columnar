@@ -373,3 +373,71 @@ fn verify_multistripe_file() {
             "OK: 3 column(s)",
         ));
 }
+
+// ---------------------------------------------------------------------------
+// --bloom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bloom_flag_writes_filters_for_the_named_columns() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_n_rows(&dir, "data.csv", 1200);
+    let he = dir.path().join("out.he");
+    helium()
+        .arg("convert")
+        .arg(&csv)
+        .arg("-o")
+        .arg(&he)
+        .args(["--stripe-rows", "400", "--bloom", "label,id"])
+        .assert()
+        .success();
+
+    let registry = CoderRegistry::default();
+    let mut reader = HeliumReader::new(fs::File::open(&he).unwrap(), &registry).unwrap();
+    let mut has_filter = |column: &str| {
+        let filters = reader.stripe_column_filter(1, column).unwrap();
+        filters.iter().any(Option::is_some)
+    };
+    assert!(has_filter("label"));
+    assert!(has_filter("id"));
+    assert!(!has_filter("value"));
+    let (_, _, footer) = reader.region_sizes();
+
+    helium()
+        .args(["stats", "--no-values"])
+        .arg(&he)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Bloom filters:"));
+    helium().arg("verify").arg(&he).assert().success();
+
+    // `verify` covers the filters too. They end where the footer starts.
+    let mut bytes = fs::read(&he).unwrap();
+    let last = bytes.len() - footer as usize - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&he, &bytes).unwrap();
+    helium()
+        .arg("verify")
+        .arg(&he)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("filters of column"));
+}
+
+#[test]
+fn unknown_bloom_column_leaves_the_output_alone() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_n_rows(&dir, "data.csv", 5);
+    let he = dir.path().join("out.he");
+    fs::write(&he, "keep me").unwrap();
+    helium()
+        .arg("convert")
+        .arg(&csv)
+        .arg("-o")
+        .arg(&he)
+        .args(["--bloom", "lable"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("'lable' is not in the schema"));
+    assert_eq!(fs::read_to_string(&he).unwrap(), "keep me");
+}

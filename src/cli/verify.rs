@@ -67,6 +67,15 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
         }
     }
 
+    for si in 0..stripe_count {
+        for spec in &schema.columns {
+            if let Err(e) = reader.stripe_column_filter(si, &spec.name) {
+                eprintln!("  FAIL stripe {si} filters of column '{}': {e}", spec.name);
+                errors += 1;
+            }
+        }
+    }
+
     if errors > 0 {
         anyhow::bail!(
             "{} column(s) failed verification in '{}'",
