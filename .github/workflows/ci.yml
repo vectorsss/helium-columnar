@@ -42,6 +42,14 @@ jobs:
       - name: cargo build --no-default-features
         run: cargo build --no-default-features --verbose
 
+      # Each feature must compile without the others.
+      - name: cargo check, one feature at a time
+        run: |
+          for feature in schema-avro schema-csv schema-json schema-parquet arrow; do
+            cargo check --no-default-features --features "$feature"
+          done
+        shell: bash
+
       # Full test suite. --all-features pulls in datafusion + arrow + every
       # schema adapter; this is the gating bar referenced in CLAUDE.md.
       - name: cargo test --all-features

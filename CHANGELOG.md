@@ -8,6 +8,7 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ## [Unreleased]
 
 ### Fixed
+- The feature `schema-json` did not compile without `schema-csv`.
 - **Avro export changed `U8` columns to booleans**, so that 5 became `true`. They are
   now exported as `int`.
 - In JSON columns that mix booleans, numbers and strings, numbers were stored as if they

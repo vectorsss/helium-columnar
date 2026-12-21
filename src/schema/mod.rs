@@ -45,6 +45,9 @@ pub mod encodings;
 ))]
 mod row_view;
 
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+mod text;
+
 /// Avro `.avsc` → Helium [`crate::Schema`] parser.
 ///
 /// Feature flag: `schema-avro` (default).
