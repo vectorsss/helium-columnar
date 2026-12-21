@@ -238,62 +238,101 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         bail!("convert: --bloom column '{name}' is not in the schema");
     }
 
-    let registry = CoderRegistry::default();
-    let out_file = File::create(output)
-        .with_context(|| format!("creating output file '{}'", output.display()))?;
+    write_output(output, |path| {
+        let registry = CoderRegistry::default();
+        let out_file = create(path, output)?;
 
-    let mut writer = if let Some(cat_dir) = catalog_dir {
-        // Catalog mode: emit a catalog-mode file and register schema as a side-effect.
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        catalog
-            .open_writer(out_file, schema.clone(), &registry)
-            .context("initialising catalog-mode HeliumWriter")?
-    } else {
-        HeliumWriter::new(out_file, schema.clone(), &registry)
-            .context("initialising HeliumWriter")?
-    }
-    .with_bloom_filters(bloom)
-    .context("--bloom")?;
-
-    let chunk_rows = stripe_rows.unwrap_or(0);
-    if chunk_rows == 0 {
-        // Single-stripe path (original behaviour): load all data then write.
-        let data = super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
-            .with_context(|| format!("loading data from '{}'", input.display()))?;
-        write_columns(&mut writer, data)?;
-    } else {
-        // Streaming path: read chunk_rows rows at a time, write each chunk as
-        // a separate stripe.  Peak memory is O(chunk_rows × column_count).
-        let mut first_chunk = true;
-        super::loader::load_data_chunked(
-            input,
-            loader_fmt,
-            &schema,
-            chunk_rows,
-            &load_opts,
-            &mut |chunk| {
-                if !first_chunk {
-                    writer.finish_stripe().context("finishing stripe")?;
-                }
-                first_chunk = false;
-                write_columns(&mut writer, chunk)
-            },
-        )
-        .with_context(|| format!("streaming data from '{}'", input.display()))?;
-
-        // If no chunks were emitted (0-row input), write empty columns so the
-        // writer has data for every schema column.
-        if first_chunk {
-            let empty_data =
-                super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
-                    .with_context(|| format!("loading empty data from '{}'", input.display()))?;
-            write_columns(&mut writer, empty_data)?;
+        let mut writer = if let Some(cat_dir) = catalog_dir {
+            // Catalog mode: emit a catalog-mode file and register schema as a side-effect.
+            let catalog = Catalog::open(cat_dir)
+                .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
+            catalog
+                .open_writer(out_file, schema.clone(), &registry)
+                .context("initialising catalog-mode HeliumWriter")?
+        } else {
+            HeliumWriter::new(out_file, schema.clone(), &registry)
+                .context("initialising HeliumWriter")?
         }
-    }
-    writer.finish().context("finalising .he file")?;
+        .with_bloom_filters(bloom)
+        .context("--bloom")?;
+
+        let chunk_rows = stripe_rows.unwrap_or(0);
+        if chunk_rows == 0 {
+            // Single-stripe path (original behaviour): load all data then write.
+            let data =
+                super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
+                    .with_context(|| format!("loading data from '{}'", input.display()))?;
+            write_columns(&mut writer, data)?;
+        } else {
+            // Streaming path: read chunk_rows rows at a time, write each chunk as
+            // a separate stripe.  Peak memory is O(chunk_rows × column_count).
+            let mut first_chunk = true;
+            super::loader::load_data_chunked(
+                input,
+                loader_fmt,
+                &schema,
+                chunk_rows,
+                &load_opts,
+                &mut |chunk| {
+                    if !first_chunk {
+                        writer.finish_stripe().context("finishing stripe")?;
+                    }
+                    first_chunk = false;
+                    write_columns(&mut writer, chunk)
+                },
+            )
+            .with_context(|| format!("streaming data from '{}'", input.display()))?;
+
+            // If no chunks were emitted (0-row input), write empty columns so the
+            // writer has data for every schema column.
+            if first_chunk {
+                let empty_data =
+                    super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
+                        .with_context(|| {
+                            format!("loading empty data from '{}'", input.display())
+                        })?;
+                write_columns(&mut writer, empty_data)?;
+            }
+        }
+        writer.finish().context("finalising .he file")?;
+        Ok(())
+    })?;
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+/// Let `write` create the output under a temporary name next to `output`, and
+/// move it there when it is complete. After a failure, `output` is as it was.
+fn write_output(
+    output: &Path,
+    write: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Write through a symbolic link, not over it.
+    let target = output.canonicalize().unwrap_or_else(|_| output.to_owned());
+    let existing = std::fs::metadata(&target).ok();
+    let name = match (&existing, target.file_name()) {
+        // Pipes and devices cannot be replaced.
+        (Some(m), _) if !m.is_file() => return write(&target),
+        (_, None) => return write(&target),
+        (_, Some(name)) => name.to_string_lossy(),
+    };
+    let temporary = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = write(&temporary).and_then(|()| {
+        if let Some(existing) = existing {
+            std::fs::set_permissions(&temporary, existing.permissions())?;
+        }
+        std::fs::rename(&temporary, &target)
+            .with_context(|| format!("creating output file '{}'", output.display()))
+    });
+    if result.is_err() {
+        // The first error is the one to report.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn create(path: &Path, output: &Path) -> anyhow::Result<File> {
+    File::create(path).with_context(|| format!("creating output file '{}'", output.display()))
 }
 
 fn write_columns(
@@ -344,41 +383,41 @@ fn export_he(
         .read_all()
         .with_context(|| format!("reading columns from '{}'", input.display()))?;
 
-    match to_fmt {
-        Fmt::Csv => {
-            let out_file = File::create(output)
-                .with_context(|| format!("creating output file '{}'", output.display()))?;
-            let opts = helium::schema::csv::CsvWriteOptions {
-                strict: csv_strict,
-                delimiter,
-            };
-            helium::schema::csv::write_csv_with_options(&schema, &columns, out_file, &opts)
-                .with_context(|| format!("writing CSV to '{}'", output.display()))?;
-        }
-        Fmt::Json => {
-            let out_file = File::create(output)
-                .with_context(|| format!("creating output file '{}'", output.display()))?;
-            helium::schema::json::write_json(&schema, &columns, out_file)
-                .with_context(|| format!("writing JSON to '{}'", output.display()))?;
-        }
-        Fmt::Parquet => {
-            let out_file = File::create(output)
-                .with_context(|| format!("creating output file '{}'", output.display()))?;
-            helium::schema::parquet::write_parquet(&schema, &columns, out_file)
-                .with_context(|| format!("writing Parquet to '{}'", output.display()))?;
-        }
-        Fmt::AvroSchema => {
-            bail!(
-                "convert: --to avsc means schema only; use --to avro to export data \
+    write_output(output, |path| {
+        match to_fmt {
+            Fmt::Csv => {
+                let out_file = create(path, output)?;
+                let opts = helium::schema::csv::CsvWriteOptions {
+                    strict: csv_strict,
+                    delimiter,
+                };
+                helium::schema::csv::write_csv_with_options(&schema, &columns, out_file, &opts)
+                    .with_context(|| format!("writing CSV to '{}'", output.display()))?;
+            }
+            Fmt::Json => {
+                let out_file = create(path, output)?;
+                helium::schema::json::write_json(&schema, &columns, out_file)
+                    .with_context(|| format!("writing JSON to '{}'", output.display()))?;
+            }
+            Fmt::Parquet => {
+                let out_file = create(path, output)?;
+                helium::schema::parquet::write_parquet(&schema, &columns, out_file)
+                    .with_context(|| format!("writing Parquet to '{}'", output.display()))?;
+            }
+            Fmt::AvroSchema => {
+                bail!(
+                    "convert: --to avsc means schema only; use --to avro to export data \
                  (--to avsc writes only a schema JSON, not an Avro data container file)"
-            );
+                );
+            }
+            Fmt::Avro => {
+                helium::schema::write_avro_data(path, &schema, &columns)
+                    .with_context(|| format!("writing Avro to '{}'", output.display()))?;
+            }
+            Fmt::He => unreachable!(),
         }
-        Fmt::Avro => {
-            helium::schema::write_avro_data(output, &schema, &columns)
-                .with_context(|| format!("writing Avro to '{}'", output.display()))?;
-        }
-        Fmt::He => unreachable!(),
-    }
+        Ok(())
+    })?;
 
     eprintln!("wrote '{}'", output.display());
     Ok(())

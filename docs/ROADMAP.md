@@ -135,13 +135,6 @@ Remaining:
   (`duckdb/ci/extension-matrix.yml`). The pyhelium wheel-build matrix now exists
   (`pyhelium-wheels.yml`, opt-in on demand / on a `pyhelium-v*` tag).
 
-## Memory
-
-- **Typed-array Parquet reader.** `convert` peaks at ~322 MB on 1 M × 105
-  columns because the Parquet row API yields strings for all columns of a chunk
-  at once. A typed (column-array) Parquet read path would cut this another
-  5–10×.
-
 ## Type system
 
 - **`f16` (half-precision float).** `pco` supports it and it is common in ML /

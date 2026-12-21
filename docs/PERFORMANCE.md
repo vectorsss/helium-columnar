@@ -309,8 +309,8 @@ Build a multi-stripe fixture once (4 stripes for a 1 M-row file):
 ```bash
 cargo run --release --features cli -- \
   convert hits_1.parquet -o /tmp/hits_1_ms.he --stripe-rows 10000
-# 100 stripes × 10k rows. ~31 s wall-clock; peak RSS ~322 MB
-# (vs ~6.65 GB without --stripe-rows due to in-memory load).
+# 100 stripes × 10k rows. 1.7 s wall-clock; peak RSS ~180 MB
+# (vs ~2.6 GB without --stripe-rows due to in-memory load).
 ```
 
 All queries below run with:
@@ -351,10 +351,10 @@ Takeaways:
 
 | Mode | Peak RSS | Wall-clock |
 |---|---:|---:|
-| **`--stripe-rows 10000` (streaming)** | **322 MB** | 31 s |
-| `--stripe-rows 0` (default; in-memory) | ~6.65 GB | OOMs on small machines |
+| **`--stripe-rows 10000` (streaming)** | **~180 MB** | 1.7 s |
+| `--stripe-rows 0` (default; in-memory) | ~2.6 GB | 1.7 s |
 
-**21 × memory reduction.** The remaining 322 MB is dominated by Parquet's row-API yielding strings for all 105 columns × 10 k rows simultaneously during chunk building. Sub-100 MB peaks would require a typed-array Parquet reader path — separate task.
+**14 × memory reduction.** Parquet files are read column by column in their own types. When every value still went through text, this took 21 s and ~260 MB with `--stripe-rows 10000` on the same machine, and 28 s and ~4.7 GB without.
 
 This is the file size you can safely `helium convert` on a 16 GB laptop:
 - With streaming (`--stripe-rows 10000`): no practical limit. Footer entries grow with stripe count, but bounded.
@@ -449,7 +449,6 @@ done
 Honest accounting of where the current implementation underperforms:
 
 - **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, ~370 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
-- **Convert peak RSS still ~322 MB** on 1 M rows × 105 cols: the chunk's intermediate string representation (Parquet row API) is the bulk. A typed-array Parquet reader integration would drop this another 5-10 ×.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.
 

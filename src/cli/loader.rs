@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `.csv` | `helium_schema::csv` | Flat columns (Primitive / Utf8 / Nullable) |
 //! | `.json` / `.ndjson` | `helium_schema::json` | Recursive nested types |
-//! | `.parquet` | `helium_schema::parquet` | Flat columns via row API |
+//! | `.parquet` | `helium_schema::parquet` | Recursive nested types |
 //! | `.avsc` | `helium_schema::avro` | Schema-only; no binary data |
 //! | `.avro` | `helium_schema::avro` | Full nested data via Avro OCF reader |
 //!
@@ -17,8 +17,8 @@
 //! via [`helium_core::HeliumWriter`].
 //!
 //! The JSON loader supports all recursive `LogicalType` variants (Struct, List,
-//! Map, Nullable, Union).  The CSV and Parquet loaders support flat column types
-//! only (Primitive, Utf8, Binary, Nullable of those).
+//! Map, Nullable, Union), and the Parquet loader all that Parquet has.  The CSV
+//! loader supports flat column types only.
 //!
 //! # Streaming / chunked loading
 //!
@@ -28,7 +28,7 @@
 //! support true row-at-a-time iteration:
 //!
 //! - **CSV** — `csv::Reader` row-iterator; true streaming.
-//! - **Parquet** — `SerializedFileReader::get_row_iter()`; true streaming.
+//! - **Parquet** — `ParquetReader::next_chunk`; true streaming.
 //! - **NDJSON** — line-at-a-time; true streaming.
 //! - **Avro** — `apache_avro::Reader` iterates one record at a time (one OCF
 //!   block buffered internally); true streaming.
@@ -333,126 +333,6 @@ fn load_csv_data_chunked(
 // Parquet chunked loader
 // ---------------------------------------------------------------------------
 
-/// Per-column accumulator for the Parquet chunked loader.
-///
-/// Binary and Nullable<Binary> columns collect raw bytes directly (no
-/// UTF-8 conversion) to prevent `from_utf8_lossy` from silently corrupting
-/// non-UTF-8 byte sequences.  All other columns accumulate strings and go
-/// through the existing `build_chunk_from_strings` path.
-#[cfg(feature = "schema-parquet")]
-enum ColumnAccum {
-    /// Numeric, Utf8, and all non-binary columns: values as strings.
-    Strings(Vec<String>),
-    /// Binary / Nullable<Binary> columns: raw bytes.
-    /// `None` represents a null entry (OPTIONAL Parquet column with no value).
-    Bytes(Vec<Option<Vec<u8>>>),
-}
-
-/// Returns `true` if `lt` is a binary column type that requires the typed
-/// bytes accumulator rather than the string path.
-#[cfg(feature = "schema-parquet")]
-fn is_binary_type(lt: &LogicalType) -> bool {
-    match lt {
-        LogicalType::Binary => true,
-        LogicalType::Nullable { inner } => matches!(inner.as_ref(), LogicalType::Binary),
-        _ => false,
-    }
-}
-
-/// Build a [`LogicalColumn`] from a typed bytes accumulator.
-///
-/// - `LogicalType::Binary` → all entries must be `Some`; builds `LogicalColumn::Binary`.
-/// - `LogicalType::Nullable { Binary }` → builds `LogicalColumn::Nullable { present, Binary }`.
-#[cfg(feature = "schema-parquet")]
-fn bytes_accum_to_logical_column(
-    entries: Vec<Option<Vec<u8>>>,
-    lt: &LogicalType,
-) -> anyhow::Result<LogicalColumn> {
-    match lt {
-        LogicalType::Binary => {
-            let blobs: Vec<Vec<u8>> = entries
-                .into_iter()
-                .enumerate()
-                .map(|(i, opt)| {
-                    opt.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "row {i}: null value for required Binary column; \
-                             wrap the column in Nullable to allow nulls"
-                        )
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Binary(blobs))
-        }
-        LogicalType::Nullable { inner } if matches!(inner.as_ref(), LogicalType::Binary) => {
-            let mut present = Vec::with_capacity(entries.len());
-            let mut blobs: Vec<Vec<u8>> = Vec::new();
-            for entry in entries {
-                match entry {
-                    Some(b) => {
-                        present.push(true);
-                        blobs.push(b);
-                    }
-                    None => {
-                        present.push(false);
-                    }
-                }
-            }
-            Ok(LogicalColumn::Nullable {
-                present,
-                value: Box::new(LogicalColumn::Binary(blobs)),
-            })
-        }
-        other => anyhow::bail!(
-            "bytes_accum_to_logical_column called with non-binary type {:?}",
-            other
-        ),
-    }
-}
-
-/// Build a [`LoadedData`] chunk from mixed string / bytes accumulators.
-///
-/// Binary columns are built from the typed `Bytes` accumulator (lossless).
-/// All other columns delegate to `strings_to_logical_column`.
-#[cfg(feature = "schema-parquet")]
-fn build_chunk_from_accums(
-    schema: &Schema,
-    accums: Vec<ColumnAccum>,
-) -> anyhow::Result<LoadedData> {
-    let mut result = Vec::with_capacity(schema.columns.len());
-    // Consume accums by value so we can move out of each variant without cloning.
-    for (accum, spec) in accums.into_iter().zip(schema.columns.iter()) {
-        let lc = match accum {
-            ColumnAccum::Strings(strings) => {
-                strings_to_logical_column(&strings, &spec.logical_type, CSV_NULLS)
-                    .with_context(|| format!("converting column '{}'", spec.name))?
-            }
-            ColumnAccum::Bytes(entries) => {
-                bytes_accum_to_logical_column(entries, &spec.logical_type)
-                    .with_context(|| format!("converting binary column '{}'", spec.name))?
-            }
-        };
-        result.push((spec.name.clone(), spec.logical_type.clone(), lc));
-    }
-    Ok(result)
-}
-
-/// Reset all per-column accumulators to empty, keeping the correct variant.
-#[cfg(feature = "schema-parquet")]
-fn reset_accums(schema: &Schema, cap: usize) -> Vec<ColumnAccum> {
-    schema
-        .columns
-        .iter()
-        .map(|spec| {
-            if is_binary_type(&spec.logical_type) {
-                ColumnAccum::Bytes(Vec::with_capacity(cap))
-            } else {
-                ColumnAccum::Strings(Vec::with_capacity(cap))
-            }
-        })
-        .collect()
-}
-
 #[cfg(feature = "schema-parquet")]
 fn load_parquet_data_chunked(
     path: &Path,
@@ -460,74 +340,203 @@ fn load_parquet_data_chunked(
     chunk_rows: usize,
     on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-    use parquet::record::Field;
-    use std::fs::File;
-
-    let file =
-        File::open(path).with_context(|| format!("opening Parquet file '{}'", path.display()))?;
-    let reader =
-        SerializedFileReader::new(file).map_err(|e| anyhow::anyhow!("Parquet open error: {e}"))?;
-
-    // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
-    // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
-    let cap = chunk_rows.min(4096);
-    let mut accums: Vec<ColumnAccum> = reset_accums(schema, cap);
-    let mut count = 0usize;
-    let mut any_chunk_emitted = false;
-
-    for row_result in reader
-        .get_row_iter(None)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-    {
-        let row = row_result.map_err(|e| anyhow::anyhow!("row error: {e}"))?;
-        let fields: HashMap<&str, &Field> = row
-            .get_column_iter()
-            .map(|(n, f)| (n.as_str(), f))
-            .collect();
-        for (ci, spec) in schema.columns.iter().enumerate() {
-            let field = fields.get(spec.name.as_str());
-            match &mut accums[ci] {
-                ColumnAccum::Strings(strs) => {
-                    let val = field
-                        .map(|f| parquet_field_to_string(f))
-                        .unwrap_or_default();
-                    strs.push(val);
-                }
-                ColumnAccum::Bytes(bytes) => {
-                    // Collect raw bytes for Binary / Nullable<Binary> columns,
-                    // bypassing the lossy UTF-8 conversion in parquet_field_to_string.
-                    let entry = match field {
-                        Some(Field::Bytes(b)) => Some(b.data().to_vec()),
-                        Some(Field::Null) | None => None,
-                        Some(other) => {
-                            // Unexpected field type for a Binary column — use the
-                            // string fallback converted to bytes (best-effort).
-                            Some(parquet_field_to_string(other).into_bytes())
-                        }
-                    };
-                    bytes.push(entry);
-                }
-            }
-        }
-        count += 1;
-        if count == chunk_rows {
-            let chunk = build_chunk_from_accums(
-                schema,
-                std::mem::replace(&mut accums, reset_accums(schema, cap)),
-            )?;
-            on_chunk(chunk)?;
-            count = 0;
-            any_chunk_emitted = true;
-        }
+    let mut reader = helium::schema::parquet::ParquetReader::open(path)
+        .with_context(|| format!("opening Parquet file '{}'", path.display()))?;
+    // `None` for columns that the file does not have.
+    let mut types = Vec::with_capacity(schema.columns.len());
+    let mut selected = Vec::new();
+    for spec in &schema.columns {
+        let index = reader.schema().column_index(&spec.name);
+        types.push(index.map(|i| reader.schema().columns[i].logical_type.clone()));
+        selected.extend(index);
     }
-    // Flush the final partial chunk (or, for zero-row files, emit one empty
-    // chunk so that load_data_for_fmt always receives at least one LoadedData).
-    if count > 0 || !any_chunk_emitted {
-        let chunk = build_chunk_from_accums(schema, accums)?;
-        on_chunk(chunk)?;
+    reader.select(selected)?;
+    while let Some(chunk) = reader.next_chunk(chunk_rows)? {
+        let mut columns = chunk.columns.into_iter();
+        let mut data = Vec::with_capacity(schema.columns.len());
+        for (spec, from) in schema.columns.iter().zip(&types) {
+            let to = &spec.logical_type;
+            let column = match from.as_ref().and_then(|from| Some((from, columns.next()?))) {
+                Some((from, column)) => convert_column(column, from, to),
+                None => missing_column(chunk.rows, to),
+            }
+            .with_context(|| format!("converting column '{}'", spec.name))?;
+            data.push((spec.name.clone(), to.clone(), column));
+        }
+        on_chunk(data)?;
     }
     Ok(())
+}
+
+/// A column that the input does not have, as nulls.
+#[cfg(feature = "schema-parquet")]
+fn missing_column(rows: usize, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
+    let LogicalType::Nullable { inner } = lt else {
+        bail!("the input does not have this column, and its type does not allow nulls");
+    };
+    Ok(LogicalColumn::Nullable {
+        present: vec![false; rows],
+        value: Box::new(json_values_to_logical_column(&[], inner)?),
+    })
+}
+
+/// Change a column of type `from` to type `to`, for a schema other than the
+/// one inferred from the file. Values that do not fit are an error.
+#[cfg(feature = "schema-parquet")]
+fn convert_column(
+    column: LogicalColumn,
+    from: &LogicalType,
+    to: &LogicalType,
+) -> anyhow::Result<LogicalColumn> {
+    use LogicalType as T;
+    Ok(match (column, from, to) {
+        (column, T::Primitive { data_type: a }, T::Primitive { data_type: b }) if a == b => column,
+        (column, T::Bool, T::Bool)
+        | (column, T::Utf8, T::Utf8)
+        | (column, T::Binary, T::Binary) => column,
+        (column, T::Date { unit: a }, T::Date { unit: b }) if a == b => column,
+        (column, T::Decimal128 { scale: a, .. }, T::Decimal128 { scale: b, .. }) if a == b => {
+            column
+        }
+        (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. }) if a == b => column,
+        (column, T::Dictionary { inner: a }, T::Dictionary { inner: b })
+            if matches!((a.as_ref(), b.as_ref()), (T::Utf8, T::Utf8)) =>
+        {
+            column
+        }
+        (column, T::Dictionary { inner }, to) => {
+            let plain = LogicalColumn::Utf8(column.materialize_dict_utf8()?);
+            convert_column(plain, inner, to)?
+        }
+        (column, from, T::Dictionary { inner }) => {
+            reshape_to_schema_type(convert_column(column, from, inner)?, to)?
+        }
+
+        (
+            LogicalColumn::Nullable { present, value },
+            T::Nullable { inner: from },
+            T::Nullable { inner: to },
+        ) => LogicalColumn::Nullable {
+            present,
+            value: Box::new(convert_column(*value, from, to)?),
+        },
+        (LogicalColumn::Nullable { present, value }, T::Nullable { inner: from }, to) => {
+            if let Some(row) = present.iter().position(|p| !p) {
+                bail!("row {row} is null, and the type in the schema does not allow nulls");
+            }
+            convert_column(*value, from, to)?
+        }
+        (column, from, T::Nullable { inner: to }) => LogicalColumn::Nullable {
+            present: vec![true; column.row_count()],
+            value: Box::new(convert_column(column, from, to)?),
+        },
+
+        (
+            LogicalColumn::List { offsets, values },
+            T::List { inner: from },
+            T::List { inner: to },
+        ) => LogicalColumn::List {
+            offsets,
+            values: Box::new(convert_column(*values, from, to)?),
+        },
+        (
+            LogicalColumn::Map {
+                offsets,
+                keys,
+                values,
+            },
+            T::Map {
+                key: from_key,
+                value: from_value,
+            },
+            T::Map { key, value },
+        ) => LogicalColumn::Map {
+            offsets,
+            keys: Box::new(convert_column(*keys, from_key, key)?),
+            values: Box::new(convert_column(*values, from_value, value)?),
+        },
+        (
+            column @ LogicalColumn::Struct { .. },
+            T::Struct { fields: from },
+            T::Struct { fields: to },
+        ) => {
+            let rows = column.row_count();
+            let LogicalColumn::Struct { fields } = column else {
+                bail!("not a struct");
+            };
+            let mut fields: Vec<_> = fields.into_iter().map(Some).collect();
+            let fields = to
+                .iter()
+                .map(|spec| {
+                    let index = from.iter().position(|f| f.name == spec.name);
+                    let found = index.and_then(|i| Some((&from[i], fields.get_mut(i)?.take()?.1)));
+                    let column = match found {
+                        Some((from, column)) => {
+                            convert_column(column, &from.logical_type, &spec.logical_type)
+                        }
+                        None => missing_column(rows, &spec.logical_type),
+                    };
+                    Ok((
+                        spec.name.clone(),
+                        column.with_context(|| format!("field '{}'", spec.name))?,
+                    ))
+                })
+                .collect::<anyhow::Result<_>>()?;
+            LogicalColumn::Struct { fields }
+        }
+
+        (LogicalColumn::Utf8(strings), _, T::Binary) => {
+            LogicalColumn::Binary(strings.into_iter().map(String::into_bytes).collect())
+        }
+        (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }, to)
+            if !matches!(to, T::Utf8) =>
+        {
+            let strings: Vec<_> = values.iter().map(|v| format!("{v}e-{scale}")).collect();
+            strings_to_logical_column(&strings, to, &[])?
+        }
+        (column, from, to) => {
+            let strings = numbers_or_text(&column)
+                .filter(|_| {
+                    let time = |lt: &LogicalType| matches!(lt, T::Date { .. } | T::Datetime { .. });
+                    // The numbers of other units mean something else.
+                    !(time(from) && time(to))
+                })
+                .with_context(|| format!("cannot convert {from:?} to {to:?}"))?;
+            strings_to_logical_column(&strings, to, &[])?
+        }
+    })
+}
+
+/// The values as text that [`strings_to_logical_column`] can read.
+#[cfg(feature = "schema-parquet")]
+fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
+    fn text<T: ToString>(values: &[T]) -> Option<Vec<String>> {
+        Some(values.iter().map(T::to_string).collect())
+    }
+    match column {
+        LogicalColumn::Primitive(numbers) => match numbers {
+            ColumnData::I8(v) => text(v),
+            ColumnData::I16(v) => text(v),
+            ColumnData::I32(v) => text(v),
+            ColumnData::I64(v) => text(v),
+            ColumnData::U8(v) => text(v),
+            ColumnData::U16(v) => text(v),
+            ColumnData::U32(v) => text(v),
+            ColumnData::U64(v) => text(v),
+            ColumnData::F32(v) => text(v),
+            ColumnData::F64(v) => text(v),
+            ColumnData::Bytes(_) => None,
+        },
+        LogicalColumn::Bool(v) => Some(v.iter().map(|&b| u8::from(b).to_string()).collect()),
+        LogicalColumn::Utf8(v) => Some(v.clone()),
+        LogicalColumn::Binary(v) => v
+            .iter()
+            .map(|b| String::from_utf8(b.clone()).ok())
+            .collect(),
+        LogicalColumn::Date32 { values } => text(values),
+        LogicalColumn::Date64 { values } | LogicalColumn::Datetime { values } => text(values),
+        _ => None,
+    }
 }
 
 // When the parquet feature is not enabled, Parquet loading is unsupported.
@@ -1180,53 +1189,6 @@ fn parse_json_records(
             }
         }
         Ok(records)
-    }
-}
-
-/// Convert a Parquet [`Field`] value to a plain string.
-///
-/// Note: `Field::Bytes` is handled here as a defensive fallback only.
-/// For columns whose `LogicalType` is `Binary` or `Nullable<Binary>`, the
-/// Parquet loader routes through `ColumnAccum::Bytes` and never calls this
-/// function, so the `Field::Bytes` arm below is unreachable for correctly
-/// typed schemas.  It is kept as a last-resort fallback for unexpected cases
-/// (e.g. a schema type mismatch at runtime) to avoid a panic, but callers
-/// should not rely on it for binary fidelity — use the typed bytes path instead.
-fn parquet_field_to_string(f: &parquet::record::Field) -> String {
-    use parquet::record::Field;
-    match f {
-        Field::Null => String::new(),
-        Field::Bool(b) => if *b { "1" } else { "0" }.to_string(),
-        Field::Byte(x) => x.to_string(),
-        Field::Short(x) => x.to_string(),
-        Field::Int(x) => x.to_string(),
-        Field::Long(x) => x.to_string(),
-        Field::UByte(x) => x.to_string(),
-        Field::UShort(x) => x.to_string(),
-        Field::UInt(x) => x.to_string(),
-        Field::ULong(x) => x.to_string(),
-        Field::Float(x) => x.to_string(),
-        Field::Double(x) => x.to_string(),
-        Field::Decimal(d) => {
-            // The stored integer, big-endian two's complement.
-            let negative = d.data().first().is_some_and(|b| b & 0x80 != 0);
-            let unscaled = d
-                .data()
-                .iter()
-                .fold(if negative { -1i128 } else { 0 }, |n, &b| {
-                    (n << 8) | i128::from(b)
-                });
-            format!("{unscaled}e-{}", d.scale())
-        }
-        Field::Str(s) => s.clone(),
-        // Defensive fallback: Binary columns are handled via the typed
-        // ColumnAccum::Bytes path and should not reach here for correct schemas.
-        Field::Bytes(b) => String::from_utf8_lossy(b.data()).into_owned(),
-        Field::Date(d) => d.to_string(),
-        Field::TimestampMillis(t) => t.to_string(),
-        Field::TimestampMicros(t) => t.to_string(),
-        // Nested types: serialise as display string.
-        other => format!("{other}"),
     }
 }
 
