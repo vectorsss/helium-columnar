@@ -74,6 +74,7 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   empty file.
 
 ### Added
+- `HeliumReader::shared_bytes` returns the bytes saved by storing equal pieces once.
 - A boolean type, `LogicalType::Bool`. pyhelium can write boolean columns, which were an
   error. Arrow, SQL, DuckDB, JSON, Avro and Parquet keep the type in both directions.
   Older builds cannot read files that use it.
@@ -107,6 +108,15 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   open several readers over one file while parsing its header and footer once.
 
 ### Changed
+- Files are smaller when columns have nulls: 2 % for the DoNext files with 100,000 rows
+  per stripe, 5 % with 2,000. The null flags take one bit per row before compression.
+  Equal pieces of a file are stored once, for example the null flags of columns that are
+  measured together, or a column that never changes in several stripes. Reading takes
+  about 20 % less CPU time with 100,000 rows per stripe, 5 to 11 % less with 2,000. Older
+  builds can read such files.
+- `bitpack_auto` and `bitpack_fixed` are faster. Their output is the same.
+- `helium stats` shows the bytes that several columns share. They count for each of
+  these columns, so the percentages can add up to more than 100.
 - Booleans imported from JSON, Avro and Parquet have the new type instead of `U8`, so
   they are exported as `true` and `false` instead of 1 and 0. Files written earlier keep
   their integer columns.

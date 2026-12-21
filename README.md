@@ -420,8 +420,8 @@ let schema = Schema::new(vec![
         "weight",
         LogicalType::Primitive { data_type: DataType::F64 },
         vec![
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],   // present (U8)
-            vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")],  // values
+            vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")],  // present (U8)
+            vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")],       // values
         ],
     ),
     // List of i32 — List<Primitive>: pipelines [offsets, values].
@@ -673,8 +673,8 @@ ColumnSpec::nullable(
     "reading",
     LogicalType::Primitive { data_type: DataType::F64 },
     vec![
-        // present bitmap (U8): leb128 → compress
-        vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")],
+        // present flags (U8): one bit per row → compress
+        vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")],
         // values (compacted to present rows)
         vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")],
     ],
@@ -1043,7 +1043,8 @@ decompression, mirroring how the schema header is integrity-checked).
 
 body_start = 12 + S
 
-[body_start..]  per-stripe runs of physical-column encoded bytes
+[body_start..]  per-stripe runs of physical-column encoded bytes; equal bytes are
+                stored once and have the same offset in the footer
 
 [..footer]      Bloom filters of the columns that asked for them, if any: one bit
                 array per stripe, those of one column next to each other

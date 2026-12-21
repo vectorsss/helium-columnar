@@ -54,6 +54,7 @@ pub fn run(
         stripe_count: reader.stripe_count(),
         region: reader.region_sizes(),
         bloom_filter_bytes: reader.bloom_filter_bytes(),
+        shared_bytes: reader.shared_bytes(),
     };
     let col_byte_sizes = reader.column_byte_sizes();
     let schema = reader.schema().clone();
@@ -126,6 +127,8 @@ struct FileMeta {
     region: (u64, u64, u64),
     /// Bloom filters, which [`HeliumReader::region_sizes`] counts as body.
     bloom_filter_bytes: u64,
+    /// See [`HeliumReader::shared_bytes`].
+    shared_bytes: u64,
 }
 
 impl FileMeta {
@@ -582,6 +585,7 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
             "schema_header_bytes": meta.header_bytes(),
             "body_bytes": meta.body_bytes(),
             "bloom_filter_bytes": meta.bloom_filter_bytes,
+            "shared_bytes": meta.shared_bytes,
             "footer_bytes": meta.footer_bytes(),
             "stripes": meta.stripe_count,
             "rows": meta.row_count,
@@ -618,6 +622,12 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
     println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
     if meta.bloom_filter_bytes > 0 {
         println!("  Bloom filters: {}", fmt_bytes(meta.bloom_filter_bytes));
+    }
+    if meta.shared_bytes > 0 {
+        println!(
+            "  Shared:        {} counted for several columns or stripes, stored once",
+            fmt_bytes(meta.shared_bytes)
+        );
     }
     println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
     println!("Stripes:  {}", meta.stripe_count);
@@ -746,6 +756,7 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
         "schema_header_bytes": meta.header_bytes(),
         "body_bytes": meta.body_bytes(),
         "bloom_filter_bytes": meta.bloom_filter_bytes,
+        "shared_bytes": meta.shared_bytes,
         "footer_bytes": meta.footer_bytes(),
         "stripes": meta.stripe_count,
         "rows": meta.row_count,

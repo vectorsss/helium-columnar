@@ -139,6 +139,10 @@ Each stripe carries its own dictionary. `HeliumReader::read_column` merges them 
 - `PruningStatistics::contained` must return null for "might contain". `true` means "contains nothing else" and makes DataFusion skip the stripe for `<>`.
 - `tests/datafusion_pruning_equivalence.rs` compares every predicate against a file without statistics. Extend it when a new type or predicate becomes prunable.
 
+### Equal leaves share their bytes
+
+`HeliumWriter` and `project_to` store equal encoded leaves once (`StoredLeaves` in `src/core/file.rs`), so several footer entries can have the same offset. Do not assume that leaves follow each other in the file, or that `column_byte_sizes` adds up to the body; `shared_bytes` is the difference.
+
 ### Equality filters
 
 A stripe's distinct values go in the footer when there are at most 256 (and 8 KB of text). Bloom filters are opt-in per column (`HeliumWriter::with_bloom_filters`, `convert --bloom`), stored between the body and the footer, and read by `stripe_column_filter` on demand. Do not put per-stripe data that grows with the row count in the footer: every reader parses all of it.

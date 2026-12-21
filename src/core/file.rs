@@ -53,7 +53,7 @@
 //! schema slot — 32-byte BLAKE3 hash + 4-byte CRC32C of the hash — which the
 //! reader resolves to a `Schema` via a caller-provided closure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -323,6 +323,7 @@ pub struct HeliumWriter<W: Write + Seek> {
     current_written: Vec<Option<LogicalLocation>>,
     current_row_count: Option<usize>,
     stripes: Vec<StripeIndex>,
+    stored: StoredLeaves,
     finished: bool,
     /// The 8-byte file header, echoed verbatim at the end of the file as a
     /// completeness sentinel. Mirrors the start header (`b"HELIUM"` + version +
@@ -353,8 +354,37 @@ struct ColumnEncoder<'a> {
 /// One physical column, ready to be written.
 struct EncodedLeaf {
     bytes: Vec<u8>,
+    hash: blake3::Hash,
     /// `offset` is set when the bytes are written.
     location: PhysicalLocation,
+}
+
+/// Where the encoded leaves of a file are, by the hash of their bytes.
+///
+/// Equal leaves are stored once and share the offset. This is common: columns that
+/// are measured together are null in the same rows, so their null flags are equal,
+/// and a column that never changes is the same in every stripe.
+#[derive(Default)]
+struct StoredLeaves(HashMap<blake3::Hash, u64>);
+
+impl StoredLeaves {
+    /// Write `bytes` unless the file has them already. Returns their offset from the
+    /// start of the body.
+    fn write<W: Write + Seek>(
+        &mut self,
+        dst: &mut W,
+        body_start: u64,
+        bytes: &[u8],
+        hash: blake3::Hash,
+    ) -> Result<u64> {
+        if let Some(&offset) = self.0.get(&hash) {
+            return Ok(offset);
+        }
+        let offset = dst.stream_position()? - body_start;
+        dst.write_all(bytes)?;
+        self.0.insert(hash, offset);
+        Ok(offset)
+    }
 }
 
 impl ColumnEncoder<'_> {
@@ -418,6 +448,7 @@ impl ColumnEncoder<'_> {
                     filter,
                     bloom: None,
                 },
+                hash: blake3::hash(&bytes),
                 bytes,
             });
         }
@@ -547,6 +578,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             current_written: vec![None; n],
             current_row_count: None,
             stripes: Vec::new(),
+            stored: StoredLeaves::default(),
             finished: false,
             end_magic,
             stats_enabled: true,
@@ -751,8 +783,9 @@ impl<W: Write + Seek> HeliumWriter<W> {
     fn append_column(&mut self, idx: usize, encoded: Vec<EncodedLeaf>) -> Result<()> {
         let mut physical = Vec::with_capacity(encoded.len());
         for mut leaf in encoded {
-            leaf.location.offset = self.inner.stream_position()? - self.body_start;
-            self.inner.write_all(&leaf.bytes)?;
+            leaf.location.offset =
+                self.stored
+                    .write(&mut self.inner, self.body_start, &leaf.bytes, leaf.hash)?;
             physical.push(leaf.location);
         }
         self.current_written[idx] = Some(LogicalLocation { physical });
@@ -1237,6 +1270,22 @@ impl<R: Read + Seek> HeliumReader<R> {
             .sum()
     }
 
+    /// Bytes saved because equal physical columns are stored once.
+    ///
+    /// [`column_byte_sizes`](HeliumReader::column_byte_sizes) counts such bytes for
+    /// every column that uses them, so its sum exceeds the stored bytes by this much.
+    pub fn shared_bytes(&self) -> u64 {
+        let mut seen = HashSet::new();
+        self.meta
+            .stripes
+            .iter()
+            .flat_map(|s| &s.columns)
+            .flat_map(|c| &c.physical)
+            .filter(|p| p.length > 0 && !seen.insert(p.offset))
+            .map(|p| p.length)
+            .sum()
+    }
+
     /// Iterator over all logical column names in schema order.
     pub fn column_names(&self) -> impl Iterator<Item = &str> {
         self.meta.schema.columns.iter().map(|c| c.name.as_str())
@@ -1247,7 +1296,8 @@ impl<R: Read + Seek> HeliumReader<R> {
     /// Returns a vector of `(column_name, total_encoded_bytes_across_stripes)`
     /// in schema column order. The byte count is the sum of all physical-leaf
     /// encoded sizes for that logical column, across every stripe. This is the
-    /// **on-disk** encoded size, not the in-memory decoded size.
+    /// **on-disk** encoded size, not the in-memory decoded size. Bytes that several
+    /// columns share (see [`shared_bytes`](HeliumReader::shared_bytes)) count for each.
     ///
     /// Useful for `helium stats` and any other tool that needs to understand
     /// the storage breakdown of a `.he` file without reading the column data.
@@ -1433,6 +1483,7 @@ impl<R: Read + Seek> HeliumReader<R> {
 
         // --- Copy leaf bytes verbatim, recomputing offsets, reusing metadata ---
         let mut buf: Vec<u8> = Vec::new();
+        let mut stored = StoredLeaves::default();
         let mut new_stripes = Vec::with_capacity(plan.len());
         for (row_count, src_cols) in &plan {
             let mut new_columns = Vec::with_capacity(src_cols.len());
@@ -1452,8 +1503,8 @@ impl<R: Read + Seek> HeliumReader<R> {
                             ),
                         });
                     }
-                    let new_offset = dst.stream_position()? - new_body_start;
-                    dst.write_all(&buf)?;
+                    let new_offset =
+                        stored.write(&mut dst, new_body_start, &buf, blake3::hash(&buf))?;
                     let filter = match &p.bloom {
                         Some(bloom) => Some(bloom.read(&mut self.inner, body_start)?),
                         None => p.filter.clone(),

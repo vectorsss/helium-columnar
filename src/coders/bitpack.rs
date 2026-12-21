@@ -289,21 +289,20 @@ fn packed_byte_len(count: usize, width: u32) -> usize {
     (count * width as usize).div_ceil(8)
 }
 
+/// Append the lowest `width` bits of every value. No value may need more bits.
 fn pack_into(xs: &[u64], width: u32, out: &mut Vec<u8>) {
-    if width == 0 || xs.is_empty() {
-        return;
-    }
-    let start = out.len();
-    out.resize(start + packed_byte_len(xs.len(), width), 0);
-    let mut bit_pos = 0usize;
+    let mut pending = 0u128;
+    let mut bits = 0; // in `pending`, below 64 between values
     for &v in xs {
-        for b in 0..width {
-            if (v >> b) & 1 != 0 {
-                out[start + bit_pos / 8] |= 1 << (bit_pos % 8);
-            }
-            bit_pos += 1;
+        pending |= u128::from(v) << bits;
+        bits += width;
+        if bits >= 64 {
+            out.extend_from_slice(&(pending as u64).to_le_bytes());
+            pending >>= 64;
+            bits -= 64;
         }
     }
+    out.extend_from_slice(&pending.to_le_bytes()[..bits.div_ceil(8) as usize]);
 }
 
 fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a [u8])> {
@@ -332,17 +331,23 @@ fn unpack(bytes: &[u8], count: usize, width: u32, coder_id: &'static str) -> Res
             reason: format!("expected {needed} packed bytes, got {}", bytes.len()),
         });
     }
+    let mask = u64::MAX >> (u64::BITS - width);
+    let mut words = bytes[..needed].chunks(8);
+    let mut pending = 0u128;
+    let mut bits = 0; // in `pending`
     let mut out = Vec::with_capacity(count);
-    let mut bit_pos = 0usize;
     for _ in 0..count {
-        let mut v: u64 = 0;
-        for b in 0..width {
-            let byte = bytes[bit_pos / 8];
-            let bit = (byte >> (bit_pos % 8)) & 1;
-            v |= (bit as u64) << b;
-            bit_pos += 1;
+        if bits < width {
+            let mut word = [0; 8];
+            if let Some(chunk) = words.next() {
+                word[..chunk.len()].copy_from_slice(chunk);
+            }
+            pending |= u128::from(u64::from_le_bytes(word)) << bits;
+            bits += u64::BITS;
         }
-        out.push(v);
+        out.push(pending as u64 & mask);
+        pending >>= width;
+        bits -= width;
     }
     Ok(out)
 }
