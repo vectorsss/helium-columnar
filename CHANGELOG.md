@@ -42,6 +42,8 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - Converting a sliced Arrow list, map or union column failed or picked up rows
   outside the slice. pyhelium `write_table(..., stripe_rows=N)` could not write
   list columns because of it.
+- pyhelium `write_table` failed with a `PanicException` for a slice of a table that has
+  a struct inside another struct.
 - pyhelium `write_table` failed with its default settings when the optimizer chose
   a dictionary for a column. `read_table` now returns such columns with the type
   they were written with.

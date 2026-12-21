@@ -483,3 +483,39 @@ def test_nulls_inside_lists(tmp_path, item, rows, optimize):
     result = pyhelium.read_table(path)
     assert result.to_pylist() == table.to_pylist()
     assert result.schema == table.schema
+
+
+def test_slices_of_nested_structs(tmp_path):
+    inner = pa.struct([("a", pa.int64()), ("s", pa.string())])
+    middle = pa.struct([("inner", inner), ("l", pa.list_(inner))])
+    rows = [
+        None if i % 7 == 3 else {
+            "inner": None if i % 5 == 1 else {"a": i, "s": f"row {i}"},
+            "l": [{"a": j, "s": None} for j in range(i % 3)],
+        }
+        for i in range(40)
+    ]
+    structs = pa.array(rows, middle)
+    offsets = pa.array(range(0, 31, 3), pa.int32())
+    table = pa.table({
+        "struct": structs,
+        "deep": pa.StructArray.from_arrays([structs], ["middle"]),
+        "map": pa.array([[("k", row)] for row in rows], pa.map_(pa.string(), middle)),
+    })
+    lists = pa.table({"l": pa.ListArray.from_arrays(offsets, structs.slice(9, 30))})
+    path = str(tmp_path / "slice.he")
+    for part in [table, table.slice(0, 5), table.slice(1, 2), table.slice(13, 27),
+                 table.slice(39), table.slice(40), lists, lists.slice(4, 3)]:
+        for stripe_rows in (None, 4):
+            pyhelium.write_table(path, part, stripe_rows=stripe_rows)
+            result = pyhelium.read_table(path)
+            assert result.to_pylist() == part.to_pylist()
+            assert result.schema == part.schema
+
+
+def test_nested_dictionary_without_values(tmp_path):
+    # The rows still have an index, which refers to nothing.
+    lists = pa.array([[None], []], pa.list_(pa.dictionary(pa.uint32(), pa.string())))
+    path = str(tmp_path / "empty_dictionary.he")
+    pyhelium.write_table(path, pa.table({"l": lists}))
+    assert pyhelium.read_table(path)["l"].to_pylist() == [[None], []]
