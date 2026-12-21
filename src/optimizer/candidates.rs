@@ -75,27 +75,15 @@ pub fn structural_candidates(
         }
 
         // -----------------------------------------------------------------------
-        // U8 present bitmap (Nullable).  Boolean values — RLE excels.
+        // U8 leaves that hold only 0 and 1: the null flags of Nullable and the values
+        // of Bool. pcodec is best for random and for long runs; bitpack finds patterns
+        // that repeat, such as the same cells missing in every scan.
         // -----------------------------------------------------------------------
-        "present" => {
+        "present" | "bool" => {
             vec![
+                LeafCandidate::new("flags:pcodec", vec![CoderSpec::new("pcodec")]),
                 LeafCandidate::new(
-                    "present:rle+bitpack_auto",
-                    vec![CoderSpec::new("rle"), CoderSpec::new("bitpack_auto"), tc()],
-                ),
-                LeafCandidate::new("present:leb128", vec![CoderSpec::new("leb128"), tc()]),
-            ]
-        }
-
-        // -----------------------------------------------------------------------
-        // U8 values of a Bool column. pcodec is best for nearly all data;
-        // bitpack finds patterns that repeat, such as true, false, true, false.
-        // -----------------------------------------------------------------------
-        "bool" => {
-            vec![
-                LeafCandidate::new("bool:pcodec", vec![CoderSpec::new("pcodec")]),
-                LeafCandidate::new(
-                    "bool:bitpack_auto",
+                    "flags:bitpack_auto",
                     vec![CoderSpec::new("bitpack_auto"), tc()],
                 ),
             ]

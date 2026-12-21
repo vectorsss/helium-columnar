@@ -2,7 +2,7 @@
 
 Numbers measured on the `helium-columnar` **v0.1.0** release. Methodology + reproduction commands below each table — paste them at your shell, get matching results within ±10% on similar hardware.
 
-> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices. Newer measurements against Vortex are in §1.7: Helium is smaller than its `compact` profile on all 11 files (median 16.5 %).
+> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices. Newer measurements against Vortex are in §1.7: Helium is smaller than its `compact` profile on all 11 files (median 18.1 %).
 
 ## Test environment
 
@@ -203,20 +203,20 @@ in MB:
 
 | file | parquet zstd-3 | vortex default | vortex compact | helium default | helium optimized | optimized vs compact |
 |---|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.703 | 1.633 | +8.3% |
-| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.873 | 2.807 | +5.3% |
-| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.876 | 2.823 | +4.8% |
-| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.034 | 0.991 | +37.2% |
-| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.353 | 1.335 | +16.5% |
-| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.112 | 1.062 | +22.8% |
-| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.955 | 3.496 | +15.5% |
-| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.809 | 1.446 | +25.8% |
-| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.713 | 0.678 | +35.2% |
-| static/cell_data | 0.716 | 0.776 | 0.156 | 0.120 | 0.106 | +31.7% |
-| static/latency_data | 2.350 | 2.136 | 1.050 | 0.989 | 0.961 | +8.5% |
+| H-Bahn/cell_data | 3.339 | 2.929 | 1.780 | 1.656 | 1.608 | +9.7% |
+| H-Bahn/datarate_data | 5.184 | 4.409 | 2.964 | 2.816 | 2.755 | +7.1% |
+| H-Bahn/iperf_data | 5.220 | 4.505 | 2.965 | 2.820 | 2.772 | +6.5% |
+| H-Bahn/latency_data | 1.795 | 2.119 | 1.580 | 1.028 | 0.987 | +37.5% |
+| H-Bahn/neighboring_data | 3.692 | 2.718 | 1.599 | 1.326 | 1.310 | +18.1% |
+| Mobile/cell_data | 3.419 | 2.686 | 1.377 | 1.098 | 1.055 | +23.4% |
+| Mobile/iperf_data | 6.404 | 6.145 | 4.136 | 3.845 | 3.386 | +18.1% |
+| Mobile/latency_data | 3.419 | 4.080 | 1.948 | 1.781 | 1.434 | +26.4% |
+| Mobile/neighboring_data | 1.935 | 3.253 | 1.047 | 0.707 | 0.675 | +35.5% |
+| static/cell_data | 0.716 | 0.776 | 0.156 | 0.119 | 0.105 | +32.4% |
+| static/latency_data | 2.350 | 2.136 | 1.050 | 0.987 | 0.959 | +8.6% |
 
-Median +16.5 %. With the first 1 M rows of each file the median is +16.9 % (range
-+4.8 % to +31.8 %).
+Median +18.1 %. With the first 1 M rows of each file the median is +19.0 % (range
++6.5 % to +32.2 %).
 
 Most of the lead comes from floating-point columns. Loggers print numbers as decimal
 text, often with six significant digits, and `decimal_float` stores those digits
@@ -230,11 +230,11 @@ with the list of neighbour cells from the same scan (413,546 in total):
 | format | MB | vs vortex compact | write CPU s | read CPU s | read wall s |
 |---|---:|---:|---:|---:|---:|
 | avro + zstd-3 | 23.79 | +162.1% |  |  |  |
-| parquet zstd-3 | 20.70 | +128.0% | 0.58 | 0.12 | 0.02 |
-| vortex default | 17.49 | +92.6% | 0.64 | 0.08 | 0.01 |
-| vortex compact | 9.08 | +0.0% | 0.87 | 0.13 | 0.02 |
-| helium default | 7.18 | -20.9% | 0.85 | 0.28 | 0.28 |
-| helium optimized | 6.94 | -23.5% | 0.99 | 0.22 | 0.22 |
+| parquet zstd-3 | 20.70 | +128.0% | 0.59 | 0.13 | 0.03 |
+| vortex default | 17.49 | +92.6% | 0.63 | 0.10 | 0.01 |
+| vortex compact | 9.08 | +0.0% | 0.86 | 0.14 | 0.02 |
+| helium default | 7.04 | -22.4% | 0.86 | 0.26 | 0.26 |
+| helium optimized | 6.86 | -24.4% | 0.99 | 0.19 | 0.19 |
 
 "Avro + zstd-3" is how such reports are commonly stored; Helium needs 71 % less
 space. Vortex reads with several threads, Helium with one, so compare the CPU
@@ -273,19 +273,19 @@ the file:
 
 | rows per file | avro + zstd-3 | parquet zstd-3 | vortex compact | helium | avro records + zstd-3 | vortex compact, no schema | helium, shared schema |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 | 6,261 | 19,199 | 25,407 | 10,428 | 5,752 | 24,343 | 9,697 |
-| 1,000 | 59,741 | 65,574 | 45,110 | 26,598 | 59,214 | 44,046 | 25,867 |
-| 10,000 | 524,095 | 475,782 | 208,371 | 159,826 | 523,550 | 207,307 | 159,095 |
-| 100,000 | 4,745,459 | 4,036,805 | 1,735,336 | 1,336,956 | 4,743,313 | 1,734,272 | 1,336,220 |
+| 100 | 6,261 | 19,199 | 25,407 | 9,577 | 5,752 | 24,343 | 8,825 |
+| 1,000 | 59,741 | 65,574 | 45,110 | 25,181 | 59,214 | 44,046 | 24,429 |
+| 10,000 | 524,094 | 475,782 | 208,371 | 156,239 | 523,550 | 207,307 | 155,487 |
+| 100,000 | 4,745,424 | 4,036,805 | 1,735,336 | 1,319,704 | 4,743,313 | 1,734,272 | 1,318,952 |
 
-- With 100,000 rows per file Helium is 23 % smaller than Vortex, with 1,000 rows
-  41 %, with 100 rows 59 %. The growing difference is per-file overhead.
+- With 100,000 rows per file Helium is 24 % smaller than Vortex, with 1,000 rows
+  44 %, with 100 rows 62 %. The growing difference is per-file overhead.
 - The encodings here were chosen on a sample of 100,000 rows. For small files, give
   `optimize-schema` a sample of about the size of one file: dictionaries that pay off
   in a large file cost space in a small one. With a sample of 100 rows, files of 100
   rows are 10 % smaller; with a sample of 1,000 rows, files of 1,000 rows are 3 %
   smaller.
-- Keeping the schema outside saves only about 735 bytes per file, because the
+- Keeping the schema outside saves only about 750 bytes per file, because the
   embedded schema is compressed. It is also not unique to Helium: Vortex can leave
   its schema out too (`exclude_dtype` in Rust). Its Python package cannot, so that
   column subtracts the size of the schema from the file.

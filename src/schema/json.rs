@@ -607,19 +607,19 @@ fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<se
             logical_column_row_to_json_value(&view.children[0], idx)
         }
         LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
-        // Semantic types — render as JSON strings using the shared CSV formatter.
+        // Semantic types — the same text as in CSV.
         LogicalColumn::Decimal128 { values } => values
             .get(row)
-            .map(|&v| Value::String(crate::schema::csv::format_decimal128(v, 0))),
+            .map(|&v| Value::String(crate::schema::text::format_decimal128(v, 0))),
         LogicalColumn::Date32 { values } => values
             .get(row)
-            .map(|&v| Value::String(crate::schema::csv::format_date32(v))),
+            .map(|&v| Value::String(crate::schema::text::format_date32(v))),
         LogicalColumn::Date64 { values } => values
             .get(row)
-            .map(|&v| Value::String(crate::schema::csv::format_date64(v))),
+            .map(|&v| Value::String(crate::schema::text::format_date64(v))),
         LogicalColumn::Datetime { values } => values
             .get(row)
-            .map(|&v| Value::String(crate::schema::csv::format_datetime(v))),
+            .map(|&v| Value::String(crate::schema::text::format_datetime(v))),
     }
 }
 

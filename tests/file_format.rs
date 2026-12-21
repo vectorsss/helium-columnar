@@ -1548,3 +1548,71 @@ fn nullable_prim_roundtrip_more_types() {
         vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]
     );
 }
+
+/// Columns that are null in the same rows have equal null flags, and a column that does
+/// not change is the same in every stripe. Such bytes are stored once.
+#[test]
+fn equal_physical_columns_are_stored_once() {
+    let registry = CoderRegistry::default();
+    let int = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let encodings = vec![
+        vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")],
+        vec![CoderSpec::new("pcodec")],
+    ];
+    let schema = Schema::new(
+        ["a", "b", "other"]
+            .map(|name| ColumnSpec::nullable(name, int.clone(), encodings.clone()))
+            .to_vec(),
+    );
+    // Stripes 0 and 1 have the same flags, and `a` has the same values in both.
+    let column = |name: &str, stripe: u64| {
+        let present: Vec<bool> = (0..1000u64)
+            .map(|row| (row * row + if name == "other" { stripe + 1 } else { 0 }) % 7 < 3)
+            .collect();
+        let factor = if name == "a" { 1 } else { stripe as i64 + 2 };
+        let values = (0..present.iter().filter(|&&p| p).count() as i64)
+            .map(|v| v * v % 1009 * factor)
+            .collect();
+        LogicalColumn::Nullable {
+            present,
+            value: Box::new(LogicalColumn::Primitive(ColumnData::I64(values))),
+        }
+    };
+    let mut w = HeliumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    for stripe in 0..2 {
+        for name in ["a", "b", "other"] {
+            w.write_column(name, column(name, stripe)).unwrap();
+        }
+        w.finish_stripe().unwrap();
+    }
+    let file = w.finish().unwrap().into_inner();
+
+    let check = |bytes: Vec<u8>, names: &[&str]| {
+        let mut r = HeliumReader::new(Cursor::new(bytes), &registry).unwrap();
+        for stripe in 0..2 {
+            for &name in names {
+                let read = r.read_column_at_stripe(name, stripe).unwrap();
+                assert_eq!(read, column(name, stripe as u64), "{name}, stripe {stripe}");
+            }
+        }
+        let used: u64 = r.column_byte_sizes().iter().map(|(_, bytes)| bytes).sum();
+        let (_, body, _) = r.region_sizes();
+        assert_eq!(used - r.shared_bytes(), body);
+        (r.shared_bytes(), r.column_byte_sizes()[0].1)
+    };
+    let (shared, a) = check(file.clone(), &["a", "b", "other"]);
+    // All of `a` in stripe 1, and the flags of `b` in both stripes.
+    assert!(shared > a / 2, "{shared} shared, {a} used by `a`");
+
+    // A slice shares them too, also when it leaves out the column that had them first.
+    let slice = |names: &[&str]| {
+        let mut r = HeliumReader::new(Cursor::new(file.clone()), &registry).unwrap();
+        r.project_to(names, Cursor::new(Vec::new()), &registry)
+            .unwrap()
+            .into_inner()
+    };
+    assert_eq!(check(slice(&["b", "a"]), &["b", "a"]).0, shared);
+    assert!(check(slice(&["b"]), &["b"]).0 > 0);
+}

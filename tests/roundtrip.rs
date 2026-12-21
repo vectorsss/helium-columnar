@@ -1,6 +1,7 @@
 use helium::{
-    AccessPattern, BitpackAuto, BitpackFixed, ColumnData, DataType, Delta, DeltaMin, DeltaOfDelta,
-    EliasFano, GorillaXor, HeliumError, Leb128, Lz4, Pcodec, Pipeline, Rle, StageCoder, Zstd,
+    AccessPattern, BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, Delta, DeltaMin,
+    DeltaOfDelta, EliasFano, GorillaXor, HeliumError, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline,
+    Rle, StageCoder, Zstd,
 };
 
 fn nb<T: 'static + helium::NonBlockCoder>(c: T) -> StageCoder {
@@ -407,6 +408,58 @@ fn bitpack_fixed_roundtrip_u32() {
 
     let decoded = pipeline.decode(encoded).unwrap();
     assert_eq!(decoded, ColumnData::U32(original));
+}
+
+/// The layout is part of the file format: bit `b` of value `i` is bit `i * width + b`,
+/// counted from the lowest bit of the first byte.
+#[test]
+fn bitpack_layout_is_frozen() {
+    for width in 1..=64u32 {
+        for len in [0u64, 1, 7, 8, 9, 63, 64, 65, 200] {
+            let max = u64::MAX >> (64 - width);
+            let values: Vec<u64> = (0..len)
+                .map(|i| match i {
+                    0 => max,
+                    _ => i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & max,
+                })
+                .collect();
+            let mut bits = vec![0u8; (len as usize * width as usize).div_ceil(8)];
+            for (i, value) in values.iter().enumerate() {
+                for b in (0..width as usize).filter(|b| value >> b & 1 == 1) {
+                    let bit = i * width as usize + b;
+                    bits[bit / 8] |= 1 << (bit % 8);
+                }
+            }
+            let count = len.to_le_bytes().to_vec();
+            let fixed = BitpackFixed::new(DataType::U64, width).unwrap();
+            let encoded = fixed.encode(&ColumnData::U64(values.clone())).unwrap();
+            let expected = [count.clone(), bits.clone()].concat();
+            assert_eq!(
+                encoded,
+                ColumnData::Bytes(expected),
+                "{width} bits, {len} values"
+            );
+            assert_eq!(
+                fixed.decode(&encoded).unwrap(),
+                ColumnData::U64(values.clone())
+            );
+
+            if len > 0 {
+                let auto = BitpackAuto::new(DataType::U64).unwrap();
+                let encoded = auto.encode_block(&ColumnData::U64(values.clone())).unwrap();
+                let expected = [count, vec![width as u8], bits].concat();
+                assert_eq!(
+                    encoded,
+                    ColumnData::Bytes(expected),
+                    "{width} bits, {len} values"
+                );
+                assert_eq!(
+                    auto.decode_block(&encoded).unwrap(),
+                    ColumnData::U64(values)
+                );
+            }
+        }
+    }
 }
 
 #[test]

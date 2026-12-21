@@ -8,7 +8,8 @@
 //!
 //! | Physical column type | Default pipeline |
 //! |---|---|
-//! | `U8` — present bitmaps, union tags | `leb128 → zstd` |
+//! | `U8` — null flags of `Nullable` | `bitpack_auto → zstd` |
+//! | `U8` — other values, union tags | `leb128 → zstd` |
 //! | `Bool` | `pcodec` |
 //! | `I8`–`I64`, `U16`–`U64` — integer **data** | `pcodec` |
 //! | `F32`, `F64` — floating-point **data** | `decimal_float` |
@@ -50,7 +51,7 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
             enc
         }
         LogicalType::Nullable { inner } => {
-            let mut enc = vec![u8_coders()]; // present: U8
+            let mut enc = vec![present_coders()]; // present: U8
             enc.extend(default_encodings(inner));
             enc
         }
@@ -110,17 +111,23 @@ pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
 /// (see [`offset_coders`]).
 pub(crate) fn prim_coders(dt: DataType) -> Vec<CoderSpec> {
     match dt {
-        // present bitmaps / union tags surface as U8; keep the light pipeline.
+        // Keep the light pipeline for small integers.
         DataType::U8 => u8_coders(),
         DataType::F32 | DataType::F64 => vec![CoderSpec::new("decimal_float")],
         _ => vec![CoderSpec::new("pcodec")],
     }
 }
 
-/// Pipeline for `U8` columns (present bitmaps, union tags).
+/// Pipeline for the null flags of a `Nullable` column: one bit per row, and zstd
+/// finds the patterns that repeat.
+pub(crate) fn present_coders() -> Vec<CoderSpec> {
+    vec![CoderSpec::new("bitpack_auto"), CoderSpec::new("zstd")]
+}
+
+/// Pipeline for `U8` columns and union tags.
 ///
-/// Skips `delta` — 0/1 values and small tag indices don't benefit from
-/// differencing (delta of alternating 0/1 produces large unsigned wraps).
+/// Skips `delta` — small tag indices don't benefit from differencing (a step down
+/// produces a large unsigned wrap).
 pub(crate) fn u8_coders() -> Vec<CoderSpec> {
     vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")]
 }
