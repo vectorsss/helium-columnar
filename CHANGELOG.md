@@ -7,6 +7,14 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-22
+
+The first release on crates.io.
+
+**Files written with 0.2.0 cannot be read, and 0.2.0 cannot read new files**: the header
+of `.he` files changed. Write them again from the source. What is said below about
+existing files and older builds is for files and builds made between the two releases.
+
 ### Fixed
 - Importing Avro files with `uuid` columns failed, and decimals with more than 38 digits
   were cut to 38.
@@ -266,5 +274,6 @@ Initial public release.
 - Library + binary deny `unwrap`/`expect`/`panic`; `cargo fmt` / `clippy`
   clean.
 
+[0.3.0]: https://github.com/vectorsss/helium-columnar/releases/tag/v0.3.0
 [0.2.0]: https://github.com/vectorsss/helium-columnar/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vectorsss/helium-columnar/releases/tag/v0.1.0

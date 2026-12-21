@@ -1,6 +1,6 @@
 # Roadmap
 
-Forward-looking plans for Helium beyond the **v0.2.0** release. None of these
+Forward-looking plans for Helium beyond the **v0.3.0** release. None of these
 block the current use cases (analytical queries over fits-in-memory or
 streaming-converted columnar data); they are where the largest headroom is.
 This document is self-contained.
@@ -137,7 +137,7 @@ Remaining:
 
 ## Type system
 
-- `f16`, `Decimal256`, `Time`, `Duration` and `Uuid` are supported since the release after v0.2.0.
+- `f16`, `Decimal256`, `Time`, `Duration` and `Uuid` are supported since v0.3.0.
 - **`bf16`.** Only model weights use it, and Arrow, Parquet, NumPy and DuckDB have
   no type for it. Store its 16 bits as `u16` until there is a need.
 - Decimal128 / Date / Datetime semantic types already ship in v0.1.0.
