@@ -96,6 +96,8 @@ impl Fmt {
 pub struct ConvertOptions<'a> {
     pub input: &'a Path,
     pub schema_path: Option<&'a Path>,
+    /// Measure encodings on a sample instead of using the defaults (import only).
+    pub optimize: bool,
     pub output: &'a Path,
     pub from_flag: Option<&'a str>,
     pub to_flag: Option<&'a str>,
@@ -130,6 +132,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
     let ConvertOptions {
         input,
         schema_path,
+        optimize,
         output,
         from_flag,
         to_flag,
@@ -176,6 +179,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
                      (schema is embedded in the .he file)"
                 );
             }
+            if optimize {
+                eprintln!("warning: --optimize has no effect when exporting from .he");
+            }
             if stripe_rows.is_some() {
                 eprintln!("warning: --stripe-rows has no effect when exporting from .he");
             }
@@ -200,6 +206,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     let ConvertOptions {
         input,
         schema_path,
+        optimize,
         output,
         catalog_dir,
         stripe_rows,
@@ -228,6 +235,9 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     // Resolve schema.
     let schema = if let Some(sp) = schema_path {
         load_schema_file(sp)?
+    } else if optimize {
+        let rows = optimize_sample_rows(stripe_rows);
+        super::optimize_schema::optimize(input, loader_fmt, &load_opts, rows, None)?
     } else {
         super::loader::infer_schema_for_fmt(input, loader_fmt, &load_opts)?
     };
@@ -299,6 +309,17 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     })?;
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+/// Rows on which `--optimize` measures encodings: about one stripe, because a
+/// dictionary that pays off in a large stripe can cost space in a small one.
+/// Fewer than 10,000 rows say too little about the data.
+fn optimize_sample_rows(stripe_rows: Option<usize>) -> usize {
+    let most = super::optimize_schema::SAMPLE_ROWS;
+    match stripe_rows {
+        None | Some(0) => most,
+        Some(rows) => rows.clamp(10_000, most),
+    }
 }
 
 /// Let `write` create the output under a temporary name next to `output`, and

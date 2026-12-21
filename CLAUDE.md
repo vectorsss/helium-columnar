@@ -69,6 +69,7 @@ cargo run --release --features cli -- verify file.he --catalog ./catalog        
 cargo run --release --features cli -- slice events.he -o subset.he --columns ts,user_id,label # column projection → new .he
 cargo run --release --features cli -- catalog list ./catalog                                  # list registered schema hashes
 cargo run --release --features cli -- catalog verify ./catalog                                # consistency check
+cargo run --release --features cli -- convert events.avro -o events.he --optimize             # measure encodings on the first rows
 cargo run --release --features cli -- optimize-schema events.csv --out events.schema.json
 cargo run --release --features cli -- stats events.he                                         # per-column bytes + min/max
 cargo run --release --features cli -- stats events.he --no-values                             # bytes only, faster

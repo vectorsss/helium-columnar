@@ -265,3 +265,89 @@ fn dictionaries_survive_every_format() {
         );
     }
 }
+
+/// `convert --optimize` is `optimize-schema` and `convert --schema` in one step.
+#[test]
+fn convert_optimize_equals_the_two_steps() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        helium().args(args).assert().success();
+    };
+    let mut csv = String::from("id;cell;value\n");
+    for i in 0u64..30_000 {
+        let pick = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        csv.push_str(&format!(
+            "{i};cell_{};{:?}\n",
+            pick % 7,
+            (pick % 499) as f64 / 13.0
+        ));
+    }
+    std::fs::write(path("in.csv"), &csv).unwrap();
+
+    // The sample is one stripe, but at least 10,000 rows.
+    for (stripe_rows, sample_rows) in [("0", "200000"), ("15000", "15000"), ("1000", "10000")] {
+        run(&[
+            "optimize-schema",
+            &path("in.csv"),
+            "--delimiter",
+            ";",
+            "--sample-rows",
+            sample_rows,
+            "--out",
+            &path("schema.json"),
+        ]);
+        let convert = |output: &str, extra: &[&str]| {
+            let (input, output) = (path("in.csv"), path(output));
+            let mut args = vec!["convert", &input, "-o", &output, "--delimiter", ";"];
+            args.extend(["--stripe-rows", stripe_rows]);
+            args.extend(extra);
+            run(&args);
+            std::fs::read(&output).unwrap()
+        };
+        let two_steps = convert("two.he", &["--schema", &path("schema.json")]);
+        let one_step = convert("one.he", &["--optimize"]);
+        let default = convert("default.he", &[]);
+        assert_eq!(one_step, two_steps, "stripe rows {stripe_rows}");
+        assert!(one_step.len() < default.len(), "stripe rows {stripe_rows}");
+    }
+
+    run(&[
+        "convert",
+        &path("one.he"),
+        "-o",
+        &path("back.csv"),
+        "--delimiter",
+        ";",
+    ]);
+    let back = std::fs::read_to_string(path("back.csv")).unwrap();
+    assert_eq!(back.replace(".0\n", "\n"), csv.replace(".0\n", "\n"));
+}
+
+#[test]
+fn convert_optimize_edge_cases() {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    std::fs::write(path("empty.csv"), "a,b\n").unwrap();
+    let (empty, out) = (path("empty.csv"), path("empty.he"));
+    let convert = |extra: &[&str]| {
+        let mut command = helium();
+        command.args(["convert", &empty, "-o", &out, "--optimize"]);
+        command.args(extra).assert()
+    };
+    convert(&[]).success();
+    convert(&["--schema", "x.json"])
+        .failure()
+        .stderr(predicates::str::contains("cannot be used with"));
+    // A schema file has no rows to measure.
+    std::fs::write(
+        path("a.avsc"),
+        r#"{"type":"record","name":"r","fields":[]}"#,
+    )
+    .unwrap();
+    helium()
+        .args(["convert", &path("a.avsc"), "-o", &out, "--optimize"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no row data"));
+}
