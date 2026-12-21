@@ -261,18 +261,15 @@ fn murmur64(data: &[u8]) -> u64 {
     const M: u64 = 0xc6a4_a793_5bd1_e995;
     const R: u32 = 47;
     let mut h: u64 = 0xe17a_1465u64 ^ (data.len() as u64).wrapping_mul(M);
-    let mut chunks = data.chunks_exact(8);
-    for chunk in chunks.by_ref() {
-        // chunks_exact(8) guarantees exactly 8 bytes; try_into cannot fail here.
-        let Ok(arr) = chunk.try_into() else { break };
-        let mut k = u64::from_le_bytes(arr);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let mut k = u64::from_le_bytes(chunk);
         k = k.wrapping_mul(M);
         k ^= k >> R;
         k = k.wrapping_mul(M);
         h ^= k;
         h = h.wrapping_mul(M);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
