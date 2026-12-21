@@ -34,6 +34,10 @@ cargo install --path . --features cli,datafusion
 #    can skip irrelevant stripes at query time.
 helium convert events.csv -o events.he --stripe-rows 10000
 
+#    The schema comes from the file. --optimize measures the encodings on the
+#    first rows for a smaller result; the default encodings are faster to write.
+helium convert events.csv -o events.he --stripe-rows 10000 --optimize
+
 # 2b. Slice out just the columns you need into a new file (zero-copy).
 helium slice events.he -o subset.he --columns ts,user_id,event_type
 

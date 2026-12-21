@@ -104,6 +104,8 @@ existing files and older builds is for files and builds made between the two rel
   empty file.
 
 ### Added
+- `helium convert --optimize` chooses the encodings by measuring them on the first rows,
+  in one step instead of `optimize-schema` and `--schema`.
 - Types for 16-bit floats (`f16`), decimals of up to 76 digits (`Decimal256`), times of
   day (`Time`), `Duration` and `Uuid`. They are kept by Arrow, pyhelium, SQL and Parquet.
   Parquet has no durations, so they are exported to it as integers. DuckDB has no 16-bit

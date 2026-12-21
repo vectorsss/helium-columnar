@@ -82,6 +82,7 @@ enum Commands {
     ///   helium convert data.he  -o out.avro
     ///   helium convert data.txt -o data.he --from csv --to he
     ///   helium convert euro.csv -o euro.he --delimiter ';'
+    ///   helium convert data.csv -o data.he --optimize
     ///   helium convert data.csv -o data.he --catalog /path/to/catalog
     #[command(arg_required_else_help = true)]
     Convert {
@@ -90,6 +91,13 @@ enum Commands {
         /// JSON schema file to use for encoding (inferred if omitted; only applies when converting TO .he)
         #[arg(long, value_name = "SCHEMA.json")]
         schema: Option<PathBuf>,
+        /// Choose the encodings by measuring them on the first rows of the input,
+        /// for smaller files. Same as `optimize-schema` followed by `--schema`,
+        /// but measures on one stripe (10,000 to 200,000 rows). To convert many
+        /// files of the same kind, run `optimize-schema` once instead.
+        /// Has no effect when exporting from .he.
+        #[arg(long, conflicts_with = "schema")]
+        optimize: bool,
         /// Output file path
         #[arg(short = 'o', long, value_name = "OUTPUT")]
         output: PathBuf,
@@ -159,7 +167,7 @@ enum Commands {
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
         /// Rows to sample when measuring encodings. 0 = whole file.
-        #[arg(long, value_name = "N", default_value_t = 200_000)]
+        #[arg(long, value_name = "N", default_value_t = cli::optimize_schema::SAMPLE_ROWS)]
         sample_rows: usize,
         /// Global zstd compression level for the emitted schema (1–22).
         /// Omitted = the zstd default (3). Applies to every zstd stage; the
@@ -304,6 +312,7 @@ fn main() {
         Commands::Convert {
             input,
             schema,
+            optimize,
             output,
             from,
             to,
@@ -316,6 +325,7 @@ fn main() {
             cli::convert::run(cli::convert::ConvertOptions {
                 input: &input,
                 schema_path: schema.as_deref(),
+                optimize,
                 output: &output,
                 from_flag: from.as_deref(),
                 to_flag: to.as_deref(),
