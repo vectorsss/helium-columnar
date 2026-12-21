@@ -64,7 +64,7 @@ echo "output:       ${OUT}"
 # --- Install the packaging tool if missing ----------------------------------
 if ! command -v cargo-duckdb-ext &>/dev/null; then
     echo "--- Installing cargo-duckdb-ext-tools..."
-    cargo install cargo-duckdb-ext-tools
+    cargo install cargo-duckdb-ext-tools --version 0.5.0 --locked
 fi
 
 # --- Append DuckDB metadata to the shared library ---------------------------
