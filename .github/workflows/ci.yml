@@ -67,21 +67,36 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.cargo/bin/cargo-duckdb-ext
+            target
             duckdb/target
             python/target
-          key: ${{ runner.os }}-bindings-${{ hashFiles('duckdb/Cargo.toml', 'python/Cargo.toml', 'Cargo.toml') }}
+          key: ${{ runner.os }}-bindings-${{ hashFiles('duckdb/Cargo.toml', 'python/Cargo.toml', 'Cargo.toml', 'duckdb/smoke.sh') }}
           restore-keys: |
             ${{ runner.os }}-bindings-
 
       # The duckdb extension is a separate crate (path-dep on helium-columnar).
-      # A compile gate catches the kind of breakage that the crate rename and
-      # the Dict* removal caused; the full load-into-DuckDB smoke is run locally
-      # via duckdb/smoke.sh. duckdb-rs needs libclang for its bindgen build.
+      # duckdb-rs needs libclang for its bindgen build.
       - name: Install libclang (duckdb-rs bindgen)
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Build duckdb extension
-        run: cargo build --locked --manifest-path duckdb/Cargo.toml
+        run: cargo build --release --locked --manifest-path duckdb/Cargo.toml
+
+      - name: Install DuckDB 2.0.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o duckdb.tar.gz \
+            https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  duckdb.tar.gz" | sha256sum -c -
+          mkdir duckdb-cli
+          tar -xzf duckdb.tar.gz -C duckdb-cli
+          echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"
+
+      # Compiling does not show wrong query results, so load the extension and
+      # compare what it reads.
+      - name: Query .he files in DuckDB
+        run: bash duckdb/smoke.sh
 
       - uses: actions/setup-python@v5
         with:

@@ -53,7 +53,7 @@ echo "--- Building helium CLI and extension (may take a minute on first run)..."
 if [ ! -f "${EXT}" ] || [ "${DYLIB}" -nt "${EXT}" ]; then
     if ! command -v cargo-duckdb-ext &>/dev/null; then
         echo "--- Installing cargo-duckdb-ext-tools..."
-        cargo install cargo-duckdb-ext-tools
+        cargo install cargo-duckdb-ext-tools --version 0.5.0 --locked
     fi
 
     case "${OS}/${ARCH}" in

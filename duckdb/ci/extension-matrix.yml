@@ -1,8 +1,8 @@
 # DuckDB extension build + load matrix (snippet).
 #
-# This is a ready-to-merge GitHub Actions job. Copy the `duckdb-extension:`
-# entry below into the `jobs:` map of the root `.github/workflows/ci.yml` to
-# upgrade today's compile-only gate into a real per-platform build + LOAD smoke.
+# The root `.github/workflows/ci.yml` runs duckdb/smoke.sh on linux_amd64 only.
+# Copy the `duckdb-extension:` entry below into its `jobs:` map to test and
+# package the extension on every platform.
 # It lives here (not in the root workflow) so the binding work stays inside
 # `duckdb/`.
 #
