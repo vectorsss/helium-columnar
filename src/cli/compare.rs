@@ -19,7 +19,10 @@ pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()>
 
     // Load data (infer schema from file automatically).
     let fmt = super::loader::detect_format(input)?;
-    let opts = super::loader::LoadOptions { delimiter };
+    let opts = super::loader::LoadOptions {
+        delimiter,
+        ber: None,
+    };
     let data = super::loader::load_data_for_fmt(input, fmt, None, &opts)
         .with_context(|| format!("loading data from '{}'", input.display()))?;
 

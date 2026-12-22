@@ -191,9 +191,16 @@ are expressed through `Nullable`, `List`, and `Dictionary` rather than dedicated
 flat variants. The Avro / CSV / JSON / Parquet adapters (under `src/schema/`)
 emit these recursive forms.
 
-ASN.1 modules can become schemas too, for example those of the charging records in
-3GPP TS 32.298: `helium infer-schema GPRSChargingDataTypes.asn --type SGWRecord
---import modules/`. The records themselves (BER) cannot be read yet.
+Records in BER or DER, two encodings of ASN.1, can be converted with the ASN.1 modules
+that describe them, for example the charging records in 3GPP TS 32.298:
+
+```bash
+helium convert cdr.ber -o cdr.he --asn1 GPRSChargingDataTypes.asn --asn1 modules/
+```
+
+The file must hold the records one after the other, without headers between them. A file
+with several kinds of records becomes one `Union` column. Times and phone numbers that
+the modules define as `OCTET STRING` stay bytes. PER is not supported.
 
 See [Logical types catalog](#logical-types-catalog) for each type's physical
 decomposition and the matching `LogicalColumn` constructor.

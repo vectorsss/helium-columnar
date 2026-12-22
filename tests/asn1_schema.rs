@@ -105,7 +105,7 @@ fn a_record_becomes_a_schema() {
          volumes:[{up:i64? dynamic:bool?}]? duration:i64 cause:i64 signalling:bool"
     );
     assert_eq!(schema, modules.schema("Records.DataRecord").unwrap());
-    assert_eq!(modules.record_types(), ["DataRecord", "VoiceRecord"]);
+    assert_eq!(modules.file_types(), ["File"]);
     // The schema survives JSON, as in a file.
     let json = serde_json::to_string(&schema).unwrap();
     assert_eq!(serde_json::from_str::<Schema>(&json).unwrap(), schema);
@@ -133,12 +133,14 @@ fn missing_and_repeated_modules() {
 }
 
 #[test]
-fn only_a_sequence_or_set_is_a_schema() {
+fn types_that_can_be_a_schema() {
     let modules = modules(&[RECORDS, TYPES, COMMON]);
     let error = |name| modules.schema(name).unwrap_err().to_string();
-    assert!(error("File").contains("DataRecord, VoiceRecord"));
-    assert!(error("Cause").contains("only a SEQUENCE or SET"));
+    assert!(error("Cause").contains("only a SEQUENCE, SET or CHOICE"));
     assert!(error("Nothing").contains("no module defines"));
+    // A CHOICE is one column.
+    let m = module("T ::= CHOICE { a NULL, b [0] INTEGER }");
+    assert_eq!(show_schema(&m.schema("M.T").unwrap()), "T:<a:bool b:i64>");
     // Through a reference.
     let m = module("T ::= U U ::= SEQUENCE { a NULL }");
     assert_eq!(show_schema(&m.schema("T").unwrap()), "a:bool");
@@ -333,7 +335,8 @@ fn damaged_modules_do_not_panic() {
             let _ = modules.add(TYPES);
             let _ = modules.add(&text);
             let _ = modules.schema("DataRecord");
-            let _ = modules.record_types();
+            let _ = modules.file_types();
+            let _ = modules.ber_decoder("DataRecord");
         }
     }
 }
@@ -365,10 +368,14 @@ mod cli {
         ] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
-        let command = ["infer-schema", "records.asn"];
-        helium(&dir, &command)
+        // The only type that no other one uses.
+        helium(&dir, &["infer-schema", "records.asn", "--import", "more"])
+            .success()
+            .stdout(contains("VoiceRecord").not().and(contains("voice")))
+            .stderr(contains("converting the type File"));
+        helium(&dir, &["infer-schema", "more/common.ASN"])
             .failure()
-            .stderr(contains("--type").and(contains("DataRecord, VoiceRecord")));
+            .stderr(contains("--type"));
         helium(
             &dir,
             &["infer-schema", "records.asn", "--type", "DataRecord"],

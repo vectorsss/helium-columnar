@@ -9,6 +9,7 @@
 //! | `.parquet` | `helium::schema::parquet` | Recursive nested types |
 //! | `.avsc` | `helium::schema::avro` | Schema-only; no binary data |
 //! | `.avro` | `helium::schema::avro` | Full nested data via Avro OCF reader |
+//! | `.ber` / `.der` | From the ASN.1 modules in [`LoadOptions::ber`] | Recursive nested types |
 //!
 //! # Data loading contract
 //!
@@ -32,6 +33,7 @@
 //! - **NDJSON** — line-at-a-time; true streaming.
 //! - **Avro** — `apache_avro::Reader` iterates one record at a time (one OCF
 //!   block buffered internally); true streaming.
+//! - **BER** — one record at a time; true streaming.
 //! - **JSON-array** (`[{…}, …]` top-level array) — falls back to in-memory
 //!   load + `LogicalColumn::slice` chunking; the parse model requires the full
 //!   document in memory.  This fallback is documented in the function's doc
@@ -42,6 +44,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use helium::optimizer::reshape_to_schema_type;
+use helium::schema::asn1::BerDecoder;
 use helium::{ColumnData, DataType, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16};
 
 /// A loaded dataset: column name, logical type, and data.
@@ -52,18 +55,30 @@ pub type LoadedData = Vec<(String, LogicalType, LogicalColumn)>;
 // ---------------------------------------------------------------------------
 
 /// Options that affect data loading.
-///
-/// Currently only carries a CSV field delimiter; other options may be added
-/// without breaking existing call sites that use [`LoadOptions::default`].
 #[derive(Debug, Clone, Copy)]
-pub struct LoadOptions {
+pub struct LoadOptions<'a> {
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
+    /// Reads BER inputs, which do not say what they contain.
+    pub ber: Option<&'a BerDecoder>,
 }
 
-impl Default for LoadOptions {
+impl LoadOptions<'_> {
+    fn ber(&self) -> anyhow::Result<&BerDecoder> {
+        self.ber.context(BER_NEEDS_MODULES)
+    }
+}
+
+/// For inputs that cannot be read without ASN.1 modules.
+pub const BER_NEEDS_MODULES: &str = "BER and DER files do not describe their contents; \
+     use 'helium convert' with --asn1 to give the ASN.1 modules";
+
+impl Default for LoadOptions<'_> {
     fn default() -> Self {
-        Self { delimiter: b',' }
+        Self {
+            delimiter: b',',
+            ber: None,
+        }
     }
 }
 
@@ -81,6 +96,8 @@ pub enum Format {
     AvroSchema,
     /// Avro Object Container Format (`.avro`).  Full data loading supported.
     Avro,
+    /// Records in BER or DER (`.ber`, `.der`). Needs [`LoadOptions::ber`].
+    Ber,
 }
 
 /// Detect the [`Format`] from a file extension.
@@ -96,6 +113,7 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
         "parquet" => Ok(Format::Parquet),
         "avsc" => Ok(Format::AvroSchema),
         "avro" => Ok(Format::Avro),
+        "ber" | "der" => bail!(BER_NEEDS_MODULES),
         other => bail!(
             "unsupported file extension '.{other}'; expected .csv / .json / .parquet / .avsc / .avro"
         ),
@@ -113,7 +131,7 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
 pub fn infer_schema_for_fmt(
     path: &Path,
     fmt: Format,
-    opts: &LoadOptions,
+    opts: &LoadOptions<'_>,
 ) -> anyhow::Result<Schema> {
     match fmt {
         Format::Csv => {
@@ -140,6 +158,7 @@ pub fn infer_schema_for_fmt(
                 .with_context(|| format!("reading Avro schema from '{}'", path.display()))?;
             Ok(schema)
         }
+        Format::Ber => Ok(opts.ber()?.schema().clone()),
     }
 }
 
@@ -160,7 +179,7 @@ pub fn load_data_for_fmt(
     path: &Path,
     fmt: Format,
     schema: Option<&Schema>,
-    opts: &LoadOptions,
+    opts: &LoadOptions<'_>,
 ) -> anyhow::Result<LoadedData> {
     if matches!(fmt, Format::AvroSchema) {
         bail!(
@@ -199,7 +218,7 @@ pub fn load_data_sample(
     path: &Path,
     fmt: Format,
     sample_rows: usize,
-    opts: &LoadOptions,
+    opts: &LoadOptions<'_>,
 ) -> anyhow::Result<LoadedData> {
     if matches!(fmt, Format::AvroSchema) {
         bail!("Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input");
@@ -248,7 +267,7 @@ pub fn load_data_chunked(
     fmt: Format,
     schema: &Schema,
     chunk_rows: usize,
-    opts: &LoadOptions,
+    opts: &LoadOptions<'_>,
     on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     match fmt {
@@ -256,6 +275,7 @@ pub fn load_data_chunked(
         Format::Parquet => load_parquet_data_chunked(input, schema, chunk_rows, on_chunk),
         Format::Json => load_json_data_chunked(input, schema, chunk_rows, on_chunk),
         Format::Avro => load_avro_data_chunked(input, schema, chunk_rows, on_chunk),
+        Format::Ber => load_ber_data_chunked(input, schema, chunk_rows, opts.ber()?, on_chunk),
         Format::AvroSchema => anyhow::bail!(
             "Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input"
         ),
@@ -733,6 +753,45 @@ fn load_avro_data_chunked(
         "Avro loading requires the 'schema-avro' feature (file: '{}')",
         path.display()
     )
+}
+
+// ---------------------------------------------------------------------------
+// BER chunked loader
+// ---------------------------------------------------------------------------
+
+fn load_ber_data_chunked(
+    path: &Path,
+    schema: &Schema,
+    chunk_rows: usize,
+    decoder: &BerDecoder,
+    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening BER file '{}'", path.display()))?;
+    let mut reader = decoder.reader(file);
+    while let Some(columns) = reader.next_chunk(chunk_rows)? {
+        let mut columns: HashMap<&str, LogicalColumn> = decoder
+            .schema()
+            .columns
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .zip(columns)
+            .collect();
+        let mut data = Vec::with_capacity(schema.columns.len());
+        for spec in &schema.columns {
+            let column = columns
+                .remove(spec.name.as_str())
+                .with_context(|| format!("the ASN.1 type has no component '{}'", spec.name))?;
+            // An optimized schema may store the column as a dictionary.
+            let column = reshape_to_schema_type(column, &spec.logical_type)?;
+            data.push((spec.name.clone(), spec.logical_type.clone(), column));
+        }
+        on_chunk(data)?;
+    }
+    for (place, count) in reader.skipped() {
+        eprintln!("warning: skipped a tag that the type does not define: {place} ({count} times)");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

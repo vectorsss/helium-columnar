@@ -1,0 +1,500 @@
+//! Records in BER and DER → Helium columns.
+#![cfg(feature = "schema-asn1")]
+
+use helium::schema::asn1::{Asn1Modules, BerDecoder};
+use helium::{ColumnData, LogicalColumn, Result};
+
+fn modules(tags: &str, body: &str) -> Asn1Modules {
+    let mut modules = Asn1Modules::new();
+    modules
+        .add(&format!("M DEFINITIONS {tags} ::= BEGIN\n{body}\nEND"))
+        .unwrap();
+    modules
+}
+
+fn decoder(tags: &str, body: &str) -> BerDecoder {
+    modules(tags, body).ber_decoder("T").unwrap()
+}
+
+/// Bytes from hex digits. `80(ABCD)` puts the length of the content before it.
+fn hex(text: &str) -> Vec<u8> {
+    let mut open = vec![Vec::new()];
+    let mut high = None;
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        match c {
+            '(' => open.push(Vec::new()),
+            ')' => {
+                let content = open.pop().unwrap();
+                let outer = open.last_mut().unwrap();
+                outer.push(u8::try_from(content.len()).unwrap());
+                outer.extend(content);
+            }
+            digit => {
+                let digit = u8::try_from(digit.to_digit(16).unwrap()).unwrap();
+                match high.take() {
+                    None => high = Some(digit),
+                    Some(high) => open.last_mut().unwrap().push(high << 4 | digit),
+                }
+            }
+        }
+    }
+    assert!(open.len() == 1 && high.is_none(), "{text}");
+    open.remove(0)
+}
+
+/// One row in a short form: `-` is null, `x` starts bytes, `[]` a list, `{}` a struct.
+fn show(column: &LogicalColumn, row: usize) -> String {
+    let before = |flags: &[bool]| flags[..row].iter().filter(|p| **p).count();
+    match column {
+        LogicalColumn::Bool(v) => v[row].to_string(),
+        LogicalColumn::Primitive(ColumnData::I64(v)) => v[row].to_string(),
+        LogicalColumn::Primitive(ColumnData::U64(v)) => v[row].to_string(),
+        LogicalColumn::Primitive(ColumnData::F64(v)) => format!("{:?}", v[row]),
+        LogicalColumn::Utf8(v) => format!("{:?}", v[row]),
+        LogicalColumn::Binary(v) => {
+            let digits: String = v[row].iter().map(|b| format!("{b:02x}")).collect();
+            format!("x{digits}")
+        }
+        LogicalColumn::Nullable { present, value } if present[row] => show(value, before(present)),
+        LogicalColumn::Nullable { .. } => "-".into(),
+        LogicalColumn::List { offsets, values } => {
+            let range = offsets[row] as usize..offsets[row + 1] as usize;
+            let items: Vec<String> = range.map(|i| show(values, i)).collect();
+            format!("[{}]", items.join(" "))
+        }
+        LogicalColumn::Struct { fields } => {
+            let fields: Vec<String> = fields.iter().map(|(_, c)| show(c, row)).collect();
+            format!("{{{}}}", fields.join(" "))
+        }
+        LogicalColumn::Union { tags, variants } => {
+            let same: Vec<bool> = tags.iter().map(|t| *t == tags[row]).collect();
+            let (name, column) = &variants[usize::from(tags[row])];
+            format!("{name}:{}", show(column, before(&same)))
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn read(decoder: &BerDecoder, bytes: &[u8]) -> Result<Vec<String>> {
+    let columns = decoder.reader(bytes).next_chunk(0)?.unwrap();
+    assert_eq!(columns.len(), decoder.schema().columns.len());
+    let rows = columns[0].row_count();
+    Ok((0..rows)
+        .map(|row| {
+            let values: Vec<String> = columns.iter().map(|c| show(c, row)).collect();
+            values.join(" ")
+        })
+        .collect())
+}
+
+fn failure(decoder: &BerDecoder, bytes: &str) -> String {
+    read(decoder, &hex(bytes)).unwrap_err().to_string()
+}
+
+/// The value of the only component `a` of a record, written with its own tag.
+fn single(asn1: &str, bytes: &str) -> Result<String> {
+    let value = hex(bytes);
+    let mut record = vec![0x30, u8::try_from(value.len()).unwrap()];
+    record.extend(value);
+    let decoder = decoder("", &format!("T ::= SEQUENCE {{ a {asn1} }}"));
+    read(&decoder, &record).map(|rows| rows.concat())
+}
+
+const RECORDS: &str = "T ::= CHOICE { data [78] Data, voice [79] Voice }
+    Data ::= SET {
+        id        [0] OCTET STRING,
+        address   [1] Address OPTIONAL,
+        volumes   [2] SEQUENCE OF Volume OPTIONAL,
+        seconds   [3] INTEGER,
+        failed    [4] NULL OPTIONAL
+    }
+    Address ::= CHOICE { v4 [0] OCTET STRING, text [1] IA5String }
+    Volume ::= SEQUENCE { up [0] INTEGER, down [1] INTEGER DEFAULT 0 }
+    Voice ::= SEQUENCE { number [0] UTF8String, ... }";
+
+/// A data record with every component, a voice record, and a short data record.
+const FILE: &str = "
+    BF4E( 80(ABCD) A1(80(0A000001)) A2(30(80(05)) 30(80(07) 81(02))) 83(64) )
+    BF4F( 80(3432) )
+    BF4E( 80(FF) 83(FF7F) )";
+
+fn file() -> Vec<u8> {
+    hex(FILE)
+}
+
+#[test]
+fn records_of_several_types() {
+    let decoder = decoder("IMPLICIT TAGS", RECORDS);
+    assert_eq!(decoder.schema().columns[0].name, "T");
+    let expected = [
+        "data:{xabcd v4:x0a000001 [{5 -} {7 2}] 100 false}",
+        "voice:{\"42\"}",
+        "data:{xff - - -129 false}",
+    ];
+    assert_eq!(read(&decoder, &file()).unwrap(), expected);
+    // Any order in a SET, and zeros between the records.
+    let bytes = "0000 BF4E(84() 83(01) 80(FF)) 000000 BF4F(80(3432)) 00";
+    assert_eq!(
+        read(&decoder, &hex(bytes)).unwrap(),
+        ["data:{xff - - 1 true}", "voice:{\"42\"}"]
+    );
+}
+
+#[test]
+fn chunks() {
+    let decoder = decoder("IMPLICIT TAGS", RECORDS);
+    let bytes = file();
+    let mut reader = decoder.reader(&bytes[..]);
+    let mut sizes = Vec::new();
+    while let Some(columns) = reader.next_chunk(2).unwrap() {
+        sizes.push(columns[0].row_count());
+    }
+    assert_eq!(sizes, [2, 1]);
+
+    let mut reader = decoder.reader(&[][..]);
+    assert_eq!(reader.next_chunk(2).unwrap().unwrap()[0].row_count(), 0);
+    assert!(reader.next_chunk(2).unwrap().is_none());
+}
+
+#[test]
+fn values_without_length_and_split_strings() {
+    let decoder = decoder("IMPLICIT TAGS", RECORDS);
+    let bytes = "BF4E80 A080 04(AB) 2480 04(CD) 04(EF) 0000 0000
+        A180 81(41) 0000 A280 3080 80(05) 0000 0000 83(64) 0000
+        BF4F80 A080 0C(34) 04(32) 0000 0000";
+    assert_eq!(
+        read(&decoder, &hex(bytes)).unwrap(),
+        [
+            "data:{xabcdef text:\"A\" [{5 -}] 100 false}",
+            "voice:{\"42\"}"
+        ]
+    );
+}
+
+#[test]
+fn tags() {
+    let row = |tags: &str, body: &str, bytes: &str| {
+        read(&decoder(tags, body), &hex(bytes)).unwrap().join(" | ")
+    };
+    // EXPLICIT is the default and keeps the tag of the type.
+    let body = "T ::= SEQUENCE { a [0] INTEGER, b [1] IMPLICIT INTEGER, c [APPLICATION 2] U }
+        U ::= [PRIVATE 3] IMPLICIT INTEGER";
+    let bytes = "30(A0(02(01)) 81(02) 62(C3(03)))";
+    assert_eq!(row("EXPLICIT TAGS", body, bytes), "1 2 3");
+    assert_eq!(row("", body, bytes), "1 2 3");
+    let error = failure(&decoder("", body), "30(A0(04(01)) 81(02) 62(C3(03)))");
+    assert!(
+        error.contains("T.a: expected the tag [UNIVERSAL 2] and found [UNIVERSAL 4]"),
+        "{error}"
+    );
+
+    // AUTOMATIC numbers the components, those after `...` last. A CHOICE keeps its tags.
+    let body = "T ::= SEQUENCE { a INTEGER, ..., x INTEGER, ..., b CHOICE { c NULL, d INTEGER } }";
+    let bytes = "30(80(01) 82(03) A1(81(02)))";
+    assert_eq!(row("AUTOMATIC TAGS", body, bytes), "1 3 d:2");
+    // Not if one component has a tag.
+    let body = "T ::= SEQUENCE { a [5] INTEGER, b INTEGER }";
+    assert_eq!(row("AUTOMATIC TAGS", body, "30(85(01) 02(02))"), "1 2");
+    // Copied components are numbered with the others.
+    let body = "T ::= SEQUENCE { a INTEGER, COMPONENTS OF U } U ::= SEQUENCE { b INTEGER }";
+    assert_eq!(row("AUTOMATIC TAGS", body, "30(80(01) 81(02))"), "1 2");
+
+    // The position tells components with the same tag apart.
+    let body = "T ::= SEQUENCE { a INTEGER, b INTEGER, c BOOLEAN OPTIONAL, d INTEGER OPTIONAL }";
+    let bytes = "30(02(01) 02(02)) 30(02(03) 02(04) 02(05))";
+    assert_eq!(row("", body, bytes), "1 2 - - | 3 4 - 5");
+
+    // A name instead of a number matters only for decoding.
+    let modules = modules(
+        "",
+        "T ::= SEQUENCE { a [first] INTEGER } first INTEGER ::= 1",
+    );
+    assert!(modules.schema("T").is_ok());
+    let error = modules.ber_decoder("T").unwrap_err().to_string();
+    assert!(error.contains("must have a number"), "{error}");
+}
+
+#[test]
+fn simple_values() {
+    for (asn1, bytes, expected) in [
+        ("BOOLEAN", "010100", "false"),
+        ("BOOLEAN", "010101", "true"),
+        ("NULL", "0500", "true"),
+        ("INTEGER", "020100", "0"),
+        ("INTEGER", "0201FF", "-1"),
+        ("INTEGER", "02020080", "128"),
+        ("INTEGER", "02087FFFFFFFFFFFFFFF", "9223372036854775807"),
+        ("INTEGER", "02088000000000000000", "-9223372036854775808"),
+        // More bytes than needed.
+        ("INTEGER", "020A00000000000000000005", "5"),
+        ("INTEGER", "0209FFFFFFFFFFFFFFFFFE", "-2"),
+        (
+            "INTEGER (0..18446744073709551615)",
+            "020900FFFFFFFFFFFFFFFF",
+            "18446744073709551615",
+        ),
+        (
+            "INTEGER (0..99999999999999999999)",
+            "0209010000000000000000",
+            "x010000000000000000",
+        ),
+        ("ENUMERATED { a (0) }", "0A0107", "7"),
+        ("OCTET STRING", "0400", "x"),
+        ("BIT STRING", "03020680", "x0680"),
+        ("BIT STRING", "23(03(00AA) 03(0680))", "x06aa80"),
+        (
+            "OBJECT IDENTIFIER",
+            "06(2A864886F70D)",
+            "\"1.2.840.113549\"",
+        ),
+        ("OBJECT IDENTIFIER", "06(883703)", "\"2.999.3\""),
+        ("RELATIVE-OID", "0D(883703)", "\"1079.3\""),
+        ("UTF8String", "0C02C3A9", "\"é\""),
+        ("BMPString", "1E0400E90041", "\"éA\""),
+        ("UniversalString", "1C040001F600", "\"😀\""),
+        ("GeneralizedTime", "18(323032365A)", "\"2026Z\""),
+        ("EXTERNAL", "2803020101", "x020101"),
+        ("SEQUENCE { ... }", "3003020101", "x020101"),
+        ("ANY", "3003020101", "x3003020101"),
+        ("[1] ANY", "A103020101", "x020101"),
+        ("REAL", "0900", "0.0"),
+        ("REAL", "0903800201", "4.0"),
+        ("REAL", "0903C0FF03", "-1.5"),
+        // Base 16, scale 3, exponent of two bytes.
+        ("REAL", "09(AD000101)", "128.0"),
+        ("REAL", "09(81FBCE01)", "5e-324"),
+        ("REAL", "09(03 312E354530)", "1.5"),
+        ("REAL", "090140", "inf"),
+        ("REAL", "090142", "NaN"),
+    ] {
+        assert_eq!(single(asn1, bytes).unwrap(), expected, "{asn1} {bytes}");
+    }
+}
+
+#[test]
+fn values_that_are_not_valid() {
+    for (asn1, bytes, reason) in [
+        ("BOOLEAN", "0100", "one byte"),
+        ("NULL", "050100", "must be empty"),
+        ("INTEGER", "0200", "no bytes"),
+        ("INTEGER", "0209008000000000000000", "64 bits"),
+        ("INTEGER", "2203020101", "should not have parts"),
+        ("INTEGER (0..18446744073709551615)", "0201FF", "64 bits"),
+        ("SEQUENCE OF NULL", "1000", "should have parts"),
+        ("BIT STRING", "0300", "not valid"),
+        ("BIT STRING", "03020880", "not valid"),
+        ("BIT STRING", "23(03(0680) 03(00AA))", "only the last part"),
+        ("OBJECT IDENTIFIER", "060188", "cut off"),
+        ("OBJECT IDENTIFIER", "0600", "cut off"),
+        ("UTF8String", "0C01FF", "not valid text"),
+        ("BMPString", "1E0141", "not valid text"),
+        ("BMPString", "1E02D800", "not valid text"),
+        (
+            "OCTET STRING",
+            "2403020101",
+            "part with the tag [UNIVERSAL 2]",
+        ),
+        ("REAL", "09(B00001)", "not valid"),
+        ("REAL", "09(0341)", "not valid"),
+        ("[0] INTEGER", "A006020101020102", "should have one part"),
+        ("[0] INTEGER", "A000", "should have one part"),
+        ("INTEGER", "020501", "longer than what contains it"),
+        ("INTEGER", "0280", "without parts has no length"),
+        ("INTEGER", "02FF", "a length is not valid"),
+        ("INTEGER", "1F9080808000", "number that is too large"),
+        ("SEQUENCE OF NULL", "3080", "cut off"),
+    ] {
+        let error = single(asn1, bytes).unwrap_err().to_string();
+        assert!(error.contains(reason), "{asn1} {bytes}: {error}");
+        assert!(error.contains("record 1 at byte 0, T"), "{error}");
+    }
+}
+
+#[test]
+fn records_that_do_not_match() {
+    let decoder = decoder("IMPLICIT TAGS", RECORDS);
+    for (bytes, reason) in [
+        // The second record.
+        (
+            "BF4F0480023432 BF4E03 8001FF",
+            "record 2 at byte 7, T.data.seconds: the component is missing",
+        ),
+        (
+            "BF4E09 8001FF 8001FF 830101",
+            "T.data.id: the component appears twice",
+        ),
+        (
+            "BF4E09 8001FF 830101 890101",
+            "T.data: the type does not define the tag [9]",
+        ),
+        (
+            "BF4F07 80023432 810101",
+            "T.voice: the type does not define the tag [1]",
+        ),
+        (
+            "3003020101",
+            "T: the type does not define the tag [UNIVERSAL 16]",
+        ),
+        (
+            "BF4E0B 8001FF A103820141 830101",
+            "T.data.address: the type does not define the tag [2]",
+        ),
+        ("BF4E", "the input ends"),
+        ("BF4F0480", "the input ends"),
+        ("BF4F88FFFFFFFFFFFFFFFF00", "the input ends"),
+        ("BF4F89FFFFFFFFFFFFFFFFFF00", "a length is too large"),
+        ("BF4F80 80023432", "the input ends"),
+    ] {
+        let error = failure(&decoder, bytes);
+        assert!(error.contains(reason), "{bytes}: {error}");
+    }
+}
+
+#[test]
+fn unknown_values_can_be_skipped() {
+    let decoder = decoder("IMPLICIT TAGS", RECORDS).skip_unknown(true);
+    let bytes = hex("BF50 03 800101
+        BF4E 0E 8001FF A103820141 890101 830101
+        BF4F 07 80023432 A90100
+        BF50 80 A080 0000 0000");
+    let mut reader = decoder.reader(&bytes[..]);
+    let columns = reader.next_chunk(0).unwrap().unwrap();
+    assert_eq!(show(&columns[0], 0), "data:{xff - - 1 false}");
+    assert_eq!(show(&columns[0], 1), "voice:{\"42\"}");
+    assert_eq!(columns[0].row_count(), 2);
+    let skipped: Vec<(&str, u64)> = reader
+        .skipped()
+        .iter()
+        .map(|(place, count)| (place.as_str(), *count))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("T [80]", 2),
+            ("T.data [9]", 1),
+            ("T.data.address [2]", 1),
+            ("T.voice [9]", 1)
+        ]
+    );
+
+    let error = failure(&decoder, "3003020101 3003020101");
+    assert!(error.contains("none of the 2 records is a T"), "{error}");
+
+    // Unknown alternatives leave a list, but not a component that must be there.
+    let body = "T ::= SEQUENCE { a SEQUENCE OF U, b [1] U } U ::= CHOICE { c [0] NULL }";
+    let decoder = self::decoder("IMPLICIT TAGS", body).skip_unknown(true);
+    let rows = read(&decoder, &hex("30(30(80() 81() 80()) A1(80()))")).unwrap();
+    assert_eq!(rows, ["[c:true c:true] c:true"]);
+    let error = failure(&decoder, "30(30() A1(81()))");
+    assert!(error.contains("T.b: a component that cannot"), "{error}");
+}
+
+/// Cutting or changing a file anywhere gives rows or an error, never a panic.
+#[test]
+fn damaged_files_do_not_panic() {
+    let bytes = file();
+    for skip in [false, true] {
+        let decoder = decoder("IMPLICIT TAGS", RECORDS).skip_unknown(skip);
+        for at in 0..bytes.len() {
+            let _ = read(&decoder, &bytes[..at]);
+            for value in 0..=255 {
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                let _ = read(&decoder, &changed);
+            }
+        }
+        // Deep nesting without lengths.
+        let _ = read(&decoder, &[0x24, 0x80].repeat(100_000));
+        let mut string = hex("BF4F80 A080");
+        string.extend([0x24, 0x80].repeat(10_000));
+        string.extend([0; 20_004]);
+        assert!(read(&decoder, &string).is_err());
+    }
+}
+
+#[cfg(feature = "cli")]
+mod cli {
+    use super::{RECORDS, file, hex};
+    use assert_cmd::Command;
+    use predicates::prelude::PredicateBooleanExt;
+    use predicates::str::contains;
+
+    fn helium(dir: &tempfile::TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
+        Command::cargo_bin("helium")
+            .unwrap()
+            .current_dir(dir)
+            .args(args)
+            .assert()
+    }
+
+    #[test]
+    fn convert_reads_ber() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("M DEFINITIONS IMPLICIT TAGS ::= BEGIN {RECORDS} END");
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        std::fs::write(dir.path().join("in.ber"), file()).unwrap();
+        let mut unknown = file();
+        unknown.extend(hex("BF5000"));
+        std::fs::write(dir.path().join("unknown.dat"), unknown).unwrap();
+        std::fs::write(dir.path().join("empty.der"), "").unwrap();
+
+        let lines = |name: &str| {
+            helium(&dir, &["convert", name, "-o", "out.json"]).success();
+            std::fs::read_to_string(dir.path().join("out.json")).unwrap()
+        };
+        let read = ["convert", "in.ber", "-o", "out.he", "--asn1", "m.asn"];
+        helium(&dir, &read)
+            .success()
+            .stderr(contains("converting the type T"));
+        let rows = lines("out.he");
+        assert_eq!(rows.lines().count(), 3);
+        assert!(rows.contains(r#""voice":{"number":"42"}"#), "{rows}");
+        for more in [["--stripe-rows", "2"], ["--type", "T"]] {
+            helium(&dir, &[&read[..], &more[..]].concat()).success();
+            assert_eq!(lines("out.he"), rows);
+        }
+        helium(&dir, &[&read[..], &["--optimize"]].concat()).success();
+        assert_eq!(lines("out.he"), rows);
+
+        // With a schema that was made before.
+        helium(&dir, &["infer-schema", "m.asn", "--out", "s.json"]).success();
+        helium(&dir, &[&read[..], &["--schema", "s.json"]].concat()).success();
+        assert_eq!(lines("out.he"), rows);
+
+        let read = ["convert", "unknown.dat", "--from", "ber", "-o", "u.he"];
+        let read = [&read[..], &["--asn1", "m.asn"]].concat();
+        helium(&dir, &read)
+            .failure()
+            .stderr(contains("record 4").and(contains("tag [80]")));
+        assert!(!dir.path().join("u.he").exists());
+        helium(&dir, &[&read[..], &["--skip-unknown"]].concat())
+            .success()
+            .stderr(contains("T [80] (1 times)"));
+        assert_eq!(lines("u.he"), rows);
+
+        let empty = ["convert", "empty.der", "-o", "e.he", "--asn1", "m.asn"];
+        helium(&dir, &empty).success();
+        assert_eq!(lines("e.he"), "");
+    }
+
+    #[test]
+    fn convert_explains_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.ber"), file()).unwrap();
+        std::fs::write(dir.path().join("in.csv"), "a\n1\n").unwrap();
+        for (args, reason) in [
+            (&["convert", "in.ber", "-o", "o.he"][..], "--asn1"),
+            (&["optimize-schema", "in.ber"], "--asn1"),
+            (
+                &["convert", "in.csv", "-o", "o.he", "--type", "T"],
+                "only for BER",
+            ),
+        ] {
+            helium(&dir, args).failure().stderr(contains(reason));
+        }
+        helium(&dir, &["convert", "in.csv", "-o", "o.he"]).success();
+        helium(&dir, &["convert", "o.he", "-o", "o.ber"])
+            .failure()
+            .stderr(contains("writing BER is not supported"));
+    }
+}

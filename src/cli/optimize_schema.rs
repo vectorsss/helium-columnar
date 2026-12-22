@@ -29,7 +29,10 @@ pub fn run(
     zstd_level: Option<i32>,
 ) -> anyhow::Result<()> {
     let fmt = super::loader::detect_format(input)?;
-    let opts = LoadOptions { delimiter };
+    let opts = LoadOptions {
+        delimiter,
+        ber: None,
+    };
     let schema = optimize(input, fmt, &opts, sample_rows, zstd_level)?;
 
     let json = serde_json::to_string_pretty(&schema).context("serialising schema to JSON")?;
@@ -49,7 +52,7 @@ pub fn run(
 pub fn optimize(
     input: &Path,
     fmt: Format,
-    opts: &LoadOptions,
+    opts: &LoadOptions<'_>,
     sample_rows: usize,
     zstd_level: Option<i32>,
 ) -> anyhow::Result<Schema> {
