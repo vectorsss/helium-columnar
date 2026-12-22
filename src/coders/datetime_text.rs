@@ -253,7 +253,7 @@ fn number(digits: &[u8]) -> Option<i64> {
 }
 
 /// Days since 1970 of a date of the proleptic Gregorian calendar.
-fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
     // Years start in March here, so that the leap day is the last one.
     let year = year - i64::from(month <= 2);
     let era = year.div_euclid(400);

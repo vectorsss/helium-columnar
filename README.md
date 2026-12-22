@@ -199,8 +199,13 @@ helium convert cdr.ber -o cdr.he --asn1 GPRSChargingDataTypes.asn --asn1 modules
 ```
 
 The file must hold the records one after the other, without headers between them. A file
-with several kinds of records becomes one `Union` column. Times and phone numbers that
-the modules define as `OCTET STRING` stay bytes. PER is not supported.
+with several kinds of records becomes one `Union` column. PER is not supported.
+
+Times, IMSIs, IMEIs and phone numbers are bytes in the ASN.1 of 3GPP. They are recognized
+by the names of their types, such as `TimeStamp` and `MSISDN`, and become datetimes in UTC
+and text. What else the bytes say goes to a column next to them: `startTime_offset` is the
+offset of the local time in minutes, `servedMSISDN_type` the type of the number. A value
+that is not valid is an error; `--raw TimeStamp` keeps the bytes of a type instead.
 
 See [Logical types catalog](#logical-types-catalog) for each type's physical
 decomposition and the matching `LogicalColumn` constructor.

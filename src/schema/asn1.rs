@@ -39,11 +39,30 @@
 //! | `UTF8String`, `IA5String`, `GraphicString` and similar | `Utf8` |
 //! | `TeletexString`, `T61String`, `VideotexString` | `Binary` |
 //! | `UTCTime`, `GeneralizedTime`, `DATE`, `TIME-OF-DAY`, `DATE-TIME` | `Utf8` |
+//! | the types of 3GPP below | see [Times and numbers](#times-and-numbers) |
 //! | `ANY`, `EXTERNAL`, `CLASS.&field` and other open types | `Binary` |
 //!
 //! Encoders do not always respect the range of an `INTEGER`, so a small range does
 //! not give a smaller type. The names of enumerated values are not kept because a
 //! record can hold numbers that the module does not list.
+//!
+//! # Times and numbers
+//!
+//! 3GPP defines some types as an `OCTET STRING` and describes their digits in a comment.
+//! These are recognized by their name, also through types that refer to them:
+//!
+//! | Type | Value | More columns |
+//! |---|---|---|
+//! | `TimeStamp` | `Datetime` in UTC, in seconds | `offset`: minutes between local time and UTC |
+//! | `IMSI`, `IMEI`, `TBCD-STRING` | `Utf8`, the digits | |
+//! | `MSISDN`, `ISDN-AddressString`, `AddressString` | `Utf8`, the digits | `type`: the first byte, 145 for an international number in the plan E.164 |
+//! | `BCDDirectoryNumber` | `Utf8`, the digits | `type`, and `presentation`: the byte after it, if present |
+//!
+//! A component `startTime` gives the columns `startTime` and `startTime_offset`. In a
+//! list or a `CHOICE`, the value and what belongs to it are a `Struct` instead. Years
+//! are read as 2000 to 2099. Values that do not have this form are an error;
+//! [`Asn1Modules::keep_bytes`](crate::schema::asn1::Asn1Modules::keep_bytes) gives the
+//! bytes of a type as they are.
 //!
 //! # Limitations
 //!
@@ -62,8 +81,10 @@ use crate::{
 use super::encodings::default_encodings;
 
 mod ber;
+mod known;
 
 pub use ber::{BerDecoder, BerReader};
+use known::Known;
 
 /// Types a conversion may visit. References can make a short module expand to an
 /// exponential number of columns.
@@ -168,6 +189,8 @@ const RESERVED: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 pub struct Asn1Modules {
     modules: Vec<Module>,
+    /// Types that [`Known`] does not apply to.
+    raw: BTreeSet<String>,
 }
 
 impl Asn1Modules {
@@ -208,6 +231,19 @@ impl Asn1Modules {
             return Err(schema_error("<root>", "the text contains no ASN.1 module"));
         }
         self.modules.extend(added);
+        Ok(())
+    }
+
+    /// Give the values of a type as bytes, although it is known to be a time or a number.
+    /// Types that refer to it by another name are not changed if their own name is known
+    /// as well: `MSISDN` stays a number after `keep_bytes("AddressString")`.
+    ///
+    /// # Errors
+    ///
+    /// [`HeliumError::Schema`] if no module defines the type. Add the modules first.
+    pub fn keep_bytes(&mut self, type_name: &str) -> Result<()> {
+        let (_, name) = self.find(type_name)?;
+        self.raw.insert(name);
         Ok(())
     }
 
@@ -534,6 +570,8 @@ enum NodeKind {
     Text(u32),
     /// With the universal tag of its type.
     Bytes(u32),
+    /// Bytes with a known meaning, and the name of their type.
+    Known(Known, String),
     /// Any type; its whole encoding is the value.
     Open,
     Struct(Vec<NodeField>),
@@ -566,16 +604,26 @@ impl Node {
             NodeKind::Real => primitive(DataType::F64),
             NodeKind::Text(_) => LogicalType::Utf8,
             NodeKind::BigInteger | NodeKind::Bytes(_) | NodeKind::Open => LogicalType::Binary,
+            NodeKind::Known(known, _) => {
+                let mut parts = known.parts();
+                match (parts.len(), parts.pop()) {
+                    (1, Some((_, only))) => only,
+                    (_, last) => LogicalType::Struct {
+                        fields: parts
+                            .into_iter()
+                            .chain(last)
+                            .map(|(name, logical_type)| field_spec(name.into(), logical_type))
+                            .collect(),
+                    },
+                }
+            }
             // Keep what a later version may put here.
             NodeKind::Struct(fields) if fields.is_empty() => LogicalType::Binary,
             NodeKind::Struct(fields) => LogicalType::Struct {
                 fields: fields
                     .iter()
-                    .map(|field| {
-                        let logical_type = field.logical_type();
-                        let encodings = default_encodings(&logical_type);
-                        FieldSpec::new(field.name.clone(), logical_type, encodings)
-                    })
+                    .flat_map(NodeField::columns)
+                    .map(|(name, logical_type)| field_spec(name, logical_type))
                     .collect(),
             },
             NodeKind::Choice(fields) => LogicalType::Union {
@@ -593,8 +641,11 @@ impl Node {
 
 impl NodeField {
     fn logical_type(&self) -> LogicalType {
-        let inner = self.node.logical_type();
-        if self.nullable {
+        self.optional(self.node.logical_type())
+    }
+
+    fn optional(&self, inner: LogicalType) -> LogicalType {
+        if self.nullable && !matches!(inner, LogicalType::Nullable { .. }) {
             LogicalType::Nullable {
                 inner: Box::new(inner),
             }
@@ -602,6 +653,34 @@ impl NodeField {
             inner
         }
     }
+
+    /// The columns for a component of a `SEQUENCE` or `SET`.
+    fn columns(&self) -> Vec<(String, LogicalType)> {
+        match &self.node.kind {
+            NodeKind::Known(known, _) => known
+                .parts()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (part, t))| (part_name(&self.name, i, part), self.optional(t)))
+                .collect(),
+            _ => vec![(self.name.clone(), self.logical_type())],
+        }
+    }
+}
+
+/// The name of a column with a part of a value. Names in ASN.1 have no underscores, so it
+/// cannot be that of another component.
+fn part_name(component: &str, index: usize, part: &str) -> String {
+    if index == 0 {
+        component.to_string()
+    } else {
+        format!("{component}_{part}")
+    }
+}
+
+fn field_spec(name: String, logical_type: LogicalType) -> FieldSpec {
+    let encodings = default_encodings(&logical_type);
+    FieldSpec::new(name, logical_type, encodings)
 }
 
 /// See [`Asn1Modules::schema`].
@@ -616,7 +695,8 @@ fn node_schema(type_name: &str, node: &Node) -> Result<Schema> {
         }
         NodeKind::Struct(fields) => fields
             .iter()
-            .map(|f| column(&f.name, f.logical_type()))
+            .flat_map(NodeField::columns)
+            .map(|(name, logical_type)| column(&name, logical_type))
             .collect(),
         NodeKind::Choice(_) => {
             let name = type_name.rsplit('.').next().unwrap_or(type_name);
@@ -683,8 +763,21 @@ impl<'a> Converter<'a> {
         let parsed = self.modules.definition(module, &key.1)?;
         self.active.push(key);
         let node = self.convert(module, parsed, range, depth + 1);
-        self.active.pop();
-        node
+        let key = self.active.pop();
+        let mut node = node?;
+        // The name closest to where the type is used decides.
+        if let (NodeKind::Bytes(4) | NodeKind::Known(..), Some((_, name))) = (&node.kind, key) {
+            let meaning = match node.kind {
+                _ if self.modules.raw.contains(&name) => None,
+                NodeKind::Known(known, _) => Some(Known::named(&name).unwrap_or(known)),
+                _ => Known::named(&name),
+            };
+            node.kind = match meaning {
+                Some(known) => NodeKind::Known(known, name),
+                None => NodeKind::Bytes(4),
+            };
+        }
+        Ok(node)
     }
 
     /// `outer` is the range given where the type is used; it replaces its own.

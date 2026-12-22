@@ -149,6 +149,11 @@ enum Commands {
         /// not define, and print how many. Without this flag they are an error.
         #[arg(long)]
         skip_unknown: bool,
+        /// ASN.1 types to keep as bytes, comma-separated. By default the times and
+        /// numbers of 3GPP in a BER input, such as TimeStamp, IMSI and MSISDN, become
+        /// datetimes and text, and a value that is not valid is an error.
+        #[arg(long, value_name = "TYPES", value_delimiter = ',')]
+        raw: Vec<String>,
     },
 
     /// Infer a Tier-1 default schema from an input file and emit it as JSON.
@@ -352,6 +357,7 @@ fn main() {
             asn1,
             type_name,
             skip_unknown,
+            raw,
         } => parse_delimiter(&delimiter).and_then(|delim| {
             cli::convert::run(cli::convert::ConvertOptions {
                 input: &input,
@@ -368,6 +374,7 @@ fn main() {
                 asn1: &asn1,
                 type_name: type_name.as_deref(),
                 skip_unknown,
+                raw: &raw,
             })
         }),
         Commands::InferSchema {

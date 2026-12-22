@@ -50,6 +50,7 @@ fn show(column: &LogicalColumn, row: usize) -> String {
         LogicalColumn::Primitive(ColumnData::I64(v)) => v[row].to_string(),
         LogicalColumn::Primitive(ColumnData::U64(v)) => v[row].to_string(),
         LogicalColumn::Primitive(ColumnData::F64(v)) => format!("{:?}", v[row]),
+        LogicalColumn::Datetime { values } => format!("t{}", values[row]),
         LogicalColumn::Utf8(v) => format!("{:?}", v[row]),
         LogicalColumn::Binary(v) => {
             let digits: String = v[row].iter().map(|b| format!("{b:02x}")).collect();
@@ -497,4 +498,149 @@ mod cli {
             .failure()
             .stderr(contains("writing BER is not supported"));
     }
+}
+
+/// The types as 3GPP TS 29.002 and TS 32.298 define them.
+const KNOWN: &str = "
+    TimeStamp ::= OCTET STRING (SIZE(9))
+    TBCD-STRING ::= OCTET STRING
+    IMSI ::= TBCD-STRING (SIZE (3..8))
+    AddressString ::= OCTET STRING (SIZE (1..20))
+    ISDN-AddressString ::= AddressString (SIZE (1..9))
+    MSISDN ::= ISDN-AddressString
+    BCDDirectoryNumber ::= OCTET STRING
+    CalledNumber ::= BCDDirectoryNumber";
+
+#[test]
+fn times_and_numbers() {
+    let body = format!(
+        "{KNOWN}
+         T ::= SET {{
+             start [0] TimeStamp,
+             stop [1] TimeStamp OPTIONAL,
+             imsi [2] IMSI OPTIONAL,
+             msisdn [3] MSISDN OPTIONAL,
+             called [4] CalledNumber OPTIONAL,
+             times [5] SEQUENCE OF TimeStamp OPTIONAL,
+             who [6] CHOICE {{ a [0] IMSI, b [1] CalledNumber }} OPTIONAL
+         }}"
+    );
+    let decoder = decoder("IMPLICIT TAGS", &body);
+    let names: Vec<&str> = decoder
+        .schema()
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    let expected = "start start_offset stop stop_offset imsi msisdn msisdn_type \
+                    called called_type called_presentation times who";
+    assert_eq!(names.join(" "), expected);
+
+    let file = hex("31(80(240501123456 2B0200) 81(240229235959 2D0530)
+                       82(64000021436587F9) 83(91 947121436587) 84(21 83 2143F5)
+                       A5(04(240501000000 2B0000) 04(000101000000 2B0000))
+                       A6(81(81 A1CB))) \
+                    31(80(990101000000 2B0000) 84(A1 21FF)) \
+                    31(80(990101000000 2B0000) 84(21 80) A6(80(21F3)))");
+    assert_eq!(
+        read(&decoder, &file).unwrap(),
+        [
+            "t1714559696 120 t1709270999 -330 \"460000123456789\" \"491712345678\" 145 \
+             \"12345\" 33 131 [{t1714521600 0} {t946684800 0}] b:{\"1*#a\" 129 -}",
+            "t4070908800 0 - - - - - \"12\" 161 - - -",
+            "t4070908800 0 - - - - - \"\" 33 128 - a:\"123\"",
+        ]
+    );
+}
+
+#[test]
+fn times_and_numbers_that_are_not_valid() {
+    let fail = |asn1: &str, bytes: &str| {
+        let body = format!("{KNOWN} T ::= SEQUENCE {{ value [0] {asn1} }}");
+        failure(
+            &decoder("IMPLICIT TAGS", &body),
+            &format!("30(80({bytes}))"),
+        )
+    };
+    for (asn1, bytes, reason) in [
+        ("TimeStamp", "", "a time has 9 bytes, not 0"),
+        ("TimeStamp", "2405011234562B02", "a time has 9 bytes, not 8"),
+        (
+            "TimeStamp",
+            "240501123456000200",
+            "the offset from UTC has no sign",
+        ),
+        (
+            "TimeStamp",
+            "2405011234562B2400",
+            "the hour 24 is not valid",
+        ),
+        (
+            "TimeStamp",
+            "2A05011234562B0200",
+            "the year 2a is not valid",
+        ),
+        (
+            "TimeStamp",
+            "2413011234562B0200",
+            "the month 13 is not valid",
+        ),
+        ("TimeStamp", "2302291234562B0200", "the day 29 is not valid"),
+        (
+            "TimeStamp",
+            "2405012434562B0200",
+            "the hour 24 is not valid",
+        ),
+        (
+            "TimeStamp",
+            "2405011260562B0200",
+            "the minute 60 is not valid",
+        ),
+        (
+            "TimeStamp",
+            "2405011234602B0200",
+            "the second 60 is not valid",
+        ),
+        ("IMSI", "21F365", "a digit follows the filler"),
+        (
+            "MSISDN",
+            "",
+            "the byte with the type of the number is missing",
+        ),
+        ("MSISDN", "D12143", "the type 0xd1 is not that of a number"),
+        ("CalledNumber", "21", "the byte for presentation is missing"),
+    ] {
+        let message = fail(asn1, bytes);
+        let expected =
+            format!("T.value: not a valid {asn1}: {reason}; --raw {asn1} keeps the bytes");
+        assert!(message.contains(&expected), "{message}");
+    }
+}
+
+#[test]
+fn times_and_numbers_as_bytes() {
+    let body =
+        format!("{KNOWN} T ::= SEQUENCE {{ a [0] AddressString, b [1] MSISDN, c [2] IMSI }}");
+    let file = hex("30(80(912143) 81(912143) 82(21F3))");
+    for (raw, expected) in [
+        (vec!["AddressString"], "x912143 \"1234\" 145 \"123\""),
+        (vec!["MSISDN", "IMSI"], "\"1234\" 145 x912143 x21f3"),
+        // IMSI is known by its own name too.
+        (vec!["TBCD-STRING"], "\"1234\" 145 \"1234\" 145 \"123\""),
+    ] {
+        let mut modules = modules("IMPLICIT TAGS", &body);
+        for name in raw {
+            modules.keep_bytes(name).unwrap();
+        }
+        let decoder = modules.ber_decoder("T").unwrap();
+        assert_eq!(read(&decoder, &file).unwrap(), [expected]);
+    }
+    assert!(modules("", &body).keep_bytes("MSISDM").is_err());
+
+    // The same name for something else has no such meaning.
+    let other = "TimeStamp ::= INTEGER IMSI ::= IA5String
+                 T ::= SEQUENCE { a [0] TimeStamp, b [1] IMSI }";
+    let decoder = decoder("IMPLICIT TAGS", other);
+    let row = read(&decoder, &hex("30(80(05) 81(3132))")).unwrap();
+    assert_eq!(row, ["5 \"12\""]);
 }

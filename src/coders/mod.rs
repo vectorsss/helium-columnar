@@ -24,6 +24,8 @@ mod zstd_coder;
 
 pub use bitpack::{BitpackAuto, BitpackFixed};
 pub use datetime_text::DatetimeText;
+#[cfg(feature = "schema-asn1")]
+pub(crate) use datetime_text::days_from_date;
 pub(crate) use datetime_text::starts_with_datetime;
 pub use decimal_float::DecimalFloat;
 pub use delta::Delta;

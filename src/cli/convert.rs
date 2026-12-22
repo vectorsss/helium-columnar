@@ -123,6 +123,8 @@ pub struct ConvertOptions<'a> {
     pub type_name: Option<&'a str>,
     /// Leave out values that the modules do not define (BER import only).
     pub skip_unknown: bool,
+    /// ASN.1 types of times and numbers to keep as bytes (BER import only).
+    pub raw: &'a [String],
 }
 
 /// Run the `convert` subcommand.
@@ -157,6 +159,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         asn1,
         type_name,
         skip_unknown,
+        raw,
     } = opts;
 
     // Resolve from / to formats.
@@ -172,8 +175,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         Fmt::from_path(output)?
     };
 
-    if from != Fmt::Ber && (!asn1.is_empty() || type_name.is_some() || skip_unknown) {
-        bail!("--asn1, --type and --skip-unknown are only for BER inputs (--from ber)");
+    let ber_options = !asn1.is_empty() || type_name.is_some() || skip_unknown || !raw.is_empty();
+    if from != Fmt::Ber && ber_options {
+        bail!("--asn1, --type, --skip-unknown and --raw are only for BER inputs (--from ber)");
     }
 
     // Validate direction.
@@ -343,7 +347,10 @@ fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
     if opts.asn1.is_empty() {
         bail!(super::loader::BER_NEEDS_MODULES);
     }
-    let (modules, type_name) = super::asn1::load(opts.asn1, opts.type_name)?;
+    let (mut modules, type_name) = super::asn1::load(opts.asn1, opts.type_name)?;
+    for name in opts.raw {
+        modules.keep_bytes(name).context("--raw")?;
+    }
     Ok(modules
         .ber_decoder(&type_name)?
         .skip_unknown(opts.skip_unknown))
