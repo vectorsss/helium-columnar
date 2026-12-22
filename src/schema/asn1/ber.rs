@@ -9,7 +9,10 @@ use std::io::{BufReader, Read};
 
 use crate::{ColumnData, HeliumError, LogicalColumn, Result, Schema};
 
-use super::{Class, Node, NodeField, NodeKind, Tag as ModuleTag, node_schema, schema_error};
+use super::known::{Known, KnownValues};
+use super::{
+    Class, Node, NodeField, NodeKind, Tag as ModuleTag, node_schema, part_name, schema_error,
+};
 
 /// Strings can be split in parts, which can be split again.
 const MAX_STRING_DEPTH: usize = 16;
@@ -466,6 +469,8 @@ enum PlanKind {
     /// The content, which can be split in parts.
     Octets,
     Bits,
+    /// With the name of the type.
+    Known(Known, String),
     /// The whole value with its tag.
     Any,
     Struct(Vec<PlanField>),
@@ -505,6 +510,7 @@ impl Plan {
             // EXTERNAL and similar types are structures of their own.
             NodeKind::Bytes(8 | 11 | 29) => PlanKind::Content,
             NodeKind::Bytes(_) => PlanKind::Octets,
+            NodeKind::Known(known, name) => PlanKind::Known(*known, name.clone()),
             NodeKind::Open => PlanKind::Any,
             NodeKind::Struct(fields) if fields.is_empty() => PlanKind::Content,
             NodeKind::Struct(fields) => PlanKind::Struct(PlanField::all(fields)?),
@@ -584,6 +590,7 @@ enum Data {
     F64(Vec<f64>),
     Text(Vec<String>),
     Bytes(Vec<Vec<u8>>),
+    Known(KnownValues),
     Struct {
         rows: usize,
         fields: Vec<Column>,
@@ -617,6 +624,7 @@ impl Column {
                 PlanKind::Content | PlanKind::Octets | PlanKind::Bits | PlanKind::Any => {
                     Data::Bytes(Vec::new())
                 }
+                PlanKind::Known(known, _) => Data::Known(KnownValues::new(*known)),
                 PlanKind::Struct(fields) => Data::Struct {
                     rows: 0,
                     fields: columns(fields),
@@ -644,6 +652,7 @@ impl Column {
             Data::F64(v) => v.len(),
             Data::Text(v) => v.len(),
             Data::Bytes(v) => v.len(),
+            Data::Known(v) => v.rows(),
             Data::Struct { rows, .. } => *rows,
             Data::Choice { tags, .. } => tags.len(),
             Data::List { offsets, .. } => offsets.len() - 1,
@@ -665,8 +674,25 @@ impl Column {
             (Data::F64(v), _) => LogicalColumn::Primitive(ColumnData::F64(v)),
             (Data::Text(v), _) => LogicalColumn::Utf8(v),
             (Data::Bytes(v), _) => LogicalColumn::Binary(v),
+            (Data::Known(v), _) => {
+                let mut parts = v.finish();
+                match (parts.len(), parts.pop()) {
+                    (1, Some((_, only))) => only,
+                    (_, last) => LogicalColumn::Struct {
+                        fields: parts
+                            .into_iter()
+                            .chain(last)
+                            .map(|(name, column)| (name.to_string(), column))
+                            .collect(),
+                    },
+                }
+            }
             (Data::Struct { fields, .. }, PlanKind::Struct(plans)) => LogicalColumn::Struct {
-                fields: named(plans, fields),
+                fields: plans
+                    .iter()
+                    .zip(fields)
+                    .flat_map(|(plan, column)| column.finish_component(plan))
+                    .collect(),
             },
             (Data::Struct { .. }, _) => LogicalColumn::Struct { fields: Vec::new() },
             (Data::Choice { tags, fields }, kind) => LogicalColumn::Union {
@@ -684,13 +710,47 @@ impl Column {
                 })),
             },
         };
-        match self.present {
-            None => column,
-            Some(present) => LogicalColumn::Nullable {
-                present,
-                value: Box::new(column),
-            },
+        optional(self.present, column)
+    }
+
+    /// The columns for a component of a `SEQUENCE` or `SET`, as in `NodeField::columns`.
+    fn finish_component(self, field: &PlanField) -> Vec<(String, LogicalColumn)> {
+        match self.data {
+            Data::Known(values) => values
+                .finish()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (part, column))| {
+                    let name = part_name(&field.name, i, part);
+                    (name, optional(self.present.clone(), column))
+                })
+                .collect(),
+            _ => vec![(field.name.clone(), self.finish(&field.plan))],
         }
+    }
+}
+
+/// `column` holds the values of the rows that are `present`.
+fn optional(present: Option<Vec<bool>>, column: LogicalColumn) -> LogicalColumn {
+    let Some(mut present) = present else {
+        return column;
+    };
+    match column {
+        // One flag for both is enough.
+        LogicalColumn::Nullable {
+            present: inner,
+            value,
+        } => {
+            let mut inner = inner.into_iter();
+            for flag in &mut present {
+                *flag = *flag && inner.next().unwrap_or(false);
+            }
+            LogicalColumn::Nullable { present, value }
+        }
+        column => LogicalColumn::Nullable {
+            present,
+            value: Box::new(column),
+        },
     }
 }
 
@@ -809,6 +869,13 @@ impl Context {
                 let mut bytes = Vec::new();
                 octets(value, &mut bytes, 0)?;
                 out.push(bytes);
+            }
+            (PlanKind::Known(_, name), Data::Known(out)) => {
+                let mut bytes = Vec::new();
+                octets(value, &mut bytes, 0)?;
+                out.push(&bytes).map_err(|reason| {
+                    format!("not a valid {name}: {reason}; --raw {name} keeps the bytes")
+                })?;
             }
             (PlanKind::Bits, Data::Bytes(out)) => {
                 let mut bits = vec![0];

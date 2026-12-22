@@ -26,6 +26,8 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 - `helium convert records.ber -o records.he --asn1 records.asn --asn1 modules/` reads
   records in BER and DER, such as the charging records in 3GPP TS 32.298. Tags that the
   modules do not define are an error, or are left out and counted with `--skip-unknown`.
+  The times and numbers of 3GPP, such as `TimeStamp`, `IMSI` and `MSISDN`, become
+  datetimes and text; `--raw TYPE` keeps the bytes.
 - `helium infer-schema records.asn --import modules/` makes a schema from ASN.1 modules.
   Both are also in the library, as `helium::schema::asn1` (feature `schema-asn1`).
 
