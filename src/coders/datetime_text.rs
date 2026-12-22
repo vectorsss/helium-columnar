@@ -17,16 +17,19 @@ const ID: &str = "datetime_text";
 /// YYYY-MM-DD HH:MM:SS[.fraction][suffix]
 /// ```
 ///
-/// with a space or a `T` in the middle, up to 9 digits in the fraction, and the same
-/// suffix everywhere, such as `Z` or `+01:00`. Values without a fraction may be mixed
-/// with others if no fraction is zero: many programs leave it out then.
+/// with up to 9 digits in the fraction, after a point or a comma, and the same suffix
+/// everywhere, such as `Z` or `+01:00`. Each of the five characters between the numbers
+/// can also be another one of `-/.:_`, a space or a `T`, as in `2017.12.14_17.49.58`.
+/// Values without a fraction may be mixed with others if no fraction is zero: many
+/// programs leave it out then.
 ///
 /// Any other text, and text that zstd makes smaller, is stored with zstd. That costs one
 /// byte more than zstd alone. The first byte of a block tells what follows:
 ///
 /// ```text
 /// [0] [zstd]
-/// [1] [separator: u8] [digits: u8] [omit zero: u8] [length of suffix: u8] [suffix] [times: pco i64]
+/// [1] [separators: 5 bytes] [point: u8] [digits: u8] [omit zero: u8] [length of suffix: u8]
+///     [suffix] [times: pco i64]
 /// ```
 ///
 /// The times count units of `10^-digits` seconds since 1970, without regard to any time
@@ -41,6 +44,10 @@ const DATETIMES: u8 = 1;
 
 /// Length of `YYYY-MM-DD HH:MM:SS`.
 const SECONDS_LEN: usize = 19;
+/// Where the characters between the numbers are.
+const SEPARATORS_AT: [usize; 5] = [4, 7, 10, 13, 16];
+const SEPARATORS: &[u8] = b"-/.:_ T";
+const POINTS: &[u8] = b".,";
 const MAX_DIGITS: usize = 9;
 const MAX_SUFFIX: usize = 16;
 
@@ -52,7 +59,10 @@ const DAYS_PER_ERA: i64 = 146_097;
 /// What the values of a block have in common.
 #[derive(Clone, Debug, PartialEq)]
 struct Format<'a> {
-    separator: u8,
+    /// The characters between the numbers.
+    separators: [u8; 5],
+    /// The character before the fraction.
+    point: u8,
     /// Digits of the fraction.
     digits: usize,
     /// A fraction of zero is left out, with its point.
@@ -73,28 +83,30 @@ impl DatetimeText {
         let Some((format, times)) = parse(src) else {
             return Ok(None);
         };
-        let mut out = vec![
-            DATETIMES,
-            format.separator,
+        let mut out = vec![DATETIMES];
+        out.extend_from_slice(&format.separators);
+        out.extend_from_slice(&[
+            format.point,
             format.digits as u8,
             u8::from(format.omit_zero),
             format.suffix.len() as u8,
-        ];
+        ]);
         out.extend_from_slice(format.suffix);
         out.extend(bytes(self.times.encode_block(&ColumnData::I64(times))?)?);
         Ok(Some(out))
     }
 
     fn decode_datetimes(&self, src: &[u8]) -> Result<Vec<u8>> {
-        let Some((&[separator, digits, omit_zero, suffix_len], rest)) = src.split_first_chunk()
-        else {
-            return Err(corrupted("truncated block"));
-        };
+        let truncated = || corrupted("truncated block");
+        let (&separators, rest) = src.split_first_chunk().ok_or_else(truncated)?;
+        let (&[point, digits, omit_zero, suffix_len], rest) =
+            rest.split_first_chunk().ok_or_else(truncated)?;
         let (suffix, times) = rest
             .split_at_checked(usize::from(suffix_len))
-            .ok_or_else(|| corrupted("truncated block"))?;
+            .ok_or_else(truncated)?;
         let format = Format {
-            separator,
+            separators,
+            point,
             digits: usize::from(digits),
             omit_zero: omit_zero != 0,
             suffix,
@@ -121,9 +133,17 @@ impl DatetimeText {
 
 /// Whether [`DatetimeText`] is worth trying on `src`: it starts with a datetime.
 pub(crate) fn starts_with_datetime(src: &[u8]) -> bool {
-    b" T"
+    separators(src).is_some_and(|separators| parse_seconds(src, separators).is_some())
+}
+
+/// The characters between the numbers of the datetime that `src` starts with, if it does.
+fn separators(src: &[u8]) -> Option<[u8; 5]> {
+    let text = src.first_chunk::<SECONDS_LEN>()?;
+    let separators = SEPARATORS_AT.map(|at| text[at]);
+    separators
         .iter()
-        .any(|&separator| parse_seconds(src, separator).is_some())
+        .all(|b| SEPARATORS.contains(b))
+        .then_some(separators)
 }
 
 /// The format and the times of `src`, which holds the values without anything between
@@ -136,11 +156,11 @@ fn parse(src: &[u8]) -> Option<(Format<'_>, Vec<i64>)> {
     let mut zeros = false;
     let mut rest = src;
     while !rest.is_empty() {
-        let (seconds, tail) = parse_seconds(rest, format.separator)?;
+        let (seconds, tail) = parse_seconds(rest, format.separators)?;
         rest = tail;
         let mut fraction = 0;
         if format.digits > 0 {
-            if let Some(tail) = rest.strip_prefix(b".") {
+            if let Some(tail) = rest.strip_prefix(&[format.point]) {
                 let (digits, tail) = tail.split_at_checked(format.digits)?;
                 fraction = number(digits)?;
                 zeros |= fraction == 0;
@@ -159,24 +179,24 @@ fn parse(src: &[u8]) -> Option<(Format<'_>, Vec<i64>)> {
 
 /// The format of the first value, with the fraction of the first value that has one.
 fn detect(src: &[u8]) -> Option<Format<'_>> {
-    let separator = *src.get(10)?;
-    if !matches!(separator, b' ' | b'T') {
-        return None;
-    }
+    let separators = separators(src)?;
     let mut rest = src;
     let mut suffix = None;
     while !rest.is_empty() {
-        let (_, tail) = parse_seconds(rest, separator)?;
+        let (_, tail) = parse_seconds(rest, separators)?;
         // The value ends where the text ends or the next value starts.
         let end = (0..=1 + MAX_DIGITS + MAX_SUFFIX).find(|&end| {
             tail.get(end..)
-                .is_some_and(|next| next.is_empty() || parse_seconds(next, separator).is_some())
+                .is_some_and(|next| next.is_empty() || parse_seconds(next, separators).is_some())
         })?;
         let (value, next) = tail.split_at(end);
-        if let Some(fraction) = value.strip_prefix(b".") {
+        if let Some((&point, fraction)) = value.split_first()
+            && POINTS.contains(&point)
+        {
             let digits = fraction.iter().take_while(|b| b.is_ascii_digit()).count();
             return (1..=MAX_DIGITS).contains(&digits).then(|| Format {
-                separator,
+                separators,
+                point,
                 digits,
                 omit_zero: false,
                 suffix: &fraction[digits..],
@@ -188,7 +208,8 @@ fn detect(src: &[u8]) -> Option<Format<'_>> {
         rest = next;
     }
     Some(Format {
-        separator,
+        separators,
+        point: POINTS[0],
         digits: 0,
         omit_zero: false,
         suffix: suffix?,
@@ -196,10 +217,9 @@ fn detect(src: &[u8]) -> Option<Format<'_>> {
 }
 
 /// Seconds since 1970 of the `YYYY-MM-DD HH:MM:SS` that `src` starts with, and the rest.
-fn parse_seconds(src: &[u8], separator: u8) -> Option<(i64, &[u8])> {
+fn parse_seconds(src: &[u8], separators: [u8; 5]) -> Option<(i64, &[u8])> {
     let (text, rest) = src.split_first_chunk::<SECONDS_LEN>()?;
-    let punctuation = [text[4], text[7], text[10], text[13], text[16]];
-    if punctuation != [b'-', b'-', separator, b':', b':'] {
+    if SEPARATORS_AT.map(|at| text[at]) != separators {
         return None;
     }
     let (year, month, day) = (
@@ -272,7 +292,9 @@ fn write(out: &mut Vec<u8>, format: &Format<'_>, ticks: i64, time: i64) -> Optio
     }
     let time = seconds.rem_euclid(SECONDS_PER_DAY);
     let mut text = *b"0000-00-00 00:00:00";
-    text[10] = format.separator;
+    for (at, separator) in SEPARATORS_AT.into_iter().zip(format.separators) {
+        text[at] = separator;
+    }
     write_digits(&mut text[..4], year);
     write_digits(&mut text[5..7], month);
     write_digits(&mut text[8..10], day);
@@ -281,7 +303,7 @@ fn write(out: &mut Vec<u8>, format: &Format<'_>, ticks: i64, time: i64) -> Optio
     write_digits(&mut text[17..], time % 60);
     out.extend_from_slice(&text);
     if format.digits > 0 && !(format.omit_zero && fraction == 0) {
-        out.push(b'.');
+        out.push(format.point);
         let start = out.len();
         out.resize(start + format.digits, 0);
         write_digits(&mut out[start..], fraction);
@@ -409,6 +431,31 @@ mod tests {
     }
 
     #[test]
+    fn other_separators_are_times() {
+        for values in [
+            ["2017.12.14_17.49.58", "2017.12.14_17.49.59"],
+            ["2017/12/14 17:49:58", "2017/12/15 00:00:00"],
+            ["2017-12-14 17:49:58,123", "2017-12-14 17:49:58,000"],
+            ["2017-12-14_17-49-58", "2017-12-14_17-49-59"],
+            ["2017.12.14.17.49.58.5", "2017.12.14.17.49.59.5"],
+            ["2017:12:14 17:49:58", "2017:12:14 17:49:59"],
+        ] {
+            assert!(as_times(&values), "{values:?}");
+            assert!(starts_with_datetime(values[0].as_bytes()));
+        }
+        // Every value must have the same ones.
+        for values in [
+            ["2017.12.14_17.49.58", "2017.12.14 17.49.58"],
+            ["2017-12-14 17:49:58", "2017/12/14 17:49:58"],
+            ["2017-12-14 17:49:58,5", "2017-12-14 17:49:58.5"],
+            ["2017-12-14x17:49:58", "2017-12-14x17:49:58"],
+            ["2017012014017049058", "2017012014017049058"],
+        ] {
+            assert!(!as_times(&[values[0], values[1], values[0]]), "{values:?}");
+        }
+    }
+
+    #[test]
     fn a_zero_fraction_can_be_left_out() {
         let (none, some) = ("2023-02-02 17:50:52", "2023-02-02 17:50:52.832999");
         assert!(as_times(&[none, some, none]));
@@ -474,7 +521,8 @@ mod tests {
     #[test]
     fn picks_the_smaller_layout() {
         let format = Format {
-            separator: b' ',
+            separators: *b"-- ::",
+            point: b'.',
             digits: 6,
             omit_zero: false,
             suffix: b"",
@@ -507,17 +555,18 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut many_digits = good.clone();
-        many_digits[2] = 200;
+        many_digits[7] = 200;
         let mut long_suffix = good.clone();
-        long_suffix[4] = 255;
+        long_suffix[9] = 255;
         // The time in units of a second is a year far away.
         let mut far_away = good.clone();
-        far_away[2] = 0;
+        far_away[7] = 0;
         for bad in [
             &[][..],
             &[9],
             &[TEXT, 1, 2],
-            &[DATETIMES, b' ', 6],
+            &[DATETIMES, b'-', b'-'],
+            &good[..8],
             &many_digits,
             &long_suffix,
             &far_away,
