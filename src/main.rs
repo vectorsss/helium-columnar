@@ -138,8 +138,15 @@ enum Commands {
     /// Writes to `--out` file if specified, otherwise to stdout.
     #[command(arg_required_else_help = true)]
     InferSchema {
-        /// Input file (.csv / .json / .parquet / .avro / .avsc)
+        /// Input file (.csv / .json / .parquet / .avro / .avsc / .asn / .asn1)
         input: PathBuf,
+        /// The ASN.1 type to convert: a SEQUENCE or SET. Only for .asn / .asn1 inputs.
+        #[arg(long = "type", value_name = "NAME")]
+        type_name: Option<String>,
+        /// More ASN.1 modules that the input refers to: a file, or a directory of
+        /// .asn / .asn1 files. Can be given several times.
+        #[arg(long = "import", value_name = "PATH")]
+        imports: Vec<PathBuf>,
         /// Write schema JSON to this file (stdout if omitted)
         #[arg(long, value_name = "SCHEMA.json")]
         out: Option<PathBuf>,
@@ -340,10 +347,19 @@ fn main() {
         }),
         Commands::InferSchema {
             input,
+            type_name,
+            imports,
             out,
             delimiter,
-        } => parse_delimiter(&delimiter)
-            .and_then(|delim| cli::infer_schema::run(&input, out.as_deref(), delim)),
+        } => parse_delimiter(&delimiter).and_then(|delim| {
+            cli::infer_schema::run(
+                &input,
+                type_name.as_deref(),
+                &imports,
+                out.as_deref(),
+                delim,
+            )
+        }),
         Commands::OptimizeSchema {
             input,
             out,

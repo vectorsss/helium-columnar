@@ -11,11 +11,12 @@
 //! | `schema-csv` | `csv` | `csv::schema_from_csv` |
 //! | `schema-json` | `json` | `json::schema_from_json` |
 //! | `schema-parquet` | `parquet` | `parquet::schema_from_parquet` |
+//! | `schema-asn1` | `asn1` | `asn1::Asn1Modules::schema` (schemas only, no data) |
 //!
 //! Cargo.toml examples:
 //! ```toml
 //! # All adapters:
-//! helium-columnar = { version = "0.1", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet"] }
+//! helium-columnar = { version = "0.1", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
 //! # CSV only (no Avro):
 //! helium-columnar = { version = "0.1", default-features = false, features = ["schema-csv"] }
 //! ```
@@ -58,6 +59,12 @@ pub mod avro;
 /// Feature flag: `schema-csv`.
 #[cfg(feature = "schema-csv")]
 pub mod csv;
+
+/// ASN.1 modules → Helium [`crate::Schema`] converter.
+///
+/// Feature flag: `schema-asn1`.
+#[cfg(feature = "schema-asn1")]
+pub mod asn1;
 
 /// JSON / NDJSON type-inferrer.
 ///

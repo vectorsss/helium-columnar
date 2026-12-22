@@ -23,6 +23,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   `2023-02-02 17:50:52.832999` or `2017.12.14_17.49.58` as integers and gives back the
   same text; other strings use zstd as before. Version 0.1.0 cannot read files that use
   it.
+- `helium infer-schema records.asn --type SGWRecord --import modules/` and
+  `helium::schema::asn1` (feature `schema-asn1`) make a schema from ASN.1 modules, such
+  as those of the charging records in 3GPP TS 32.298. Reading the records themselves is
+  not supported yet.
 
 ## [0.1.0] — 2026-12-22
 
