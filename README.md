@@ -203,6 +203,12 @@ which are recognized. If such a header counts more records than there are, or sa
 records were lost before, the command prints a warning. A file with several kinds of
 records becomes one `Union` column. PER is not supported.
 
+With `--split`, every kind of record gets a file of its own, with a column per component:
+`-o cdr.he` gives `cdr.sGWRecord.he`, `cdr.pGWRecord.he` and so on. Such files are easier
+to query, but the order between records of different kinds is lost. Components that are a
+`CHOICE`, such as addresses, are still `Union` columns, which cannot be exported to
+Parquet.
+
 Times, IMSIs, IMEIs and phone numbers are bytes in the ASN.1 of 3GPP. They are recognized
 by the names of their types, such as `TimeStamp` and `MSISDN`, and become datetimes in UTC
 and text. What else the bytes say goes to a column next to them: `startTime_offset` is the

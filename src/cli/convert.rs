@@ -125,6 +125,8 @@ pub struct ConvertOptions<'a> {
     pub skip_unknown: bool,
     /// ASN.1 types of times and numbers to keep as bytes (BER import only).
     pub raw: &'a [String],
+    /// Write a file for every kind of record (BER import only).
+    pub split: bool,
 }
 
 /// Run the `convert` subcommand.
@@ -160,6 +162,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         type_name,
         skip_unknown,
         raw,
+        split,
     } = opts;
 
     // Resolve from / to formats.
@@ -175,9 +178,12 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         Fmt::from_path(output)?
     };
 
-    let ber_options = !asn1.is_empty() || type_name.is_some() || skip_unknown || !raw.is_empty();
+    let ber_options =
+        !asn1.is_empty() || type_name.is_some() || skip_unknown || !raw.is_empty() || split;
     if from != Fmt::Ber && ber_options {
-        bail!("--asn1, --type, --skip-unknown and --raw are only for BER inputs (--from ber)");
+        bail!(
+            "--asn1, --type, --skip-unknown, --raw and --split are only for BER inputs (--from ber)"
+        );
     }
 
     // Validate direction.
@@ -259,6 +265,9 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         Fmt::Ber => Some(ber_decoder(&opts)?),
         _ => None,
     };
+    if let (true, Some(decoder)) = (opts.split, &decoder) {
+        return super::split::run(&opts, decoder);
+    }
     let load_opts = super::loader::LoadOptions {
         delimiter,
         ber: decoder.as_ref(),
@@ -280,23 +289,8 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         bail!("convert: --bloom column '{name}' is not in the schema");
     }
 
-    write_output(output, |path| {
-        let registry = CoderRegistry::default();
-        let out_file = create(path, output)?;
-
-        let mut writer = if let Some(cat_dir) = catalog_dir {
-            // Catalog mode: emit a catalog-mode file and register schema as a side-effect.
-            let catalog = Catalog::open(cat_dir)
-                .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-            catalog
-                .open_writer(out_file, schema.clone(), &registry)
-                .context("initialising catalog-mode HeliumWriter")?
-        } else {
-            HeliumWriter::new(out_file, schema.clone(), &registry)
-                .context("initialising HeliumWriter")?
-        }
-        .with_bloom_filters(bloom)
-        .context("--bloom")?;
+    write_output(output, |out| {
+        let mut writer = open_writer(out, &schema, catalog_dir, bloom)?;
 
         let chunk_rows = stripe_rows.unwrap_or(0);
         if chunk_rows == 0 {
@@ -339,7 +333,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         writer.finish().context("finalising .he file")?;
         Ok(())
     })?;
-    eprintln!("wrote '{}'", output.display());
+    print_written(output, None);
     Ok(())
 }
 
@@ -359,7 +353,7 @@ fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
 /// Rows on which `--optimize` measures encodings: about one stripe, because a
 /// dictionary that pays off in a large stripe can cost space in a small one.
 /// Fewer than 10,000 rows say too little about the data.
-fn optimize_sample_rows(stripe_rows: Option<usize>) -> usize {
+pub fn optimize_sample_rows(stripe_rows: Option<usize>) -> usize {
     let most = super::optimize_schema::SAMPLE_ROWS;
     match stripe_rows {
         None | Some(0) => most,
@@ -367,41 +361,104 @@ fn optimize_sample_rows(stripe_rows: Option<usize>) -> usize {
     }
 }
 
-/// Let `write` create the output under a temporary name next to `output`, and
-/// move it there when it is complete. After a failure, `output` is as it was.
+/// Let `write` create the output, and put it in its place when it is complete. After a
+/// failure, `output` is as it was.
 fn write_output(
     output: &Path,
-    write: impl FnOnce(&Path) -> anyhow::Result<()>,
+    write: impl FnOnce(&Output) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    // Write through a symbolic link, not over it.
-    let target = output.canonicalize().unwrap_or_else(|_| output.to_owned());
-    let existing = std::fs::metadata(&target).ok();
-    let name = match (&existing, target.file_name()) {
+    let output = Output::new(output);
+    write(&output)?;
+    output.commit()
+}
+
+/// A file that is written under a temporary name next to its own, and moved there by
+/// [`Output::commit`]. Without that, the temporary file is deleted.
+pub struct Output {
+    /// The name that the user gave.
+    path: PathBuf,
+    target: PathBuf,
+    temporary: Option<PathBuf>,
+}
+
+impl Output {
+    pub fn new(path: &Path) -> Self {
+        // Write through a symbolic link, not over it.
+        let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         // Pipes and devices cannot be replaced.
-        (Some(m), _) if !m.is_file() => return write(&target),
-        (_, None) => return write(&target),
-        (_, Some(name)) => name.to_string_lossy(),
-    };
-    let temporary = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let result = write(&temporary).and_then(|()| {
-        if let Some(existing) = existing {
-            std::fs::set_permissions(&temporary, existing.permissions())?;
+        let replaceable = std::fs::metadata(&target).map_or(true, |m| m.is_file());
+        let temporary = target.file_name().filter(|_| replaceable).map(|name| {
+            let name = name.to_string_lossy();
+            target.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+        });
+        Self {
+            path: path.to_owned(),
+            target,
+            temporary,
         }
-        std::fs::rename(&temporary, &target)
-            .with_context(|| format!("creating output file '{}'", output.display()))
-    });
-    if result.is_err() {
-        // The first error is the one to report.
-        let _ = std::fs::remove_file(&temporary);
     }
-    result
+
+    /// Where to write.
+    fn path(&self) -> &Path {
+        self.temporary.as_ref().unwrap_or(&self.target)
+    }
+
+    fn create(&self) -> anyhow::Result<File> {
+        File::create(self.path())
+            .with_context(|| format!("creating output file '{}'", self.path.display()))
+    }
+
+    pub fn commit(mut self) -> anyhow::Result<()> {
+        let Some(temporary) = &self.temporary else {
+            return Ok(());
+        };
+        if let Ok(existing) = std::fs::metadata(&self.target) {
+            std::fs::set_permissions(temporary, existing.permissions())?;
+        }
+        std::fs::rename(temporary, &self.target)
+            .with_context(|| format!("creating output file '{}'", self.path.display()))?;
+        self.temporary = None;
+        Ok(())
+    }
 }
 
-fn create(path: &Path, output: &Path) -> anyhow::Result<File> {
-    File::create(path).with_context(|| format!("creating output file '{}'", output.display()))
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary {
+            // The error that led here is the one to report.
+            let _ = std::fs::remove_file(temporary);
+        }
+    }
 }
 
-fn write_columns(
+pub fn print_written(path: &Path, rows: Option<usize>) {
+    match rows {
+        Some(rows) => eprintln!("wrote '{}' ({rows} rows)", path.display()),
+        None => eprintln!("wrote '{}'", path.display()),
+    }
+}
+
+/// A writer for `output`; with a catalog, the schema is registered there.
+pub fn open_writer(
+    output: &Output,
+    schema: &Schema,
+    catalog_dir: Option<&Path>,
+    bloom: &[String],
+) -> anyhow::Result<HeliumWriter<File>> {
+    let registry = CoderRegistry::default();
+    let file = output.create()?;
+    let writer = if let Some(dir) = catalog_dir {
+        Catalog::open(dir)
+            .with_context(|| format!("opening catalog at '{}'", dir.display()))?
+            .open_writer(file, schema.clone(), &registry)
+            .context("initialising catalog-mode HeliumWriter")?
+    } else {
+        HeliumWriter::new(file, schema.clone(), &registry).context("initialising HeliumWriter")?
+    };
+    writer.with_bloom_filters(bloom).context("--bloom")
+}
+
+pub fn write_columns(
     writer: &mut HeliumWriter<File>,
     data: Vec<(String, LogicalType, LogicalColumn)>,
 ) -> anyhow::Result<()> {
@@ -449,10 +506,10 @@ fn export_he(
         .read_all()
         .with_context(|| format!("reading columns from '{}'", input.display()))?;
 
-    write_output(output, |path| {
+    write_output(output, |out| {
         match to_fmt {
             Fmt::Csv => {
-                let out_file = create(path, output)?;
+                let out_file = out.create()?;
                 let opts = helium::schema::csv::CsvWriteOptions {
                     strict: csv_strict,
                     delimiter,
@@ -461,12 +518,12 @@ fn export_he(
                     .with_context(|| format!("writing CSV to '{}'", output.display()))?;
             }
             Fmt::Json => {
-                let out_file = create(path, output)?;
+                let out_file = out.create()?;
                 helium::schema::json::write_json(&schema, &columns, out_file)
                     .with_context(|| format!("writing JSON to '{}'", output.display()))?;
             }
             Fmt::Parquet => {
-                let out_file = create(path, output)?;
+                let out_file = out.create()?;
                 helium::schema::parquet::write_parquet(&schema, &columns, out_file)
                     .with_context(|| format!("writing Parquet to '{}'", output.display()))?;
             }
@@ -477,7 +534,7 @@ fn export_he(
                 );
             }
             Fmt::Avro => {
-                helium::schema::write_avro_data(path, &schema, &columns)
+                helium::schema::write_avro_data(out.path(), &schema, &columns)
                     .with_context(|| format!("writing Avro to '{}'", output.display()))?;
             }
             Fmt::Ber => bail!("convert: writing BER is not supported"),

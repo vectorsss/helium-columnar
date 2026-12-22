@@ -44,7 +44,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use helium::optimizer::reshape_to_schema_type;
-use helium::schema::asn1::BerDecoder;
+use helium::schema::asn1::{BerDecoder, BerReader};
 use helium::{ColumnData, DataType, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16};
 
 /// A loaded dataset: column name, logical type, and data.
@@ -788,13 +788,18 @@ fn load_ber_data_chunked(
         }
         on_chunk(data)?;
     }
+    print_ber_warnings(&reader);
+    Ok(())
+}
+
+/// What a reader found to be missing or left out.
+pub fn print_ber_warnings<R: std::io::Read>(reader: &BerReader<'_, R>) {
     for warning in reader.warnings() {
         eprintln!("warning: {warning}");
     }
     for (place, count) in reader.skipped() {
         eprintln!("warning: skipped a tag that the type does not define: {place} ({count} times)");
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

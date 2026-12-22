@@ -479,6 +479,76 @@ mod cli {
     }
 
     #[test]
+    fn convert_splits_kinds_of_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+            T ::= CHOICE { call [0] Call, text [1] IA5String, other [2] Call }
+            Call ::= SEQUENCE { id [0] INTEGER, to [1] IA5String OPTIONAL }
+            END";
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        let input: Vec<u8> = (0..5)
+            .flat_map(|i| hex(&format!("A0(80(0{i}) 81(41)) 81(4{i})")))
+            .collect();
+        std::fs::write(dir.path().join("in.ber"), &input).unwrap();
+        std::fs::write(dir.path().join("empty.ber"), "").unwrap();
+        std::fs::write(dir.path().join("cut.ber"), &input[..input.len() - 1]).unwrap();
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|f| f.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.contains(".he"))
+                .collect();
+            names.sort();
+            names.join(" ")
+        };
+        let split = |input: &str, more: &[&str]| {
+            let args = ["convert", input, "-o", "o.he", "--asn1", "m.asn", "--split"];
+            helium(&dir, &[&args[..], more].concat())
+        };
+
+        // Nothing is left behind after an error.
+        split("cut.ber", &[])
+            .failure()
+            .stderr(contains("record 10"));
+        split("in.ber", &["--bloom", "nope"])
+            .failure()
+            .stderr(contains("nope"));
+        split("in.ber", &["--type", "Call"])
+            .failure()
+            .stderr(contains("CHOICE"));
+        split("empty.ber", &[])
+            .success()
+            .stderr(contains("no records"));
+        assert_eq!(files(), "");
+
+        for more in [
+            &[][..],
+            &["--stripe-rows", "2", "--bloom", "to"],
+            &["--optimize"],
+            &["--catalog", "catalog"],
+        ] {
+            split("in.ber", more)
+                .success()
+                .stderr(contains("o.call.he' (5 rows)").and(contains("o.text.he' (5 rows)")));
+            assert_eq!(files(), "o.call.he o.text.he");
+            for (name, column) in [("call", "id"), ("text", "text")] {
+                let input = format!("o.{name}.he");
+                let mut args = vec!["convert", input.as_str(), "-o", "out.csv"];
+                if more.contains(&"--catalog") {
+                    args.extend(more);
+                }
+                helium(&dir, &args).success();
+                let csv = std::fs::read_to_string(dir.path().join("out.csv")).unwrap();
+                let expected = match column {
+                    "id" => "id,to\n0,A\n1,A\n2,A\n3,A\n4,A\n",
+                    _ => "text\n@\nA\nB\nC\nD\n",
+                };
+                assert_eq!(csv, expected, "{more:?}");
+            }
+        }
+    }
+
+    #[test]
     fn convert_explains_what_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("in.ber"), file()).unwrap();
@@ -643,6 +713,51 @@ fn times_and_numbers_as_bytes() {
     let decoder = decoder("IMPLICIT TAGS", other);
     let row = read(&decoder, &hex("30(80(05) 81(3132))")).unwrap();
     assert_eq!(row, ["5 \"12\""]);
+}
+
+#[test]
+fn records_by_type() {
+    let decoder = decoder(
+        "IMPLICIT TAGS",
+        "T ::= CHOICE { a [0] SEQUENCE { x [0] INTEGER }, b [1] INTEGER, ...,
+                        c [2] SEQUENCE { y [0] CHOICE { z [0] NULL } } }",
+    )
+    .skip_unknown(true);
+    let types: Vec<String> = decoder
+        .record_types()
+        .iter()
+        .map(|(name, schema)| format!("{name} {}", schema.columns[0].name))
+        .collect();
+    assert_eq!(types, ["a x", "b b", "c y"]);
+
+    let file = hex("A0(80(01)) 81(0A) A0(80(02)) A9(00) A0(80(03)) A2(A0(80())) 81(0B)");
+    let chunks = |rows| {
+        let mut reader = decoder.reader(&file[..]);
+        let mut chunks = Vec::new();
+        while let Some((kind, columns)) = reader.next_chunk_of_one_type(rows).unwrap() {
+            assert_eq!(columns.len(), decoder.record_types()[kind].1.columns.len());
+            let column = &columns[0];
+            let rows: Vec<String> = (0..column.row_count()).map(|r| show(column, r)).collect();
+            chunks.push(format!(
+                "{} {}",
+                decoder.record_types()[kind].0,
+                rows.join(",")
+            ));
+        }
+        assert_eq!(reader.skipped().values().sum::<u64>(), 1);
+        chunks.join("; ")
+    };
+    assert_eq!(chunks(0), "a 1,2,3; b 10,11; c z:true");
+    assert_eq!(chunks(2), "a 1,2; b 10,11; a 3; c z:true");
+    assert_eq!(chunks(1), "a 1; b 10; a 2; a 3; c z:true; b 11");
+
+    let single = sequence();
+    assert!(single.record_types().is_empty());
+    assert!(single.reader(&[][..]).next_chunk_of_one_type(0).is_err());
+}
+
+fn sequence() -> BerDecoder {
+    decoder("", "T ::= SEQUENCE { a INTEGER }")
 }
 
 /// A file of TS 32.297: its header, and a header before every record.
