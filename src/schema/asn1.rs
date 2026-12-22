@@ -2,8 +2,9 @@
 //!
 //! ASN.1 describes the records of many telecom systems, for example the charging
 //! records of 3GPP TS 32.298. [`crate::schema::asn1::Asn1Modules`] reads the text of such modules and
-//! converts one of their `SEQUENCE` or `SET` types to a schema with a column per
-//! component. This module reads type definitions only, not encoded records.
+//! converts one of their types to a schema: a `SEQUENCE` or `SET` gives a column per
+//! component, a `CHOICE` one column. [`crate::schema::asn1::BerDecoder`] reads records of such a type that
+//! are encoded with BER or DER.
 //!
 //! ```
 //! use helium::schema::asn1::Asn1Modules;
@@ -32,7 +33,8 @@
 //! | `INTEGER` | `I64`; `U64` or `Binary` when its range needs it |
 //! | `ENUMERATED` | `I64`, the number and not the name |
 //! | `REAL` | `F64` |
-//! | `OCTET STRING`, `BIT STRING` | `Binary` |
+//! | `OCTET STRING` | `Binary` |
+//! | `BIT STRING` | `Binary`; the first byte is the number of unused bits at the end |
 //! | `OBJECT IDENTIFIER`, `RELATIVE-OID` | `Utf8` |
 //! | `UTF8String`, `IA5String`, `GraphicString` and similar | `Utf8` |
 //! | `TeletexString`, `T61String`, `VideotexString` | `Binary` |
@@ -58,6 +60,10 @@ use crate::{
 };
 
 use super::encodings::default_encodings;
+
+mod ber;
+
+pub use ber::{BerDecoder, BerReader};
 
 /// Types a conversion may visit. References can make a short module expand to an
 /// exponential number of columns.
@@ -205,7 +211,8 @@ impl Asn1Modules {
         Ok(())
     }
 
-    /// Convert a `SEQUENCE` or `SET` type to a schema with a column per component.
+    /// Convert a type to a schema: a column per component of a `SEQUENCE` or `SET`, or
+    /// one column with the name of the type for a `CHOICE`.
     ///
     /// `type_name` is `Type` or `Module.Type`. Without a module, the first added
     /// module that defines the type is used.
@@ -215,109 +222,59 @@ impl Asn1Modules {
     /// [`HeliumError::Schema`] if the type is unknown or of another kind, if it needs
     /// a module that was not added, or if it uses unsupported syntax.
     pub fn schema(&self, type_name: &str) -> Result<Schema> {
-        let (mut module, mut name) = self.find(type_name)?;
-        let mut seen = HashSet::new();
-        let kind = loop {
-            if !seen.insert((module, name.clone())) {
-                return Err(schema_error(type_name, "the type is defined by itself"));
-            }
-            match self.definition(module, &name)?.kind {
-                Kind::Reference {
-                    module: from,
-                    name: target,
-                } => match self.resolve(module, from.as_deref(), &target)? {
-                    Resolved::Found(next) => (module, name) = (next, target),
-                    Resolved::Missing(missing) => {
-                        return Err(missing_modules(
-                            type_name,
-                            &BTreeMap::from([(missing, BTreeSet::from([target]))]),
-                        ));
-                    }
-                },
-                other => break other,
-            }
-        };
-        let components = match kind {
-            Kind::Struct(components) => components,
-            Kind::Choice(components) => {
-                let names: Vec<&str> = components
-                    .iter()
-                    .filter_map(|c| match c {
-                        Component::Field(f) => match &f.field_type.kind {
-                            Kind::Reference { name, .. } => Some(name.as_str()),
-                            _ => None,
-                        },
-                        Component::Of(_) => None,
-                    })
-                    .collect();
-                return Err(schema_error(
-                    type_name,
-                    format!(
-                        "a CHOICE has no columns of its own; convert one of its types: {}",
-                        names.join(", ")
-                    ),
-                ));
-            }
-            _ => {
-                return Err(schema_error(
-                    type_name,
-                    "only a SEQUENCE or SET can become a schema",
-                ));
-            }
-        };
-        let mut converter = Converter::new(self);
-        converter.active.push((module, name));
-        let fields = converter.fields(module, components, 0)?;
-        converter.finish(type_name)?;
-        if fields.is_empty() {
-            return Err(schema_error(type_name, "the type has no components"));
-        }
-        let schema = Schema::new(
-            fields
-                .into_iter()
-                .map(|f| ColumnSpec::new(f.name, f.logical_type, f.encodings))
-                .collect(),
-        );
-        schema.validate()?;
-        Ok(schema)
+        node_schema(type_name, &self.node(type_name)?)
     }
 
     /// Convert any type to a [`LogicalType`]. See [`Asn1Modules::schema`] for
     /// `type_name` and the errors.
     pub fn logical_type(&self, type_name: &str) -> Result<LogicalType> {
-        let (module, name) = self.find(type_name)?;
-        let mut converter = Converter::new(self);
-        let logical_type = converter.named(module, name, None, 0)?;
-        converter.finish(type_name)?;
-        Ok(logical_type)
+        Ok(self.node(type_name)?.logical_type())
     }
 
-    /// The `SEQUENCE` and `SET` types of the first module that are not part of another
-    /// one: usually the records that a file contains.
-    pub fn record_types(&self) -> Vec<String> {
-        let Some(module) = self.modules.first() else {
+    /// A decoder for records of a type, encoded with BER or DER. See
+    /// [`Asn1Modules::schema`] for `type_name` and the errors.
+    pub fn ber_decoder(&self, type_name: &str) -> Result<BerDecoder> {
+        BerDecoder::new(type_name, &self.node(type_name)?)
+    }
+
+    /// The `SEQUENCE`, `SET` and `CHOICE` types of the first module that no other type
+    /// uses: usually what a file contains.
+    pub fn file_types(&self) -> Vec<String> {
+        let Some(first) = self.modules.first() else {
             return Vec::new();
         };
-        let mut names: Vec<&String> = module.definitions.keys().collect();
-        names.sort_by_key(|n| module.definitions.get(*n).map(|d| d.start));
-        let parsed: Vec<(&String, Kind)> = names
-            .into_iter()
-            .filter_map(|n| Some((n, self.definition(0, n).ok()?.kind)))
-            .collect();
         let mut used = HashSet::new();
-        for (_, kind) in &parsed {
-            // A CHOICE often lists the records of a file.
-            if !matches!(kind, Kind::Choice(_)) {
-                kind.references(&mut |name| {
-                    used.insert(name.to_string());
+        let mut found = Vec::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            for (name, definition) in &module.definitions {
+                let Ok(parsed) = self.definition(index, name) else {
+                    continue;
+                };
+                parsed.kind.references(&mut |other| {
+                    // A type that contains itself can still be the outer one.
+                    if other != name {
+                        used.insert(other.to_string());
+                    }
                 });
+                if index == 0 && matches!(parsed.kind, Kind::Struct(_) | Kind::Choice(_)) {
+                    found.push((definition.start, name));
+                }
             }
         }
-        parsed
-            .iter()
-            .filter(|(name, kind)| matches!(kind, Kind::Struct(_)) && !used.contains(*name))
-            .map(|(name, _)| (*name).clone())
+        found.sort();
+        found
+            .into_iter()
+            .filter(|(_, name)| first.definitions.contains_key(*name) && !used.contains(*name))
+            .map(|(_, name)| name.clone())
             .collect()
+    }
+
+    fn node(&self, type_name: &str) -> Result<Node> {
+        let (module, name) = self.find(type_name)?;
+        let mut converter = Converter::new(self);
+        let node = converter.named(module, name, None, 0)?;
+        converter.finish(type_name)?;
+        Ok(node)
     }
 
     fn find(&self, type_name: &str) -> Result<(usize, String)> {
@@ -424,6 +381,7 @@ fn missing_modules(type_name: &str, missing: &BTreeMap<String, BTreeSet<String>>
 #[derive(Debug, Clone)]
 struct Module {
     name: String,
+    tagging: Tagging,
     /// Imported name → module it comes from.
     imports: HashMap<String, String>,
     definitions: HashMap<String, Definition>,
@@ -433,7 +391,8 @@ struct Module {
 
 impl Module {
     fn same_text(&self, other: &Self) -> bool {
-        self.tokens.len() == other.tokens.len()
+        self.tagging == other.tagging
+            && self.tokens.len() == other.tokens.len()
             && self
                 .tokens
                 .iter()
@@ -454,9 +413,43 @@ struct Definition {
 /// Lowest and highest value of an `INTEGER`; `None` is unlimited.
 type Range = (Option<i128>, Option<i128>);
 
+/// How a tag without `IMPLICIT` or `EXPLICIT` applies in a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tagging {
+    Explicit,
+    Implicit,
+    Automatic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Universal,
+    Application,
+    Context,
+    Private,
+}
+
+/// `number` is `None` if the module gives the name of a value instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tag {
+    class: Class,
+    number: Option<u32>,
+}
+
+/// A tag in front of a type, such as `[1] IMPLICIT`.
+#[derive(Debug, Clone, Copy)]
+struct Prefix {
+    tag: Tag,
+    explicit: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 struct Type {
+    /// From the outside to the inside.
+    prefixes: Vec<Prefix>,
     kind: Kind,
+    /// The number of its own tag. `None` for types that have no own tag.
+    universal: Option<u32>,
     range: Option<Range>,
 }
 
@@ -516,7 +509,133 @@ struct Field {
 }
 
 // ---------------------------------------------------------------------------
-// Conversion to Helium types
+// Types with all references followed
+// ---------------------------------------------------------------------------
+
+/// The source of both the Helium type and the decoder, so that they agree.
+#[derive(Debug)]
+struct Node {
+    /// From the outside to the inside. The last one belongs to the content itself,
+    /// except for `Choice` and `Open`, which have no tag of their own.
+    tags: Vec<Tag>,
+    kind: NodeKind,
+}
+
+#[derive(Debug)]
+enum NodeKind {
+    Bool,
+    Null,
+    I64,
+    U64,
+    /// An `INTEGER` of any size.
+    BigInteger,
+    Real,
+    /// With the universal tag of its type.
+    Text(u32),
+    /// With the universal tag of its type.
+    Bytes(u32),
+    /// Any type; its whole encoding is the value.
+    Open,
+    Struct(Vec<NodeField>),
+    Choice(Vec<NodeField>),
+    List(Box<Node>),
+}
+
+#[derive(Debug)]
+struct NodeField {
+    name: String,
+    node: Node,
+    nullable: bool,
+    extension: bool,
+}
+
+impl Node {
+    fn add_tag(&mut self, tag: Tag, explicit: bool) {
+        match self.tags.first_mut() {
+            Some(outer) if !explicit => *outer = tag,
+            // A type without a tag has none to replace.
+            _ => self.tags.insert(0, tag),
+        }
+    }
+
+    fn logical_type(&self) -> LogicalType {
+        match &self.kind {
+            NodeKind::Bool | NodeKind::Null => LogicalType::Bool,
+            NodeKind::I64 => primitive(DataType::I64),
+            NodeKind::U64 => primitive(DataType::U64),
+            NodeKind::Real => primitive(DataType::F64),
+            NodeKind::Text(_) => LogicalType::Utf8,
+            NodeKind::BigInteger | NodeKind::Bytes(_) | NodeKind::Open => LogicalType::Binary,
+            // Keep what a later version may put here.
+            NodeKind::Struct(fields) if fields.is_empty() => LogicalType::Binary,
+            NodeKind::Struct(fields) => LogicalType::Struct {
+                fields: fields
+                    .iter()
+                    .map(|field| {
+                        let logical_type = field.logical_type();
+                        let encodings = default_encodings(&logical_type);
+                        FieldSpec::new(field.name.clone(), logical_type, encodings)
+                    })
+                    .collect(),
+            },
+            NodeKind::Choice(fields) => LogicalType::Union {
+                variants: fields
+                    .iter()
+                    .map(|field| (field.name.clone(), field.logical_type()))
+                    .collect(),
+            },
+            NodeKind::List(inner) => LogicalType::List {
+                inner: Box::new(inner.logical_type()),
+            },
+        }
+    }
+}
+
+impl NodeField {
+    fn logical_type(&self) -> LogicalType {
+        let inner = self.node.logical_type();
+        if self.nullable {
+            LogicalType::Nullable {
+                inner: Box::new(inner),
+            }
+        } else {
+            inner
+        }
+    }
+}
+
+/// See [`Asn1Modules::schema`].
+fn node_schema(type_name: &str, node: &Node) -> Result<Schema> {
+    let column = |name: &str, logical_type: LogicalType| {
+        let encodings = default_encodings(&logical_type);
+        ColumnSpec::new(name, logical_type, encodings)
+    };
+    let columns = match &node.kind {
+        NodeKind::Struct(fields) if fields.is_empty() => {
+            return Err(schema_error(type_name, "the type has no components"));
+        }
+        NodeKind::Struct(fields) => fields
+            .iter()
+            .map(|f| column(&f.name, f.logical_type()))
+            .collect(),
+        NodeKind::Choice(_) => {
+            let name = type_name.rsplit('.').next().unwrap_or(type_name);
+            vec![column(name, node.logical_type())]
+        }
+        _ => {
+            return Err(schema_error(
+                type_name,
+                "only a SEQUENCE, SET or CHOICE can become a schema",
+            ));
+        }
+    };
+    let schema = Schema::new(columns);
+    schema.validate()?;
+    Ok(schema)
+}
+
+// ---------------------------------------------------------------------------
+// Following references
 // ---------------------------------------------------------------------------
 
 struct Converter<'a> {
@@ -553,7 +672,7 @@ impl<'a> Converter<'a> {
         name: String,
         range: Option<Range>,
         depth: usize,
-    ) -> Result<LogicalType> {
+    ) -> Result<Node> {
         let key = (module, name);
         if self.active.contains(&key) {
             return Err(schema_error(
@@ -563,9 +682,9 @@ impl<'a> Converter<'a> {
         }
         let parsed = self.modules.definition(module, &key.1)?;
         self.active.push(key);
-        let logical_type = self.convert(module, parsed, range, depth + 1);
+        let node = self.convert(module, parsed, range, depth + 1);
         self.active.pop();
-        logical_type
+        node
     }
 
     /// `outer` is the range given where the type is used; it replaces its own.
@@ -575,49 +694,64 @@ impl<'a> Converter<'a> {
         parsed: Type,
         outer: Option<Range>,
         depth: usize,
-    ) -> Result<LogicalType> {
+    ) -> Result<Node> {
         self.visited += 1;
         if self.visited > MAX_TYPES || depth > MAX_DEPTH {
             let name = self.active.last().map_or("<root>", |(_, name)| name);
             return Err(schema_error(name, "the type is too large or too deep"));
         }
         let range = outer.or(parsed.range);
-        Ok(match parsed.kind {
-            Kind::Bool | Kind::Null => LogicalType::Bool,
-            Kind::Integer => integer_type(range),
-            Kind::Enumerated => primitive(DataType::I64),
-            Kind::Real => primitive(DataType::F64),
-            Kind::Text => LogicalType::Utf8,
-            Kind::Bytes => LogicalType::Binary,
-            Kind::Struct(components) => {
-                let fields = self.fields(module, components, depth)?;
-                if fields.is_empty() {
-                    // Keep what a later version may put here.
-                    LogicalType::Binary
-                } else {
-                    LogicalType::Struct { fields }
-                }
+        let kind = match (parsed.kind, parsed.universal) {
+            (Kind::Bool, _) => NodeKind::Bool,
+            (Kind::Null, _) => NodeKind::Null,
+            (Kind::Integer, _) => integer_kind(range),
+            (Kind::Enumerated, _) => NodeKind::I64,
+            (Kind::Real, _) => NodeKind::Real,
+            (Kind::Text, Some(tag)) => NodeKind::Text(tag),
+            (Kind::Bytes, Some(tag)) => NodeKind::Bytes(tag),
+            (Kind::Text | Kind::Bytes, None) => NodeKind::Open,
+            (Kind::Struct(components), _) => {
+                NodeKind::Struct(self.fields(module, components, depth)?)
             }
-            Kind::Choice(components) => LogicalType::Union {
-                variants: self
-                    .fields(module, components, depth)?
-                    .into_iter()
-                    .map(|field| (field.name, field.logical_type))
-                    .collect(),
-            },
-            Kind::List(inner) => LogicalType::List {
-                inner: Box::new(self.convert(module, *inner, None, depth + 1)?),
-            },
-            Kind::Reference { module: from, name } => {
-                match self.modules.resolve(module, from.as_deref(), &name)? {
+            (Kind::Choice(components), _) => {
+                NodeKind::Choice(self.fields(module, components, depth)?)
+            }
+            (Kind::List(inner), _) => {
+                NodeKind::List(Box::new(self.convert(module, *inner, None, depth + 1)?))
+            }
+            (Kind::Reference { module: from, name }, _) => {
+                let mut node = match self.modules.resolve(module, from.as_deref(), &name)? {
                     Resolved::Found(target) => self.named(target, name, range, depth)?,
                     Resolved::Missing(source) => {
                         self.missing.entry(source).or_default().insert(name);
-                        LogicalType::Binary
+                        Node {
+                            tags: Vec::new(),
+                            kind: NodeKind::Open,
+                        }
                     }
-                }
+                };
+                self.add_tags(module, &mut node, &parsed.prefixes)?;
+                return Ok(node);
             }
-        })
+        };
+        let own = parsed.universal.map(|number| Tag {
+            class: Class::Universal,
+            number: Some(number),
+        });
+        let mut node = Node {
+            tags: own.into_iter().collect(),
+            kind,
+        };
+        self.add_tags(module, &mut node, &parsed.prefixes)?;
+        Ok(node)
+    }
+
+    fn add_tags(&self, module: usize, node: &mut Node, prefixes: &[Prefix]) -> Result<()> {
+        let default = self.modules.module(module)?.tagging == Tagging::Explicit;
+        for prefix in prefixes.iter().rev() {
+            node.add_tag(prefix.tag, prefix.explicit.unwrap_or(default));
+        }
+        Ok(())
     }
 
     /// The components of a `SEQUENCE`, `SET` or `CHOICE`.
@@ -626,21 +760,45 @@ impl<'a> Converter<'a> {
         module: usize,
         components: Vec<Component>,
         depth: usize,
-    ) -> Result<Vec<FieldSpec>> {
+    ) -> Result<Vec<NodeField>> {
+        let automatic = self.modules.module(module)?.tagging == Tagging::Automatic
+            && !components
+                .iter()
+                .any(|c| matches!(c, Component::Field(f) if !f.field_type.prefixes.is_empty()));
+        let mut fields = self.untagged_fields(module, components, depth)?;
+        if automatic {
+            // Components after `...` are numbered last, also if others follow them.
+            let (last, first): (Vec<_>, Vec<_>) = fields.iter_mut().partition(|f| f.extension);
+            for (field, number) in first.into_iter().chain(last).zip(0..) {
+                let tag = Tag {
+                    class: Class::Context,
+                    number: Some(number),
+                };
+                field.node.add_tag(tag, false);
+            }
+        }
+        Ok(fields)
+    }
+
+    /// The components without the tags that `AUTOMATIC TAGS` gives them.
+    fn untagged_fields(
+        &mut self,
+        module: usize,
+        components: Vec<Component>,
+        depth: usize,
+    ) -> Result<Vec<NodeField>> {
         let mut fields = Vec::with_capacity(components.len());
         for component in components {
             match component {
                 Component::Field(field) => {
-                    let is_null = self.is_null(module, &field.field_type.kind);
-                    let mut logical_type =
-                        self.convert(module, field.field_type, None, depth + 1)?;
-                    if (field.optional || field.extension) && !is_null {
-                        logical_type = LogicalType::Nullable {
-                            inner: Box::new(logical_type),
-                        };
-                    }
-                    let encodings = default_encodings(&logical_type);
-                    fields.push(FieldSpec::new(field.name, logical_type, encodings));
+                    let node = self.convert(module, field.field_type, None, depth + 1)?;
+                    fields.push(NodeField {
+                        name: field.name,
+                        nullable: (field.optional || field.extension)
+                            && !matches!(node.kind, NodeKind::Null),
+                        node,
+                        extension: field.extension,
+                    });
                 }
                 Component::Of(source) => {
                     fields.extend(self.components_of(module, source, depth)?);
@@ -656,7 +814,7 @@ impl<'a> Converter<'a> {
         module: usize,
         source: Type,
         depth: usize,
-    ) -> Result<Vec<FieldSpec>> {
+    ) -> Result<Vec<NodeField>> {
         self.visited += 1;
         if self.visited > MAX_TYPES || depth > MAX_DEPTH {
             return Err(schema_error(
@@ -667,7 +825,7 @@ impl<'a> Converter<'a> {
         match source.kind {
             Kind::Struct(mut components) => {
                 components.retain(|c| !matches!(c, Component::Field(f) if f.extension));
-                self.fields(module, components, depth + 1)
+                self.untagged_fields(module, components, depth + 1)
             }
             Kind::Reference { module: from, name } => {
                 match self.modules.resolve(module, from.as_deref(), &name)? {
@@ -687,43 +845,22 @@ impl<'a> Converter<'a> {
             )),
         }
     }
-
-    /// Whether a type is `NULL`, also through references.
-    fn is_null(&self, module: usize, kind: &Kind) -> bool {
-        let mut module = module;
-        let mut kind = kind.clone();
-        for _ in 0..MAX_DEPTH {
-            let Kind::Reference { module: from, name } = &kind else {
-                break;
-            };
-            let Ok(Resolved::Found(target)) = self.modules.resolve(module, from.as_deref(), name)
-            else {
-                return false;
-            };
-            let Ok(parsed) = self.modules.definition(target, name) else {
-                return false;
-            };
-            module = target;
-            kind = parsed.kind;
-        }
-        matches!(kind, Kind::Null)
-    }
 }
 
 fn primitive(data_type: DataType) -> LogicalType {
     LogicalType::Primitive { data_type }
 }
 
-fn integer_type(range: Option<Range>) -> LogicalType {
+fn integer_kind(range: Option<Range>) -> NodeKind {
     let (low, high) = range.unwrap_or((None, None));
     let above = high.is_some_and(|v| v > i128::from(i64::MAX));
     let below = low.is_some_and(|v| v < i128::from(i64::MIN));
     if !above && !below {
-        primitive(DataType::I64)
+        NodeKind::I64
     } else if low.is_some_and(|v| v >= 0) && high.is_some_and(|v| v <= i128::from(u64::MAX)) {
-        primitive(DataType::U64)
+        NodeKind::U64
     } else {
-        LogicalType::Binary
+        NodeKind::BigInteger
     }
 }
 
@@ -1000,9 +1137,17 @@ impl<'a> Reader<'a> {
         if depth > MAX_NESTED_DEPTH {
             return Err(self.error("the type is nested too deeply"));
         }
+        let mut prefixes = Vec::new();
         while self.is_symbol('[') {
-            self.skip_brackets()?;
-            let _ = self.take_word("IMPLICIT") || self.take_word("EXPLICIT");
+            let tag = read_tag(self.skip_brackets()?);
+            let explicit = if self.take_word("EXPLICIT") {
+                Some(true)
+            } else if self.take_word("IMPLICIT") {
+                Some(false)
+            } else {
+                None
+            };
+            prefixes.push(Prefix { tag, explicit });
         }
         let Some(Token::Word(word)) = self.peek() else {
             return Err(self.error("expected a type"));
@@ -1100,7 +1245,14 @@ impl<'a> Reader<'a> {
         while self.is_symbol('(') {
             range = read_range(self.skip_brackets()?).or(range);
         }
-        Ok(Type { kind, range })
+        // `CLASS.&field` starts with a type name and has no tag.
+        let universal = universal_tag(word);
+        Ok(Type {
+            prefixes,
+            kind,
+            universal,
+            range,
+        })
     }
 
     /// The rest of a reference: `Type`, `Module.Type` or `CLASS.&field`.
@@ -1187,6 +1339,61 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The tag that a type has by itself.
+fn universal_tag(word: &str) -> Option<u32> {
+    Some(match word {
+        "BOOLEAN" => 1,
+        "INTEGER" => 2,
+        "BIT" => 3,
+        "OCTET" => 4,
+        "NULL" => 5,
+        "OBJECT" => 6,
+        "ObjectDescriptor" => 7,
+        "EXTERNAL" | "INSTANCE" => 8,
+        "REAL" => 9,
+        "ENUMERATED" => 10,
+        "EMBEDDED" => 11,
+        "UTF8String" => 12,
+        "RELATIVE-OID" => 13,
+        "TIME" => 14,
+        "SEQUENCE" => 16,
+        "SET" => 17,
+        "NumericString" => 18,
+        "PrintableString" => 19,
+        "TeletexString" | "T61String" => 20,
+        "VideotexString" => 21,
+        "IA5String" => 22,
+        "UTCTime" => 23,
+        "GeneralizedTime" => 24,
+        "GraphicString" => 25,
+        "VisibleString" | "ISO646String" => 26,
+        "GeneralString" => 27,
+        "UniversalString" => 28,
+        "CHARACTER" => 29,
+        "BMPString" => 30,
+        "DATE" => 31,
+        "TIME-OF-DAY" => 32,
+        "DATE-TIME" => 33,
+        "DURATION" => 34,
+        _ => return None,
+    })
+}
+
+/// Read what is between the brackets of a tag, such as `APPLICATION 5`.
+fn read_tag(tokens: &[Spanned]) -> Tag {
+    let class = match tokens.first().map(|t| &t.token) {
+        Some(Token::Word(w)) if w == "UNIVERSAL" => Class::Universal,
+        Some(Token::Word(w)) if w == "APPLICATION" => Class::Application,
+        Some(Token::Word(w)) if w == "PRIVATE" => Class::Private,
+        _ => Class::Context,
+    };
+    let number = match tokens.last().map(|t| &t.token) {
+        Some(Token::Number(n)) => u32::try_from(*n).ok(),
+        _ => None,
+    };
+    Tag { class, number }
+}
+
 /// The range of a constraint such as `0..255` or `1 | 5..MAX`. `None` for all others,
 /// also when more values can be added (`...`).
 fn read_range(tokens: &[Spanned]) -> Option<Range> {
@@ -1222,7 +1429,13 @@ fn read_module(reader: &mut Reader<'_>) -> Result<Module> {
         reader.skip_brackets()?;
     }
     reader.expect_word("DEFINITIONS")?;
-    while matches!(reader.peek(), Some(Token::Word(_))) {
+    let mut tagging = Tagging::Explicit;
+    while let Some(Token::Word(word)) = reader.peek() {
+        match word.as_str() {
+            "IMPLICIT" => tagging = Tagging::Implicit,
+            "AUTOMATIC" => tagging = Tagging::Automatic,
+            _ => {}
+        }
         reader.at += 1;
     }
     if reader.peek() != Some(&Token::Assign) {
@@ -1265,6 +1478,7 @@ fn read_module(reader: &mut Reader<'_>) -> Result<Module> {
     let definitions = find_definitions(&tokens, body.at);
     Ok(Module {
         name,
+        tagging,
         imports,
         definitions,
         tokens,

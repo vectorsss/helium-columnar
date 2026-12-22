@@ -7,7 +7,9 @@
 //! | `csv` | `.csv` | Yes | Yes |
 //! | `json` | `.json`, `.ndjson` | Yes | Yes |
 //! | `parquet` | `.parquet` | Yes | Yes |
+//! | `avro` | `.avro` | Yes | Yes |
 //! | `avsc` | `.avsc` | Yes (schema-only) | No |
+//! | `ber` | `.ber`, `.der` | Yes, with `--asn1` | No |
 //! | `he` | `.he` | Yes | Yes |
 //!
 //! # Direction inference
@@ -22,10 +24,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use helium::catalog::Catalog;
+use helium::schema::asn1::BerDecoder;
 use helium::{CoderRegistry, HeliumReader, HeliumWriter, LogicalColumn, LogicalType, Schema};
 
 // ---------------------------------------------------------------------------
@@ -42,6 +45,8 @@ pub enum Fmt {
     AvroSchema,
     /// Avro Object Container Format (`.avro`). Both import and export supported.
     Avro,
+    /// Records in BER or DER. Import only, with the ASN.1 modules that describe them.
+    Ber,
     He,
 }
 
@@ -54,10 +59,11 @@ impl Fmt {
             "parquet" => Ok(Self::Parquet),
             "avsc" => Ok(Self::AvroSchema),
             "avro" => Ok(Self::Avro),
+            "ber" | "der" => Ok(Self::Ber),
             "he" | "helium" => Ok(Self::He),
             other => bail!(
                 "convert: unknown format '{other}'; \
-                 supported formats are: csv, json, parquet, avsc, avro, he"
+                 supported formats are: csv, json, parquet, avsc, avro, ber, he"
             ),
         }
     }
@@ -75,11 +81,12 @@ impl Fmt {
             "parquet" => Ok(Self::Parquet),
             "avsc" => Ok(Self::AvroSchema),
             "avro" => Ok(Self::Avro),
+            "ber" | "der" => Ok(Self::Ber),
             "he" => Ok(Self::He),
             other => bail!(
                 "convert: cannot infer format from extension '.{other}'; \
                  use --from or --to to specify the format. \
-                 Supported formats: csv, json, parquet, avsc, avro, he"
+                 Supported formats: csv, json, parquet, avsc, avro, ber, he"
             ),
         }
     }
@@ -110,6 +117,12 @@ pub struct ConvertOptions<'a> {
     pub bloom: &'a [String],
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
+    /// ASN.1 modules, as files and directories (BER import only).
+    pub asn1: &'a [PathBuf],
+    /// The ASN.1 type of the records (BER import only).
+    pub type_name: Option<&'a str>,
+    /// Leave out values that the modules do not define (BER import only).
+    pub skip_unknown: bool,
 }
 
 /// Run the `convert` subcommand.
@@ -141,6 +154,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         stripe_rows,
         bloom,
         delimiter,
+        asn1,
+        type_name,
+        skip_unknown,
     } = opts;
 
     // Resolve from / to formats.
@@ -155,6 +171,10 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
     } else {
         Fmt::from_path(output)?
     };
+
+    if from != Fmt::Ber && (!asn1.is_empty() || type_name.is_some() || skip_unknown) {
+        bail!("--asn1, --type and --skip-unknown are only for BER inputs (--from ber)");
+    }
 
     // Validate direction.
     match (from, to) {
@@ -227,10 +247,18 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         Fmt::Parquet => super::loader::Format::Parquet,
         Fmt::AvroSchema => super::loader::Format::AvroSchema,
         Fmt::Avro => super::loader::Format::Avro,
+        Fmt::Ber => super::loader::Format::Ber,
         Fmt::He => unreachable!(),
     };
 
-    let load_opts = super::loader::LoadOptions { delimiter };
+    let decoder = match from_fmt {
+        Fmt::Ber => Some(ber_decoder(&opts)?),
+        _ => None,
+    };
+    let load_opts = super::loader::LoadOptions {
+        delimiter,
+        ber: decoder.as_ref(),
+    };
 
     // Resolve schema.
     let schema = if let Some(sp) = schema_path {
@@ -309,6 +337,16 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     })?;
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
+    if opts.asn1.is_empty() {
+        bail!(super::loader::BER_NEEDS_MODULES);
+    }
+    let (modules, type_name) = super::asn1::load(opts.asn1, opts.type_name)?;
+    Ok(modules
+        .ber_decoder(&type_name)?
+        .skip_unknown(opts.skip_unknown))
 }
 
 /// Rows on which `--optimize` measures encodings: about one stripe, because a
@@ -435,6 +473,7 @@ fn export_he(
                 helium::schema::write_avro_data(path, &schema, &columns)
                     .with_context(|| format!("writing Avro to '{}'", output.display()))?;
             }
+            Fmt::Ber => bail!("convert: writing BER is not supported"),
             Fmt::He => unreachable!(),
         }
         Ok(())

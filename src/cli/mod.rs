@@ -2,6 +2,7 @@
 //!
 //! Each module implements one `helium` subcommand.
 
+pub mod asn1;
 pub mod catalog;
 pub mod compare;
 pub mod convert;

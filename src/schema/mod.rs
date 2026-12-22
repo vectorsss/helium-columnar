@@ -11,7 +11,7 @@
 //! | `schema-csv` | `csv` | `csv::schema_from_csv` |
 //! | `schema-json` | `json` | `json::schema_from_json` |
 //! | `schema-parquet` | `parquet` | `parquet::schema_from_parquet` |
-//! | `schema-asn1` | `asn1` | `asn1::Asn1Modules::schema` (schemas only, no data) |
+//! | `schema-asn1` | `asn1` | `asn1::Asn1Modules::schema`, `asn1::Asn1Modules::ber_decoder` |
 //!
 //! Cargo.toml examples:
 //! ```toml
@@ -60,7 +60,7 @@ pub mod avro;
 #[cfg(feature = "schema-csv")]
 pub mod csv;
 
-/// ASN.1 modules → Helium [`crate::Schema`] converter.
+/// ASN.1 modules → Helium [`crate::Schema`] converter, and a reader for BER and DER.
 ///
 /// Feature flag: `schema-asn1`.
 #[cfg(feature = "schema-asn1")]

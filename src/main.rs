@@ -4,7 +4,7 @@
 //!
 //! | Subcommand | Description |
 //! |---|---|
-//! | `convert` | Convert CSV / JSON / Parquet / Avro ↔ `.he` |
+//! | `convert` | Convert CSV / JSON / Parquet / Avro ↔ `.he`, and BER → `.he` |
 //! | `infer-schema` | Emit a Tier-1 default schema for the given input file |
 //! | `optimize-schema` | Emit a measured-optimal schema (runs optimizer) |
 //! | `compare` | Compression-rate table across codec terminals |
@@ -73,10 +73,13 @@ enum Commands {
     /// resolver when reading a catalog-mode input. `--delimiter` sets the CSV
     /// field separator (e.g. `;` for European CSV).
     ///
-    /// Supported format names: `csv`, `json`, `parquet`, `avro`, `avsc`, `he`.
+    /// Supported format names: `csv`, `json`, `parquet`, `avro`, `avsc`, `ber`, `he`.
     /// `.avro` (Object Container) is read/write data; `.avsc` is an Avro
     /// schema only — it provides a schema for an external→`.he` import but
     /// carries no rows, so `--to avsc` is rejected (use `--to avro`).
+    /// `.ber` and `.der` are records in the encodings BER and DER of ASN.1, such as
+    /// the charging records of telecom networks. They can only be read, and need the
+    /// ASN.1 modules that describe them.
     ///
     /// Examples:
     ///   helium convert data.csv -o data.he
@@ -86,6 +89,7 @@ enum Commands {
     ///   helium convert euro.csv -o euro.he --delimiter ';'
     ///   helium convert data.csv -o data.he --optimize
     ///   helium convert data.csv -o data.he --catalog /path/to/catalog
+    ///   helium convert cdr.ber -o cdr.he --asn1 GPRSChargingDataTypes.asn --asn1 modules/
     #[command(arg_required_else_help = true)]
     Convert {
         /// Input file
@@ -103,10 +107,10 @@ enum Commands {
         /// Output file path
         #[arg(short = 'o', long, value_name = "OUTPUT")]
         output: PathBuf,
-        /// Override the source format (csv, json, parquet, avsc, he)
+        /// Override the source format (csv, json, parquet, avro, avsc, ber, he)
         #[arg(long, value_name = "FMT")]
         from: Option<String>,
-        /// Override the destination format (csv, json, parquet, avsc, he)
+        /// Override the destination format (csv, json, parquet, avro, he)
         #[arg(long, value_name = "FMT")]
         to: Option<String>,
         /// Catalog directory for catalog-mode output or resolving a catalog-mode input
@@ -131,6 +135,20 @@ enum Commands {
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
+        /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
+        /// .asn1 files. Can be given several times; start with the module that defines
+        /// the records.
+        #[arg(long, value_name = "PATH")]
+        asn1: Vec<PathBuf>,
+        /// The ASN.1 type of the records in a BER input. A CHOICE, such as GPRSRecord,
+        /// reads files with several kinds of records, into one column. Not needed if
+        /// the first module has only one type that no other type uses.
+        #[arg(long = "type", value_name = "NAME")]
+        type_name: Option<String>,
+        /// Leave out records and components of a BER input that the ASN.1 modules do
+        /// not define, and print how many. Without this flag they are an error.
+        #[arg(long)]
+        skip_unknown: bool,
     },
 
     /// Infer a Tier-1 default schema from an input file and emit it as JSON.
@@ -140,7 +158,8 @@ enum Commands {
     InferSchema {
         /// Input file (.csv / .json / .parquet / .avro / .avsc / .asn / .asn1)
         input: PathBuf,
-        /// The ASN.1 type to convert: a SEQUENCE or SET. Only for .asn / .asn1 inputs.
+        /// The ASN.1 type to convert: a SEQUENCE, SET or CHOICE. Only for .asn / .asn1
+        /// inputs. Not needed if the input has only one type that no other type uses.
         #[arg(long = "type", value_name = "NAME")]
         type_name: Option<String>,
         /// More ASN.1 modules that the input refers to: a file, or a directory of
@@ -330,6 +349,9 @@ fn main() {
             stripe_rows,
             bloom,
             delimiter,
+            asn1,
+            type_name,
+            skip_unknown,
         } => parse_delimiter(&delimiter).and_then(|delim| {
             cli::convert::run(cli::convert::ConvertOptions {
                 input: &input,
@@ -343,6 +365,9 @@ fn main() {
                 stripe_rows,
                 bloom: &bloom,
                 delimiter: delim,
+                asn1: &asn1,
+                type_name: type_name.as_deref(),
+                skip_unknown,
             })
         }),
         Commands::InferSchema {
