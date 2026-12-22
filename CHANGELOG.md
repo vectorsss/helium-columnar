@@ -28,7 +28,7 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   modules do not define are an error, or are left out and counted with `--skip-unknown`.
   The times and numbers of 3GPP, such as `TimeStamp`, `IMSI` and `MSISDN`, become
   datetimes and text; `--raw TYPE` keeps the bytes. Files can have the headers of
-  TS 32.297.
+  TS 32.297. `--split` writes a file for every kind of record.
 - `helium infer-schema records.asn --import modules/` makes a schema from ASN.1 modules.
   Both are also in the library, as `helium::schema::asn1` (feature `schema-asn1`).
 

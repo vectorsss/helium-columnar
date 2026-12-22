@@ -12,7 +12,8 @@ use crate::{ColumnData, HeliumError, LogicalColumn, Result, Schema};
 use super::known::{Known, KnownValues};
 use super::source::Source;
 use super::{
-    Class, Node, NodeField, NodeKind, Tag as ModuleTag, node_schema, part_name, schema_error,
+    Class, Node, NodeField, NodeKind, Tag as ModuleTag, alternative_schemas, node_schema,
+    part_name, schema_error,
 };
 
 /// Strings can be split in parts, which can be split again.
@@ -46,6 +47,7 @@ const MAX_STRING_DEPTH: usize = 16;
 #[derive(Debug)]
 pub struct BerDecoder {
     schema: Schema,
+    record_types: Vec<(String, Schema)>,
     root: Plan,
     /// The name of the type, for messages.
     name: String,
@@ -56,6 +58,7 @@ impl BerDecoder {
     pub(super) fn new(type_name: &str, node: &Node) -> Result<Self> {
         Ok(Self {
             schema: node_schema(type_name, node)?,
+            record_types: alternative_schemas(node)?,
             root: Plan::new(type_name, node)?,
             name: type_name.to_string(),
             skip_unknown: false,
@@ -65,6 +68,13 @@ impl BerDecoder {
     /// The schema of the columns that the decoder gives.
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    /// The kinds of records of a type that is a `CHOICE`: the name of every alternative
+    /// and the schema of its records, for [`BerReader::next_chunk_of_one_type`]. Empty for
+    /// other types.
+    pub fn record_types(&self) -> &[(String, Schema)] {
+        &self.record_types
     }
 
     /// Leave out values whose tag the modules do not define, instead of giving an
@@ -89,6 +99,8 @@ impl BerDecoder {
             records: 0,
             rows: 0,
             started: false,
+            record: Vec::new(),
+            waiting: None,
         }
     }
 }
@@ -103,6 +115,10 @@ pub struct BerReader<'a, R> {
     records: u64,
     rows: u64,
     started: bool,
+    /// The bytes of the current record.
+    record: Vec<u8>,
+    /// Records that [`BerReader::next_chunk_of_one_type`] has read and not returned.
+    waiting: Option<Column>,
 }
 
 impl<R: Read> BerReader<'_, R> {
@@ -117,49 +133,99 @@ impl<R: Read> BerReader<'_, R> {
     pub fn next_chunk(&mut self, rows: usize) -> Result<Option<Vec<LogicalColumn>>> {
         let mut column = Column::new(&self.decoder.root, false);
         let mut count = 0usize;
-        let mut record = Vec::new();
-        while rows == 0 || count < rows {
+        while (rows == 0 || count < rows) && self.read_known(&mut column)? {
+            count += 1;
+        }
+        if count == 0 && self.started {
+            return Ok(None);
+        }
+        self.started = true;
+        Ok(Some(columns(&self.decoder.root, column)))
+    }
+
+    /// The next `rows` records at most (0 = all) of one kind, for a type that is a
+    /// `CHOICE`: the index of the kind in [`BerDecoder::record_types`], and the columns of
+    /// its schema. `None` at the end.
+    ///
+    /// Records of a kind keep their order. A chunk comes when it is full, so chunks with
+    /// fewer rows come only at the end. Do not use it together with
+    /// [`BerReader::next_chunk`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`BerReader::next_chunk`], and [`HeliumError::Schema`] if the type is not a
+    /// `CHOICE`.
+    pub fn next_chunk_of_one_type(
+        &mut self,
+        rows: usize,
+    ) -> Result<Option<(usize, Vec<LogicalColumn>)>> {
+        let PlanKind::Choice(plans) = &self.decoder.root.kind else {
+            return Err(schema_error(&self.decoder.name, "the type is not a CHOICE"));
+        };
+        let mut all = self
+            .waiting
+            .take()
+            .unwrap_or_else(|| Column::new(&self.decoder.root, false));
+        let full = loop {
+            let known = self.read_known(&mut all)?;
+            let Data::Choice { tags, fields } = &mut all.data else {
+                break None;
+            };
+            if !known {
+                break fields.iter().position(|f| f.rows() > 0);
+            }
+            let kind = tags.pop().map(usize::from);
+            let is_full = |kind: &usize| fields.get(*kind).is_some_and(|f| f.rows() == rows);
+            if let Some(kind) = kind.filter(is_full) {
+                break Some(kind);
+            }
+        };
+        let mut chunk = None;
+        if let (Some(kind), Data::Choice { fields, .. }) = (full, &mut all.data)
+            && let (Some(plan), Some(field)) = (plans.get(kind), fields.get_mut(kind))
+        {
+            let mut column = std::mem::replace(field, Column::new(&plan.plan, plan.nullable));
+            if matches!(plan.plan.kind, PlanKind::Struct(_)) {
+                // Only alternatives without components can be unknown inside.
+                column.present = None;
+            }
+            chunk = Some((kind, columns(&plan.plan, column)));
+        }
+        self.waiting = Some(all);
+        Ok(chunk)
+    }
+
+    /// Append the next record that is not skipped. Returns false at the end.
+    fn read_known(&mut self, column: &mut Column) -> Result<bool> {
+        loop {
             let start = self.source.position;
-            record.clear();
+            self.record.clear();
             let found = self
                 .source
-                .read_record(&mut record)
+                .read_record(&mut self.record)
                 .map_err(|reason| self.error(start, &reason))?;
             if !found {
                 break;
             }
             // Zero bytes before the record are not part of it.
-            let start = self.source.position - record.len() as u64;
-            match self
+            let start = self.source.position - self.record.len() as u64;
+            let known = self
                 .context
-                .record(&self.decoder.root, &record, &mut column)
-            {
-                Ok(true) => count += 1,
-                Ok(false) => {}
-                Err(reason) => return Err(self.error(start, &reason)),
-            }
+                .record(&self.decoder.root, &self.record, column)
+                .map_err(|reason| self.error(start, &reason))?;
             self.records += 1;
-        }
-        self.rows += count as u64;
-        if count == 0 {
-            if self.records > 0 && self.rows == 0 {
-                return Err(HeliumError::Format(format!(
-                    "none of the {} records is a {}",
-                    self.records, self.decoder.name
-                )));
-            }
-            if self.started {
-                return Ok(None);
+            if known {
+                self.rows += 1;
+                return Ok(true);
             }
         }
-        self.started = true;
-        let column = column.finish(&self.decoder.root);
-        Ok(Some(match (&self.decoder.root.kind, column) {
-            (PlanKind::Struct(_), LogicalColumn::Struct { fields }) => {
-                fields.into_iter().map(|(_, column)| column).collect()
-            }
-            (_, column) => vec![column],
-        }))
+        if self.records > 0 && self.rows == 0 {
+            return Err(HeliumError::Format(format!(
+                "none of the {} records is a {}",
+                self.records, self.decoder.name
+            )));
+        }
+        Ok(false)
     }
 
     /// Where the values that were left out belong, their tag, and their number. Empty
@@ -181,6 +247,16 @@ impl<R: Read> BerReader<'_, R> {
             self.records + 1,
             self.context.path.join(".")
         ))
+    }
+}
+
+/// The columns of a schema for `plan`.
+fn columns(plan: &Plan, column: Column) -> Vec<LogicalColumn> {
+    match (&plan.kind, column.finish(plan)) {
+        (PlanKind::Struct(_), LogicalColumn::Struct { fields }) => {
+            fields.into_iter().map(|(_, column)| column).collect()
+        }
+        (_, column) => vec![column],
     }
 }
 

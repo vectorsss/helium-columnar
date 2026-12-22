@@ -684,12 +684,33 @@ fn field_spec(name: String, logical_type: LogicalType) -> FieldSpec {
     FieldSpec::new(name, logical_type, encodings)
 }
 
+fn column(name: &str, logical_type: LogicalType) -> ColumnSpec {
+    let encodings = default_encodings(&logical_type);
+    ColumnSpec::new(name, logical_type, encodings)
+}
+
+/// The alternatives of a `CHOICE`, each with the schema of its records alone. Empty for
+/// other types.
+fn alternative_schemas(node: &Node) -> Result<Vec<(String, Schema)>> {
+    let NodeKind::Choice(fields) = &node.kind else {
+        return Ok(Vec::new());
+    };
+    fields
+        .iter()
+        .map(|field| {
+            let schema = match &field.node.kind {
+                NodeKind::Struct(fields) if !fields.is_empty() => {
+                    node_schema(&field.name, &field.node)?
+                }
+                _ => Schema::new(vec![column(&field.name, field.logical_type())]),
+            };
+            Ok((field.name.clone(), schema))
+        })
+        .collect()
+}
+
 /// See [`Asn1Modules::schema`].
 fn node_schema(type_name: &str, node: &Node) -> Result<Schema> {
-    let column = |name: &str, logical_type: LogicalType| {
-        let encodings = default_encodings(&logical_type);
-        ColumnSpec::new(name, logical_type, encodings)
-    };
     let columns = match &node.kind {
         NodeKind::Struct(fields) if fields.is_empty() => {
             return Err(schema_error(type_name, "the type has no components"));

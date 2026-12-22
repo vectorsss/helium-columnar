@@ -154,6 +154,12 @@ enum Commands {
         /// datetimes and text, and a value that is not valid is an error.
         #[arg(long, value_name = "TYPES", value_delimiter = ',')]
         raw: Vec<String>,
+        /// Write a file for every kind of record in a BER input: `-o cdr.he` gives
+        /// `cdr.sGWRecord.he`, `cdr.pGWRecord.he` and so on, with a column per component.
+        /// Without this flag, all records are in one file with one column. Needs a type
+        /// that is a CHOICE.
+        #[arg(long, conflicts_with = "schema")]
+        split: bool,
     },
 
     /// Infer a Tier-1 default schema from an input file and emit it as JSON.
@@ -358,6 +364,7 @@ fn main() {
             type_name,
             skip_unknown,
             raw,
+            split,
         } => parse_delimiter(&delimiter).and_then(|delim| {
             cli::convert::run(cli::convert::ConvertOptions {
                 input: &input,
@@ -375,6 +382,7 @@ fn main() {
                 type_name: type_name.as_deref(),
                 skip_unknown,
                 raw: &raw,
+                split,
             })
         }),
         Commands::InferSchema {
