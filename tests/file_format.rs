@@ -863,10 +863,23 @@ fn dict_utf8_rejects_out_of_range_indices() {
 fn dict_prim_sorts_floats_and_keeps_their_bits() {
     let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
     let raw = [
-        2.5, f64::NAN, -0.0, 0.0, -1.5, other_nan, 2.5, f64::NEG_INFINITY, -0.0, f64::NAN,
+        2.5,
+        f64::NAN,
+        -0.0,
+        0.0,
+        -1.5,
+        other_nan,
+        2.5,
+        f64::NEG_INFINITY,
+        -0.0,
+        f64::NAN,
     ];
     let encoded = LogicalColumn::dict_encode_primitive(ColumnData::F64(raw.to_vec())).unwrap();
-    let LogicalColumn::Dictionary { dictionary, indices } = encoded else {
+    let LogicalColumn::Dictionary {
+        dictionary,
+        indices,
+    } = encoded
+    else {
         panic!("expected Dictionary");
     };
     let LogicalColumn::Primitive(ColumnData::F64(dictionary)) = *dictionary else {
@@ -874,7 +887,10 @@ fn dict_prim_sorts_floats_and_keeps_their_bits() {
     };
     assert_eq!(dictionary.len(), 7);
     assert!(dictionary.windows(2).all(|w| w[0].total_cmp(&w[1]).is_lt()));
-    let bits: Vec<u64> = indices.iter().map(|&i| dictionary[i as usize].to_bits()).collect();
+    let bits: Vec<u64> = indices
+        .iter()
+        .map(|&i| dictionary[i as usize].to_bits())
+        .collect();
     assert_eq!(bits, raw.map(f64::to_bits));
 
     assert!(LogicalColumn::dict_encode_primitive(ColumnData::Bytes(vec![1])).is_err());
@@ -1263,10 +1279,7 @@ fn dict_multi_stripe_merges_integers_and_floats() {
         dict_schema(dictionary_of(LogicalType::Primitive {
             data_type: DataType::F64,
         })),
-        vec![
-            floats(&[1.5, 0.5]),
-            floats(&[1.5, -2.5]),
-        ],
+        vec![floats(&[1.5, 0.5]), floats(&[1.5, -2.5])],
     );
     assert_eq!(read_whole(bytes), floats(&[1.5, 0.5, 1.5, -2.5]));
 }
@@ -1615,4 +1628,53 @@ fn equal_physical_columns_are_stored_once() {
     };
     assert_eq!(check(slice(&["b", "a"]), &["b", "a"]).0, shared);
     assert!(check(slice(&["b"]), &["b"]).0 > 0);
+}
+
+/// No changed bit in the header may go unnoticed. A wrong column name or time unit
+/// would otherwise still be a valid schema.
+#[test]
+fn every_flipped_bit_in_the_header_is_an_error() {
+    let registry = CoderRegistry::default();
+    let zstd = || vec![CoderSpec::new("zstd")];
+    let schema = Schema::new(vec![
+        ColumnSpec::primitive("ts", DataType::I64, vec![CoderSpec::new("pcodec")]),
+        ColumnSpec::utf8("name", vec![CoderSpec::new("pcodec")], zstd()),
+    ]);
+    let mut writer = HeliumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    writer
+        .write_column("ts", LogicalColumn::Primitive(ColumnData::I64(vec![1, 2])))
+        .unwrap();
+    writer
+        .write_column("name", LogicalColumn::Utf8(vec!["a".into(), "b".into()]))
+        .unwrap();
+    let written = writer.finish().unwrap().into_inner();
+    let mut reader = HeliumReader::new(Cursor::new(&written), &registry).unwrap();
+    let sliced = reader
+        .project_to(&["name"], Cursor::new(Vec::new()), &registry)
+        .unwrap()
+        .into_inner();
+
+    for bytes in [written, sliced] {
+        let reader = HeliumReader::new(Cursor::new(&bytes), &registry).unwrap();
+        let header = reader.region_sizes().0 as usize;
+        let mut by_checksum = 0;
+        for bit in 0..header * 8 {
+            // The length field is not changed to gigabytes.
+            if (10 * 8..12 * 8).contains(&bit) {
+                continue;
+            }
+            let mut bytes = bytes.clone();
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            match HeliumReader::new(Cursor::new(bytes), &registry) {
+                Ok(_) => panic!("bit {bit} of the header changed unnoticed"),
+                Err(HeliumError::Corrupted { coder, .. })
+                    if coder == "<schema>" && bit >= 12 * 8 =>
+                {
+                    by_checksum += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        assert_eq!(by_checksum, (header - 12) * 8, "every bit of the schema");
+    }
 }

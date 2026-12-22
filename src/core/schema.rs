@@ -78,7 +78,7 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// are rejected by [`Schema::validate`]. Top-level column type is depth 0;
 /// each container nesting level adds 1.
 ///
-/// **Public** so cross-crate consumers (notably `helium-schema`'s Avro parser)
+/// **Public** so consumers (notably the Avro parser)
 /// can fail fast at conversion time rather than waiting for
 /// `Schema::validate()`. The constant is part of the public API contract —
 /// changing the value is a semver-breaking change.
@@ -224,7 +224,7 @@ pub enum LogicalType {
     /// renaming a variant in a new schema produces an incompatible wire format.
     ///
     /// **Avro `["null", T]`** is canonicalized to `Nullable(T)` at import time
-    /// and never represented as a `Union` (enforced in `helium-schema`).
+    /// and never represented as a `Union` (enforced by the Avro parser).
     Union {
         /// Named variants: `(variant_name, type)` pairs.  Names are positional
         /// and wire-format-frozen once any `.he` file is written.

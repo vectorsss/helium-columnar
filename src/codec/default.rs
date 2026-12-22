@@ -3,20 +3,18 @@
 //! [`default_pipeline_for`] returns the same defaults the Schema-level encoder
 //! uses (from `src/schema/encodings.rs`), keeping both code paths in sync.
 //!
-//! | DataType          | Pipeline              |
-//! |-------------------|-----------------------|
-//! | I8 / I16          | leb128 → zstd         |
-//! | I32 / I64         | delta → leb128 → zstd |
-//! | U8 / U16          | leb128 → zstd         |
-//! | U32 / U64         | delta → leb128 → zstd |
-//! | F16               | pcodec                |
-//! | F32 / F64         | gorilla → zstd        |
-//! | Bytes             | zstd                  |
+//! | DataType                      | Pipeline        |
+//! |-------------------------------|-----------------|
+//! | I8 – I64, U16 – U64, F16      | pcodec          |
+//! | U8                            | leb128 → zstd   |
+//! | F32 / F64                     | decimal_float   |
+//! | Bytes                         | zstd            |
 
 use crate::core::coder::DataType;
 use crate::core::error::Result;
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::{CoderRegistry, CoderSpec};
+use crate::schema::encodings;
 
 /// Build the default compression pipeline for `data_type`.
 ///
@@ -31,33 +29,8 @@ pub fn default_pipeline_for(data_type: DataType) -> Result<Pipeline> {
 /// Exposed so callers that need the spec list can reuse it without rebuilding.
 pub(crate) fn default_specs_for(data_type: DataType) -> Vec<CoderSpec> {
     match data_type {
-        // Signed integers with differencing to amplify LEB128 gains.
-        DataType::I32 | DataType::I64 => vec![
-            CoderSpec::new("delta"),
-            CoderSpec::new("leb128"),
-            CoderSpec::new("zstd"),
-        ],
-        // Small signed types — delta of i8/i16 wraps poorly; leb128 + zstd is safer.
-        DataType::I8 | DataType::I16 => {
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")]
-        }
-        // Unsigned — U32/U64 benefit from delta (monotone counters, timestamps).
-        DataType::U32 | DataType::U64 => vec![
-            CoderSpec::new("delta"),
-            CoderSpec::new("leb128"),
-            CoderSpec::new("zstd"),
-        ],
-        // U8/U16 — small, no delta (same reasoning as U8 in encodings.rs).
-        DataType::U8 | DataType::U16 => {
-            vec![CoderSpec::new("leb128"), CoderSpec::new("zstd")]
-        }
-        // Floats: Gorilla XOR-encodes small drifts, then zstd.
-        DataType::F32 | DataType::F64 => {
-            vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")]
-        }
-        DataType::F16 => vec![CoderSpec::new("pcodec")],
-        // Raw bytes: just zstd.
-        DataType::Bytes => vec![CoderSpec::new("zstd")],
+        DataType::Bytes => encodings::data_coders(),
+        _ => encodings::prim_coders(data_type),
     }
 }
 

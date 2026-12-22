@@ -4,7 +4,7 @@
 # via [lib]/[[bin]] below, so `use helium::...` and the `helium` command are
 # unchanged.
 name = "helium-columnar"
-version = "0.3.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

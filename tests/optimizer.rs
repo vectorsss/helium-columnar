@@ -1,4 +1,4 @@
-//! Integration tests for helium-optimizer.
+//! Integration tests for the optimizer.
 //!
 //! Covers:
 //! - Scalar column types: Primitive(I32/I64/F32/F64), Utf8, Binary

@@ -39,7 +39,8 @@
 //! [12..12+S]      zstd-compressed schema JSON
 //! [body_start..]  stripes laid out in order; each stripe is a contiguous run
 //!                 of its logical columns' physical-column encoded bytes.
-//! [..tail-20]     footer bytes (zstd-compressed)
+//! [..tail-20]     footer bytes (zstd-compressed); they hold the CRC32C of the
+//!                 compressed schema bytes
 //! [tail-20..-12]  footer_len: u64 LE  (= compressed byte length)
 //! [tail-12..-8]   footer_crc32c: u32 LE  (CRC32C over the on-disk compressed bytes;
 //!                 corruption is caught before decompression)
@@ -139,6 +140,10 @@ type SchemaResolver<'a> = &'a dyn Fn(&blake3::Hash) -> Result<Schema>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Footer {
+    /// CRC32C of the compressed schema in the header. Files in catalog mode do
+    /// not have it, nor do files written before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_crc32c: Option<u32>,
     stripes: Vec<StripeIndex>,
 }
 
@@ -225,6 +230,20 @@ impl BloomLocation {
     }
 }
 
+/// Write the schema into the header of a self-contained file, and return the
+/// CRC32C that goes into the footer.
+fn write_schema<W: Write>(dst: &mut W, schema: &Schema) -> Result<u32> {
+    let compressed = zstd::encode_all(&schema.to_json()?[..], SCHEMA_ZSTD_LEVEL)
+        .map_err(|e| HeliumError::Format(format!("zstd compress schema: {e}")))?;
+    let schema_len: u32 = compressed
+        .len()
+        .try_into()
+        .map_err(|_| HeliumError::Format("compressed schema exceeds u32 length".into()))?;
+    dst.write_all(&schema_len.to_le_bytes())?;
+    dst.write_all(&compressed)?;
+    Ok(crc32c::crc32c(&compressed))
+}
+
 /// Write everything that follows the column data: the Bloom filters held in
 /// `stripes`, the footer, and the trailer that echoes `header`.
 ///
@@ -234,6 +253,7 @@ fn write_tail<W: Write + Seek>(
     dst: &mut W,
     body_start: u64,
     mut stripes: Vec<StripeIndex>,
+    schema_crc32c: Option<u32>,
     header: &[u8; 8],
 ) -> Result<()> {
     let leaf_counts: Vec<usize> = stripes.first().map_or_else(Vec::new, |s| {
@@ -257,7 +277,10 @@ fn write_tail<W: Write + Seek>(
         }
     }
 
-    let footer_json = serde_json::to_vec(&Footer { stripes })?;
+    let footer_json = serde_json::to_vec(&Footer {
+        schema_crc32c,
+        stripes,
+    })?;
     let footer_bytes = zstd::encode_all(&footer_json[..], FOOTER_ZSTD_LEVEL)
         .map_err(|e| HeliumError::Format(format!("zstd compress footer: {e}")))?;
     // The CRC is over the compressed bytes, so corruption is detected before
@@ -329,6 +352,8 @@ pub struct HeliumWriter<W: Write + Seek> {
     /// completeness sentinel. Mirrors the start header (`b"HELIUM"` + version +
     /// flags) so the reader can detect truncation.
     end_magic: [u8; 8],
+    /// CRC32C of the schema in the header; `None` in catalog mode.
+    schema_crc32c: Option<u32>,
     /// Whether to compute and embed per-column min/max statistics in the
     /// footer. Defaults to `true`. Disable via [`HeliumWriter::with_stats_disabled`].
     stats_enabled: bool,
@@ -480,17 +505,9 @@ impl<W: Write + Seek> HeliumWriter<W> {
         // field on disk reports.
         let header = file_header(0);
         inner.write_all(&header)?;
-        let schema_json = schema.to_json()?;
-        let compressed_schema = zstd::encode_all(&schema_json[..], SCHEMA_ZSTD_LEVEL)
-            .map_err(|e| HeliumError::Format(format!("zstd compress schema: {e}")))?;
-        let schema_len: u32 = compressed_schema
-            .len()
-            .try_into()
-            .map_err(|_| HeliumError::Format("compressed schema exceeds u32 length".into()))?;
-        inner.write_all(&schema_len.to_le_bytes())?;
-        inner.write_all(&compressed_schema)?;
+        let schema_crc32c = write_schema(&mut inner, &schema)?;
 
-        Self::finish_init(inner, schema, pipelines, header)
+        Self::finish_init(inner, schema, pipelines, header, Some(schema_crc32c))
     }
 
     /// Open a writer that emits **catalog-mode magic** + a 36-byte schema
@@ -507,7 +524,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
     ///   hash via the catalog canonicalizer. helium-core does not depend
     ///   on the canonicalizer to keep the format-only surface clean.
     ///
-    /// Convenience: use `helium_catalog::Catalog::open_writer(file, schema, registry)`
+    /// Convenience: use [`crate::catalog::Catalog::open_writer`],
     /// which canonicalizes and registers the schema, then forwards here.
     ///
     /// Default writer behaviour (`HeliumWriter::new`) is unchanged: catalog
@@ -548,7 +565,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
         let crc = crc32c::crc32c(hash_bytes);
         inner.write_all(&crc.to_le_bytes())?;
 
-        Self::finish_init(inner, schema, pipelines, header)
+        Self::finish_init(inner, schema, pipelines, header, None)
     }
 
     /// Finish initialization after the version-specific header has been
@@ -559,6 +576,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
         schema: Schema,
         pipelines: Vec<Vec<Pipeline>>,
         end_magic: [u8; 8],
+        schema_crc32c: Option<u32>,
     ) -> Result<Self> {
         let body_start = inner.stream_position()?;
         let column_index = schema
@@ -581,6 +599,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             stored: StoredLeaves::default(),
             finished: false,
             end_magic,
+            schema_crc32c,
             stats_enabled: true,
             filters_enabled: true,
             bloom_columns: vec![false; n],
@@ -828,7 +847,13 @@ impl<W: Write + Seek> HeliumWriter<W> {
         }
 
         let stripes = std::mem::take(&mut self.stripes);
-        write_tail(&mut self.inner, self.body_start, stripes, &self.end_magic)?;
+        write_tail(
+            &mut self.inner,
+            self.body_start,
+            stripes,
+            self.schema_crc32c,
+            &self.end_magic,
+        )?;
         self.finished = true;
         Ok(self.inner)
     }
@@ -971,7 +996,9 @@ impl<R: Read + Seek> HeliumReader<R> {
         }
         let external_schema = flags & FLAG_EXTERNAL_SCHEMA != 0;
 
-        let schema = if external_schema {
+        // The checksum of an embedded schema is in the footer. Until that is read,
+        // keep an error in the schema, which the checksum explains better.
+        let (schema, schema_crc32c) = if external_schema {
             // Catalog mode: a 36-byte schema slot (32-byte BLAKE3 + 4-byte
             // CRC32C of the hash), resolved out-of-band via the resolver.
             let resolver = resolver.ok_or_else(|| {
@@ -996,7 +1023,7 @@ impl<R: Read + Seek> HeliumReader<R> {
                 )));
             }
             let hash = blake3::Hash::from_bytes(hash_bytes);
-            resolver(&hash)?
+            (Ok(resolver(&hash)?), None)
         } else {
             // Self-contained mode: schema_len (u32 LE) + zstd-compressed schema.
             let mut len_buf = [0u8; 4];
@@ -1004,12 +1031,12 @@ impl<R: Read + Seek> HeliumReader<R> {
             let schema_len = u32::from_le_bytes(len_buf) as usize;
             let mut schema_bytes = vec![0u8; schema_len];
             inner.read_exact(&mut schema_bytes)?;
-            let schema_json = zstd::decode_all(&schema_bytes[..])
-                .map_err(|e| HeliumError::Format(format!("zstd decompress schema: {e}")))?;
-            Schema::from_json(&schema_json)?
+            let schema = zstd::decode_all(&schema_bytes[..])
+                .map_err(|e| HeliumError::Format(format!("zstd decompress schema: {e}")))
+                .and_then(|json| Schema::from_json(&json));
+            (schema, Some(crc32c::crc32c(&schema_bytes)))
         };
         let body_start = inner.stream_position()?;
-        let pipelines = schema.resolve_all(registry)?;
 
         let file_len = inner.seek(SeekFrom::End(0))?;
         // The trailer is 20 bytes: footer_len(8) + footer_crc32c(4) + magic(8).
@@ -1042,7 +1069,7 @@ impl<R: Read + Seek> HeliumReader<R> {
         let mut footer_bytes = vec![0u8; footer_len as usize];
         inner.read_exact(&mut footer_bytes)?;
         // CRC is over the on-disk (zstd-compressed) bytes, so corruption is
-        // caught before decompression — same as the schema header CRC.
+        // caught before decompression.
         let actual = crc32c::crc32c(&footer_bytes);
         if actual != stored_crc {
             return Err(HeliumError::Corrupted {
@@ -1056,6 +1083,17 @@ impl<R: Read + Seek> HeliumReader<R> {
         let footer_json: Vec<u8> = zstd::decode_all(&footer_bytes[..])
             .map_err(|e| HeliumError::Format(format!("zstd decompress footer: {e}")))?;
         let footer: Footer = serde_json::from_slice(&footer_json)?;
+
+        if let (Some(stored), Some(actual)) = (footer.schema_crc32c, schema_crc32c)
+            && stored != actual
+        {
+            return Err(HeliumError::Corrupted {
+                coder: "<schema>".into(),
+                reason: format!("schema CRC32C mismatch: stored {stored:#x}, computed {actual:#x}"),
+            });
+        }
+        let schema = schema?;
+        let pipelines = schema.resolve_all(registry)?;
 
         if footer.stripes.is_empty() {
             return Err(HeliumError::Format("footer has no stripes".into()));
@@ -1470,15 +1508,7 @@ impl<R: Read + Seek> HeliumReader<R> {
         // --- Write the self-contained header ---
         let header = file_header(0);
         dst.write_all(&header)?;
-        let schema_json = subset.to_json()?;
-        let compressed_schema = zstd::encode_all(&schema_json[..], SCHEMA_ZSTD_LEVEL)
-            .map_err(|e| HeliumError::Format(format!("zstd compress schema: {e}")))?;
-        let schema_len: u32 = compressed_schema
-            .len()
-            .try_into()
-            .map_err(|_| HeliumError::Format("compressed schema exceeds u32 length".into()))?;
-        dst.write_all(&schema_len.to_le_bytes())?;
-        dst.write_all(&compressed_schema)?;
+        let schema_crc32c = write_schema(&mut dst, &subset)?;
         let new_body_start = dst.stream_position()?;
 
         // --- Copy leaf bytes verbatim, recomputing offsets, reusing metadata ---
@@ -1531,7 +1561,13 @@ impl<R: Read + Seek> HeliumReader<R> {
             });
         }
 
-        write_tail(&mut dst, new_body_start, new_stripes, &header)?;
+        write_tail(
+            &mut dst,
+            new_body_start,
+            new_stripes,
+            Some(schema_crc32c),
+            &header,
+        )?;
         Ok(dst)
     }
 

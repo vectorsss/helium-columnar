@@ -212,8 +212,8 @@ fn hec0_magic_bytes_present_at_offset_0() {
 #[test]
 fn hec0_structure_5_row_i32() {
     // Freeze-test the wire format for a 5-element I32 column.
-    // Default pipeline for I32: delta → leb128 → zstd
-    // Layout: [0..4]=HEC0 [4]=header_len [5]=data_type(3=I32) [6]=stage_count(3)
+    // Default pipeline for I32: pcodec, as in .he files
+    // Layout: [0..4]=HEC0 [4]=header_len [5]=data_type(3=I32) [6]=stage_count(1)
     //         then stage blocks…
     let data = ColumnData::I32(vec![10, 20, 30, 40, 50]);
     let compressed = compress(data).unwrap();
@@ -222,7 +222,7 @@ fn hec0_structure_5_row_i32() {
     let header_len = compressed[4] as usize;
     assert!(header_len > 0, "header_len should be > 0");
     assert_eq!(compressed[5], 3u8, "DataType::I32 discriminant should be 3");
-    assert_eq!(compressed[6], 3u8, "3 stages: delta, leb128, zstd");
+    assert_eq!(compressed[6], 1u8, "1 stage: pcodec");
 
     // Confirm round-trip still works from the same buffer.
     let recovered = decompress(&compressed).unwrap();

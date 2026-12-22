@@ -1,21 +1,28 @@
-# Performance baseline
+# Performance
 
-Numbers measured on the `helium-columnar` **v0.1.0** release. Methodology + reproduction commands below each table — paste them at your shell, get matching results within ±10% on similar hardware.
+Measured with `helium-columnar` **0.1.0**. Sizes are exact and reproducible; times are
+for the machine below and vary by about 10 %. The commands that produce the numbers are
+next to them.
 
-> **TL;DR**: across **all 11 DoNext 5G/4G telemetry files**, helium-optimized beats the `Avro+zstd` 5G storage anchor on **every one** (+21% … +50%), `csv.zst` on **10 of 11** (+3% … +64%, median ~+22%), **Parquet on 11/11** (median ~+13%, zstd-3 vs zstd-3), and **ORC on 9/11** (median ~+9%). Since numeric columns default to `pcodec`, helium-*default* is now competitive too — within ~2% of the optimizer and beating Parquet/ORC on most files without an `optimize-schema` pass. See §1.5/§1.6 for the full per-file matrices. Newer measurements against Vortex are in §1.7: Helium is smaller than its `compact` profile on all 11 files (median 18.1 %).
+> **In short**: on the 11 files of the DoNext 5G/4G measurements, optimized Helium files
+> are 34 to 85 % smaller than Parquet with zstd (median 52 %), 32 to 75 % smaller than
+> ORC, 53 to 83 % smaller than Avro with zstd, and smaller than Vortex `compact` on
+> every file (median 18.1 %). The default encodings come close: the optimizer saves
+> another 1 to 20 % (median 4 %). On ClickBench web analytics the lead over Parquet
+> is 23 %.
 
 ## Test environment
 
 | Item | Value |
 |---|---|
-| CPU | Apple M-series (aarch64) |
-| OS | macOS 25.4.0 |
-| Rust | rustc 1.91.1 (stable) |
+| CPU | Apple M1 Max (aarch64) |
+| OS | macOS 27.2 |
+| Rust | rustc 1.96.0 |
 | Build | `--release`, `cargo` default LTO settings |
-| Dataset | ClickBench `hits_1.parquet`, first 1 M rows × 105 flat columns (8.7 MB CSV equivalent / 408 MB Parquet+snappy from upstream) |
+| Dataset | ClickBench `hits_1.parquet`, 1 M rows × 105 flat columns |
 | `helium` features | `cli,datafusion` |
 
-For Linux numbers, use `/usr/bin/time -v` instead of `/usr/bin/time -l` and substitute `time` itself for shell wall-clock. Throughput numbers will be similar within ±20% on equivalent x86_64.
+For Linux numbers, use `/usr/bin/time -v` instead of `/usr/bin/time -l` and substitute `time` itself for shell wall-clock.
 
 ## Get the dataset
 
@@ -23,7 +30,7 @@ For Linux numbers, use `/usr/bin/time -v` instead of `/usr/bin/time -l` and subs
 # Easiest: fetch hits_1.parquet (+ convert to hits_1.he) via the helper.
 scripts/fetch-fixtures.sh
 
-# Or download ClickBench's hits_1.parquet directly (~408 MB, 1M rows × 105 cols):
+# Or download ClickBench's hits_1.parquet directly (~175 MB, 1M rows × 105 cols):
 curl -O https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
 # Or use any Parquet file with predominantly flat columns; substitute the path
 # below as needed.
@@ -32,169 +39,86 @@ curl -O https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_
 ## 1. Compression ratios — Helium vs Parquet vs pure zstd / lz4
 
 ```bash
-# Default 10k rows (~5 min):
+# Default 10k rows:
 HELIUM_PARQUET_PATH=hits_1.parquet \
   cargo test --test format_comparison_report --release --all-features -- --nocapture
 
-# Full or representative scale via env override (100k rows ≈ 2 min; 1M rows >1h):
+# Full or representative scale via env override (100k rows ≈ 1 min):
 HELIUM_REPORT_MAX_ROWS=100000 HELIUM_PARQUET_PATH=hits_1.parquet \
   cargo test --test format_comparison_report --release --all-features -- --nocapture
 # Persists to target/format-comparison.md.
 ```
 
-**Compression ratios scale with row count**. The default 10k row cap is too small for Helium's pipelines (delta, gorilla, pcodec, dict) to pull ahead — at that scale per-stripe footer overhead and pipeline-init costs dominate. **100k rows is the representative number** for "real-world wide-Parquet workload"; results shift meaningfully between the two.
+At 100,000 rows × 105 columns. The report itself shows units of 2^20 bytes:
 
-### At 100 k rows × 105 flat columns (representative)
-
-| Format / Configuration | bytes | vs csv | vs parquet/snappy |
+| Format / Configuration | MB | vs csv | vs parquet/snappy |
 |---|---:|---:|---:|
-| **helium catalog-mode optimized** | **7.46 MB** | 11.8 × | **1.57 ×** |
-| pure zstd (raw concatenated bytes) | 7.56 MB | 11.6 × | 1.55 × |
-| helium self-contained default | 8.65 MB | 10.2 × | 1.36 × |
-| parquet (zstd) | 8.93 MB | 9.9 × | 1.31 × |
-| helium catalog-mode optimized (10k-row stripes) | 8.98 MB | 9.8 × | 1.31 × |
-| helium catalog-mode default (10k-row stripes) | 10.08 MB | 8.7 × | 1.16 × |
-| helium catalog-mode optimized (lz4 terminal) | 10.86 MB | 8.1 × | 1.08 × |
-| pure lz4 (raw concatenated bytes) | 11.32 MB | 7.8 × | 1.04 × |
-| parquet (lz4_raw) | 11.34 MB | 7.7 × | 1.03 × |
-| parquet (snappy, default) | 11.73 MB | 7.5 × | 1.00 × |
-| csv.zst | 12.23 MB | 7.2 × | 0.96 × |
-| helium catalog-mode default (lz4 terminal) | 12.02 MB | 7.3 × | 0.98 × |
-| ndjson.zst | 13.71 MB | 6.4 × | 0.86 × |
-| avro (deflate) | 14.62 MB | 6.0 × | 0.80 × |
-| csv (raw) | 87.91 MB | 1.00 × | 0.13 × |
-| ndjson (raw) | 235.25 MB | 0.37 × | 0.05 × |
+| **helium optimized** | **7.49** | 12.7 × | **1.70 ×** |
+| helium default | 7.55 | 12.6 × | 1.69 × |
+| helium optimized (10k-row stripes) | 7.96 | 12.0 × | 1.60 × |
+| helium default (10k-row stripes) | 8.02 | 11.9 × | 1.59 × |
+| zstd-3 on the raw bytes of the columns | 8.27 | 11.5 × | 1.54 × |
+| parquet (zstd-3) | 9.69 | 9.8 × | 1.32 × |
+| helium optimized (lz4 instead of zstd) | 10.44 | 9.1 × | 1.22 × |
+| parquet (lz4_raw) | 12.34 | 7.7 × | 1.03 × |
+| lz4 on the raw bytes of the columns | 12.43 | 7.7 × | 1.02 × |
+| parquet (snappy) | 12.74 | 7.5 × | 1.00 × |
+| csv.zst (zstd-3) | 13.09 | 7.3 × | 0.97 × |
+| ndjson.zst (zstd-3) | 15.16 | 6.3 × | 0.84 × |
+| avro (deflate) | 15.90 | 6.0 × | 0.80 × |
+| csv | 95.28 | 1.0 × | 0.13 × |
+| ndjson | 249.78 | 0.4 × | 0.05 × |
 
-Headline takeaways:
+- Helium is 23 % smaller than Parquet with zstd, and 9 % smaller than zstd on the raw
+  bytes. With 10,000 rows it is 19 % smaller than Parquet (768 KB and 954 KB).
+- The optimizer saves less than 1 % here: the default encodings already suit most of
+  these columns.
+- Stripes of 10,000 rows cost 6 %. In return, queries can skip stripes.
+- lz4 instead of zstd makes the files 39 % larger.
+- In catalog mode a file is about 1 KB smaller, because the schema is stored elsewhere.
 
-- **Helium catalog-mode optimized vs parquet+zstd**: 7.46 MB vs 8.93 MB — **16.5% smaller**. This is the real headline number; earlier "1% gap" was measured at 10 k rows where Helium's pipelines hadn't broken even on framing cost yet.
-- **Helium catalog-mode optimized beats pure-zstd by 1.3 %** at 100 k rows. The columnar shaping (delta + leb128 / gorilla / dict / pcodec) pulls ahead once there's enough data per column for the pipelines to amortize their per-column framing.
-- **Helium self-contained *default* still loses to pure-zstd** (-14.4 %) — the optimizer's coder selection is doing real work, not just scheduling. Default schema is good for "I just want a binary format that works"; pay attention to `optimize-schema` for any workload that's compression-sensitive.
-- **Terminal zstd vs lz4 on the same pipeline**: lz4 39 % larger on default schema. Picking `lz4_terminal` is essentially "I want fast decompression, accept the size cost".
-- **`LZ4_RAW` is the right Parquet lz4 variant**: pure-lz4 (11.32 MB) and parquet/lz4_raw (11.34 MB) within 0.2 %.
-- **Multi-stripe overhead at 100 k rows / 10 stripes**: helium catalog-mode optimized goes 7.46 MB → 8.98 MB (+20.4 %) — bigger than the 10 k case (+5 %) because we now have 10 stripes' worth of footer entries. The trade is real: choose single-stripe for cold storage, multi-stripe when SQL pruning matters at query time.
+## 1.5 DoNext 5G/4G — vs csv.zst, Avro, Parquet and ORC
 
-### At 10 k rows × 105 flat columns (small-data artifact, NOT representative)
+**DoNext** (TU Dortmund, doi:10.17877/TUDODATA-2026-T6MYPO, CC BY 4.0) holds 5G/4G
+measurements as semicolon-separated CSV. "Avro + zstd" models how such reports are
+commonly stored: Avro without compression, then zstd-3 over the file. Parquet and ORC
+are written by pyarrow with zstd, all rows in one row group. The first 100,000 rows of
+each file (or all, if it has fewer), sizes in MB:
 
-| Format | bytes | vs parquet/snappy |
-|---|---:|---:|
-| **helium catalog-mode optimized** | 922 KB | 1.31 × |
-| parquet (zstd) | 931 KB | 1.30 × |
-| pure zstd (raw bytes) | 806 KB | 1.50 × |
+| file | raw csv | csv.zst | avro + zstd | parquet | orc | helium default | helium optimized | smaller than parquet |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H-Bahn/cell_data | 19.70 | 4.18 | 5.07 | 3.34 | 3.78 | 1.65 | **1.61** | 52% |
+| H-Bahn/datarate_data | 22.42 | 6.32 | 7.31 | 5.18 | 5.01 | 3.48 | **3.42** | 34% |
+| H-Bahn/iperf_data | 22.26 | 6.33 | 7.32 | 5.22 | 5.04 | 3.49 | **3.44** | 34% |
+| H-Bahn/latency_data | 23.74 | 2.17 | 2.45 | 1.80 | 2.16 | 1.07 | **0.99** | 45% |
+| H-Bahn/neighboring_data | 11.84 | 2.84 | 4.06 | 3.69 | 3.55 | 1.33 | **1.31** | 64% |
+| Mobile/cell_data | 18.47 | 3.31 | 4.08 | 3.42 | 2.85 | 1.10 | **1.05** | 69% |
+| Mobile/iperf_data | 28.75 | 7.70 | 8.71 | 6.40 | 6.88 | 3.84 | **3.39** | 47% |
+| Mobile/latency_data | 23.58 | 3.19 | 3.77 | 3.42 | 3.09 | 1.78 | **1.43** | 58% |
+| Mobile/neighboring_data | 12.46 | 1.61 | 1.97 | 1.93 | 1.64 | 0.71 | **0.67** | 65% |
+| static/cell_data | 19.62 | 0.86 | 0.62 | 0.72 | 0.42 | 0.12 | **0.11** | 85% |
+| static/latency_data | 25.69 | 2.78 | 3.01 | 2.35 | 2.06 | 1.34 | **1.31** | 44% |
 
-At 10 k rows, helium catalog-mode optimized is essentially tied with parquet+zstd (within 1 %), and pure-zstd-on-raw-bytes actually beats both. **Don't use 10 k row numbers as a proxy for production scale** — they understate Helium's compression by ~15 %.
+- Optimized Helium is the smallest on all 11 files: 46 to 88 % smaller than
+  `csv.zst`, 53 to 83 % than Avro + zstd, 34 to 85 % than Parquet, 32 to
+  75 % than ORC.
+- Most of the difference comes from floating-point columns (see §1.6).
+- The two throughput tables (`datarate`, `iperf` of `H-Bahn`) are larger here than in
+  §1.6, because the CLI keeps the times in CSV files as text.
+- Parquet and Helium use zstd level 3. pyarrow does not let ORC's level be set.
 
-The reason: each stripe carries fixed footer overhead (per-physical-column entry × 105 cols ≈ 25 KB/stripe). At 10 k rows that's ~25 KB / 1 MB ≈ 2-3 % overhead; at 100 k rows it's ~25 KB / 10 MB ≈ 0.25 % — almost free. And the pipeline shaping (delta, leb128) needs enough redundancy in the data stream for zstd to extract real value.
-
-### At 1 M rows (full ClickBench `hits_1.parquet`)
-
-Reproduce with `HELIUM_REPORT_MAX_ROWS=1000000` — takes >1 hour on Apple Silicon (the optimizer's measure-encoding path is O(rows × candidates)). For a faster estimate of full-scale numbers, extrapolate from 100 k: the pipeline-amortization effect is non-decreasing past ~100 k rows, so the 16.5 % advantage over parquet+zstd is approximately the floor.
-
-## 1.5 Real-data — DoNext 5G/4G, vs csv.zst and the Avro+zstd anchor
-
-> §1.5 and §1.6 were measured with `pco` 1.0 and before the `decimal_float` coder.
-> Helium's files are considerably smaller now (`H-Bahn/cell_data`: 1.63 MB instead of
-> 2.94 MB); §1.7 has
-> current numbers.
-
-The ClickBench numbers above are web-analytics data. This section uses real
-**telecom** data — the workload helium's "Avro+zstd 5G MR replacement" anchor
-targets. Dataset: **DoNext** (TU Dortmund, doi:10.17877/TUDODATA-2026-T6MYPO,
-CC BY 4.0, semicolon-CSV). The `Avro+zstd` anchor models real 5G storage:
-Avro-serialize (null codec) then compress the blob with zstd-3, with
-helium-inferred types (apples-to-apples).
-
-Below is **every** DoNext data file — 3 environments (H-Bahn / Mobile /
-static) × {cell, latency, iperf, datarate, neighboring} — first 100 k rows
-each (or the whole file if smaller), sizes in MB:
-
-| file | raw | csv.zst | avro+zstd (anchor) | **helium-opt** | opt vs csv.zst | opt vs avro |
-|---|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 19.70 | 4.18 | 5.07 | **2.94** | **+30%** | **+42%** |
-| H-Bahn/latency_data | 23.74 | 2.17 | 2.45 | **1.69** | +22% | +31% |
-| H-Bahn/iperf_data | 22.26 | 6.34 | 7.33 | **5.04** | +20% | +31% |
-| H-Bahn/datarate_data | 22.42 | 6.32 | 7.31 | **5.06** | +20% | +31% |
-| H-Bahn/neighboring_data | 11.84 | 2.84 | 4.06 | **2.93** | −3% | +28% |
-| Mobile/cell_data | 18.47 | 3.31 | 4.08 | **2.57** | +22% | +37% |
-| Mobile/latency_data | 23.58 | 3.20 | 3.77 | **2.93** | +8% | +22% |
-| Mobile/iperf_data | 28.75 | 7.71 | 8.73 | **6.49** | +16% | +26% |
-| Mobile/neighboring_data | 12.46 | 1.62 | 1.98 | **1.57** | +3% | +21% |
-| static/cell_data | 19.62 | 0.86 | 0.62 | **0.31** | +64% | +50% |
-| static/latency_data | 25.69 | 2.78 | 3.00 | **1.84** | +34% | +39% |
-
-- **helium-optimized beats the Avro+zstd 5G anchor on all 11 files** — +21 % to +50 % smaller. This is the headline: across the whole dataset, not one cherry-picked table.
-- **It beats `csv.zst` on 10 of 11** (+3 % to +64 %). The lone exception is `H-Bahn/neighboring_data` (−3 %): a 19-column, mostly low-cardinality neighbor table where zstd's whole-stream LZ slightly edges per-column framing. Even there it still beats the Avro anchor (+28 %).
-- **helium-*default* is now competitive too.** Since numeric data columns default to `pcodec` (which adapts per chunk internally), the default beats `csv.zst` on most files and lands within ~2% of the optimizer — the optimizer is no longer the sole differentiator, just the last few percent. See §1.6 for the per-file default-vs-optimized breakdown and the Parquet/ORC comparison.
-- Margins are widest on numeric MR-shaped data (cell, datarate, iperf, static) and narrowest on the small low-cardinality neighbor tables — exactly where you'd expect.
-
-Reproduce (after a local DoNext download, or `--fetch-all` to pull it):
 ```bash
 cargo build --release --features cli
-# whole dataset → one combined table (this is how the table above was made):
-scripts/donext_benchmark_all.sh /path/to/DoNext 100000
-# or a single file:
-scripts/donext_benchmark.sh /path/to/DoNext/H-Bahn/cell_data.csv 100000 ';'
-```
-See `scripts/README.md`.
-
-**The real value of testing on DoNext was robustness, not ratios**: real messy
-input (non-UTF8 binary columns, European `;` delimiters, sparse nulls beyond
-the inference sample window, Datetime columns) exposed and fixed **four
-production bugs** the synthetic suite called green. Validate on real data
-before claiming production-readiness.
-
-## 1.6 DoNext — vs Parquet & ORC (same zstd-3, same stripe)
-
-§1.5 compares against `csv.zst` and the Avro anchor; this extends it to the two
-mainstream columnar stores. Every DoNext file's first 100 k rows is written as
-Helium (default **and** optimized), Parquet (pyarrow, **zstd level 3**), ORC
-(pyarrow, zstd), each in a single row-group/stripe so the stripe size is
-identical across the three. Sizes in MB.
-
-| file | helium-default | helium-opt | parquet | orc | opt vs parquet | opt vs orc |
-|---|---:|---:|---:|---:|---:|---:|
-| H-Bahn/cell_data | 3.00 | **2.94** | 3.38 | 3.78 | **+13%** | **+22%** |
-| H-Bahn/datarate_data | 5.19 | **5.17** | 5.26 | 5.01 | +2% | −3% |
-| H-Bahn/iperf_data | 5.16 | **5.15** | 5.28 | 5.04 | +2% | −2% |
-| H-Bahn/latency_data | 1.80 | **1.72** | 1.76 | 2.16 | +3% | **+21%** |
-| H-Bahn/neighboring_data | 2.94 | **2.93** | 3.74 | 3.55 | **+22%** | **+17%** |
-| Mobile/cell_data | 2.63 | **2.57** | 3.46 | 2.85 | **+26%** | +10% |
-| Mobile/iperf_data | 6.55 | **6.49** | 6.44 | 6.88 | −1% | +6% |
-| Mobile/latency_data | 3.25 | **2.93** | 3.20 | 3.09 | +8% | +5% |
-| Mobile/neighboring_data | 1.57 | **1.57** | 1.77 | 1.64 | +12% | +4% |
-| static/cell_data | 0.35 | **0.31** | 0.73 | 0.42 | **+58%** | **+27%** |
-| static/latency_data | 1.96 | **1.88** | 2.28 | 2.06 | **+17%** | +9% |
-
-- **helium-optimized is smaller than Parquet on 11 of 11** here (median ~+13%,
-  up to +58%) and **smaller than ORC on 9 of 11** (median ~+9%). The wins are
-  widest on regular numeric MR data (`static/cell`: half the size of Parquet);
-  the two ORC losses are throughput tables and are within noise.
-- **The edge is per-column encoding, not the container.** All three are
-  columnar with efficient null handling (Helium present-mask + RLE/bitpack,
-  ORC present stream, Parquet definition levels) and store only non-null values
-  — nulls cost roughly the same everywhere. Helium wins because the optimizer
-  picks pcodec / gorilla / delta / dictionary per column, which Parquet/ORC do
-  not search at zstd-3.
-- **Default vs optimized:** with numeric columns defaulting to `pcodec`, the
-  remaining optimizer gain over the default collapsed from a median of +32% to
-  **+1.9%** — i.e. `convert` without `optimize-schema` already produces files
-  that beat or tie Parquet/ORC. (Before that change, helium-default was *larger*
-  than both on 11/12 files.)
-- **Caveat:** the Parquet comparison is exact-level (both at zstd-3); pyarrow's
-  ORC writer does not expose a zstd level, so the ORC column uses Apache ORC's
-  default level — treat the ORC margins as approximate.
-
-Reproduce (needs `pip install pyarrow` for the ORC/Parquet arms):
-```bash
-cargo build --release --features cli
-python3 scripts/donext_format_comparison.py /path/to/DoNext 100000
+pip install pyarrow fastavro
+scripts/donext_benchmark_all.sh /path/to/DoNext 100000          # csv.zst and Avro
+python3 scripts/donext_format_comparison.py /path/to/DoNext 100000   # Parquet and ORC
 ```
 
-## 1.7 DoNext — vs Vortex
+## 1.6 DoNext — vs Vortex
 
 [Vortex](https://github.com/vortex-data/vortex) is the closest competitor on
 file size: its `compact` profile, like Helium, uses pcodec for numbers and zstd
-for text. Measured with `vortex-data` 0.98.0, Helium with `pco` 1.1, 100 k rows
+for text. Measured with `vortex-data` 0.98.0, 100 k rows
 per Helium stripe and Parquet row group. All formats get the same Arrow table,
 and every file is read back and compared with it.
 
@@ -220,9 +144,7 @@ Median +18.1 %. With the first 1 M rows of each file the median is +19.0 % (rang
 
 Most of the lead comes from floating-point columns. Loggers print numbers as decimal
 text, often with six significant digits, and `decimal_float` stores those digits
-instead of the binary fraction. Averages repeat, so they go into dictionaries. Before
-Helium had either, the two formats were about equal (median +2.7 %).
-
+instead of the binary fraction. Averages repeat, so they go into dictionaries.
 
 **Measurement Reports** (nested): 500,000 serving-cell rows from `Mobile`, each
 with the list of neighbour cells from the same scan (413,546 in total):
@@ -304,7 +226,7 @@ python3 scripts/vortex_comparison.py speed  /path/to/DoNext
 
 ## 2. SQL query latency — DataFusion via `helium sql`
 
-Build a multi-stripe fixture once (4 stripes for a 1 M-row file):
+Build a file with 100 stripes once:
 
 ```bash
 cargo run --release --features cli -- \
@@ -319,7 +241,7 @@ All queries below run with:
 cargo run --release --features cli,datafusion -- sql "<QUERY>" /tmp/hits_1_ms.he
 ```
 
-Steady-state numbers (after one warmup run; cold-start adds ~1 s for Tokio runtime + file open):
+Wall time of the whole command, after one warm-up run:
 
 | Query | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---|
@@ -336,8 +258,8 @@ Steady-state numbers (after one warmup run; cold-start adds ~1 s for Tokio runti
 Takeaways:
 - **`COUNT(*)` / `MIN` / `MAX` are O(1)** — they read footer bytes only. No data scan.
 - **Range pushdown works** — `WHERE EventTime > X` stripes whose `[min, max]` doesn't intersect get skipped.
-- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.2 MB to a 102.6 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
-- Opening the 100-stripe file parses a 0.6 MB footer, which is most of the 0.04 s. Up to v0.2.0 the footer held a Bloom filter for every column with many values; it was 23.6 MB and took ~0.37 s to parse.
+- **Bloom filters pay off for lookups by a value with many distinct ones.** The three above add 2.3 MB to a 102.2 MB file. They are off by default, because on well-compressed columns they can be larger than the data.
+- Opening the 100-stripe file parses a 0.5 MB footer, which is most of the 0.04 s.
 
 ## 3. Memory profile — `convert` with chunked I/O
 
@@ -354,16 +276,17 @@ Takeaways:
 | **`--stripe-rows 10000` (streaming)** | **~180 MB** | 1.7 s |
 | `--stripe-rows 0` (default; in-memory) | ~2.6 GB | 1.7 s |
 
-**14 × memory reduction.** Parquet files are read column by column in their own types. When every value still went through text, this took 21 s and ~260 MB with `--stripe-rows 10000` on the same machine, and 28 s and ~4.7 GB without.
+**14 × less memory.**
 
-This is the file size you can safely `helium convert` on a 16 GB laptop:
-- With streaming (`--stripe-rows 10000`): no practical limit. Footer entries grow with stripe count, but bounded.
-- Without streaming: ~2 GB Parquet input is the realistic ceiling.
+What that means for large files:
+- With streaming, memory depends on the rows per stripe and not on the file. Only the
+  footer grows, by about 5 KB per stripe with 105 columns.
+- Without streaming, all rows must fit in memory, here about 15 times the size of the
+  Parquet file. JSON files that are one large array are always read as a whole.
 
-## 4. Standalone codec API throughput
+## 4. Standalone codec API
 
 ```rust
-// Reproduce inline. Requires `--release` for representative numbers.
 use helium::{ColumnData, compress, decompress};
 
 let ts: Vec<i64> = (0..10_000)
@@ -379,16 +302,14 @@ println!("{} → {}  ({:.0}× compression)",
          raw_bytes as f64 / encoded.len() as f64);
 ```
 
-Representative numbers (Apple M, release):
+Sizes with the default pipelines, 10,000 values of 8 bytes (80,000 bytes) each:
 
-| Input shape | Pipeline picked | Raw bytes | Compressed | Ratio |
-|---|---|---:|---:|---:|
-| 10 k uniform timestamps (i64) | delta_of_delta + leb128 + zstd | 80,000 | < 4,000 | > 20 × |
-| 10 k jittered timestamps (i64) | delta + leb128 + zstd | 80,000 | ~12,000 | ~7 × |
-| 10 k f64 sensor gauges | gorilla + zstd | 80,000 | ~600 | ~130 × |
-| 10 k random u64 | delta + leb128 + zstd | 80,000 | ~80,000 | ~1 × (no leverage on random) |
-
-Encode/decode throughput is **bounded by zstd in most cases** — typically 100-500 MB/s depending on column shape. Run `cargo bench` for criterion-statistical numbers per coder.
+| Values | Pipeline | Compressed | Ratio |
+|---|---|---:|---:|
+| timestamps at equal intervals (i64) | `pcodec` | 73 bytes | 1,096 × |
+| timestamps every second, up to 1 s late (i64) | `pcodec` | ~3.9 KB | ~20 × |
+| measurements with two decimals, 300 different ones in random order (f64) | `decimal_float` | ~10.4 KB | ~7.7 × |
+| random u64 | `pcodec` | ~80 KB | 1 × |
 
 ## 5. File-format overhead reference
 
@@ -397,25 +318,24 @@ For a 1 M-row × 105-column `.he` file with default writer settings:
 | Component | Size | % of file | Notes |
 |---|---:|---:|---|
 | Schema header (zstd-compressed JSON) | 1.1 KB | < 0.01 % | `SCHEMA_ZSTD_LEVEL = 3` |
-| Body (encoded column data) | ~93 MB | ~99.6 % | Per-column pipeline output |
-| Footer (zstd-compressed JSON) | 17 KB single-stripe / 0.6 MB at 100 stripes | < 0.6 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
+| Body (encoded column data) | ~95 MB | > 99 % | Per-column pipeline output |
+| Footer (zstd-compressed JSON) | 16 KB single-stripe / 0.5 MB at 100 stripes | < 0.6 % | Per-stripe per-column index entries, min/max and small sets of distinct values |
 | Per-stripe min/max stats | included in footer | — | ~3 bytes per leaf after zstd |
 | Per-stripe distinct values | included in footer | — | At most 256 values and 8 KB of text per column per stripe |
 | Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, outside the footer |
 
 On `hits_1.he` with `--stripe-rows 10000`:
-- `helium stats hits_1_ms.he --no-values` reports actual layout in ~40 ms (no body bytes read).
-- `helium stats hits_1_ms.he` (with min/max scan) reports the same plus per-column min/max — uses footer stats first, falls back to scan if stats absent. ~1.5 s on 1 M rows.
+- `helium stats hits_1_ms.he` takes ~30 ms: sizes, minima and maxima come from the footer. Only files without statistics are read completely.
 
 ## 6. Reproducing this document
 
-Numbers in this file are from the `helium-columnar` v0.1.0 release. To rebuild
-the full picture:
+All commands in one place:
 
 ```bash
 # 0. Real-data DoNext benchmark — after downloading the dataset:
 scripts/donext_benchmark_all.sh /path/to/DoNext 100000      # full per-file matrix
-scripts/donext_benchmark.sh /path/to/DoNext/H-Bahn/cell_data.csv 100000 ';'  # single file
+python3 scripts/donext_format_comparison.py /path/to/DoNext 100000   # Parquet, ORC
+python3 scripts/vortex_comparison.py flat /path/to/DoNext            # also: nested, small, speed
 
 # 1. Compression numbers (writes target/format-comparison.md):
 HELIUM_PARQUET_PATH=hits_1.parquet \
@@ -448,7 +368,7 @@ done
 
 Honest accounting of where the current implementation underperforms:
 
-- **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, ~370 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
+- **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, about 25 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "DuckDB loadable extension — read_he(path) table function for Helium .he files"
 license = "MIT"
-repository = "https://github.com/helium-rs/helium"
+repository = "https://github.com/vectorsss/helium-columnar"
 
 [lib]
 name = "helium_duckdb"

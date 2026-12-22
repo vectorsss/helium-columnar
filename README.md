@@ -1,33 +1,56 @@
 # Helium
 
-> Published on crates.io as **`helium-columnar`** (the name `helium` was
-> taken); you still `use helium` in code and the CLI is still `helium`.
+[![CI](https://github.com/vectorsss/helium-columnar/actions/workflows/ci.yml/badge.svg)](https://github.com/vectorsss/helium-columnar/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/helium-columnar.svg)](https://crates.io/crates/helium-columnar)
+[![docs.rs](https://img.shields.io/docsrs/helium-columnar)](https://docs.rs/helium-columnar)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-DEA584.svg?logo=rust)](Cargo.toml)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB.svg)](python/README.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-D97757.svg)
 
-A columnar compression framework in Rust. Strongly typed coder pipelines,
-JSON-driven schemas, a versioned `.he` file format with column pruning, a
-DataFusion `TableProvider` so any `.he` file is queryable via SQL, and a
-built-in bench suite.
+**Small files for structured data, queryable with SQL.** Helium is a columnar
+compression framework in Rust with its own file format, `.he`.
 
-**On ClickBench (100 k rows × 105 cols)**: a Helium catalog-mode
-optimized file is **7.46 MB** vs Parquet+zstd's **8.93 MB** (~**16% smaller**)
-and beats pure-zstd-on-raw-bytes (7.56 MB) by ~1%. **`SELECT count(*)`
-answers from metadata alone** (~40 ms on a 1 M-row, single-stripe file) and stripe-level filter pushdown skips
-non-matching stripes without reading them. See
-[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for the full breakdown
-including 10 k / 1 M scaling, pure zstd / lz4 baselines, and
-SQLite-vs-Helium query latency at small scale.
+[Quickstart](#5-minute-quickstart--csv--he--sql) ·
+[Use as a library](#quick-start) ·
+[Performance](docs/PERFORMANCE.md) ·
+[Python](python/README.md) ·
+[DuckDB](duckdb/README.md) ·
+[Roadmap](docs/ROADMAP.md) ·
+[Changelog](CHANGELOG.md)
 
-> **Status:** pre-1.0 (0.x). The API and on-disk `.he` format may change
-> between minor versions; there is no on-disk stability promise yet —
-> regenerate `.he` files from source when upgrading.
+- 🗜️ **Small.** An encoding for every column, chosen by measuring if you like.
+- 🔎 **Queryable.** SQL through DataFusion. `count(*)`, `min` and `max` come from the
+  footer, and filters skip the parts of a file that cannot match.
+- 🔄 **Connected.** Reads and writes CSV, JSON, Avro, Parquet and Arrow, nested data
+  included. The schema comes from the source file.
+- 🛡️ **Checked.** Checksums over the schema, the footer and every column.
+
+Sizes in MB, for the first 100,000 rows of real tables:
+
+| Table | csv.zst | Parquet + zstd | Helium | smaller than Parquet |
+|---|---:|---:|---:|---:|
+| 5G measurements (DoNext `H-Bahn/cell_data`) | 4.18 | 3.34 | **1.61** | 52 % |
+| 5G measurements (DoNext `Mobile/cell_data`) | 3.31 | 3.42 | **1.05** | 69 % |
+| Web analytics (ClickBench, 105 columns) | 13.09 | 9.69 | **7.49** | 23 % |
+
+On all 11 DoNext tables Helium is 34 to 85 % smaller than Parquet, and 6 to 38 %
+smaller than Vortex `compact`. [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) has all
+numbers and how to reproduce them.
+
+> **Name:** the package is `helium-columnar`, because `helium` was taken on crates.io.
+> In code it is `use helium`, and the command is `helium`.
+>
+> **Status:** pre-1.0. The API and the `.he` format may change between 0.x minor
+> versions; keep the source data, and write `.he` files again when upgrading.
 
 ---
 
 ## 5-minute quickstart — `.csv` → `.he` → SQL
 
 ```bash
-# 1. Install the CLI from source (clone the repo first).
-cargo install --path . --features cli,datafusion
+# 1. Install the CLI. In a clone of the repository: cargo install --path . …
+cargo install helium-columnar --features cli,datafusion
 
 # 2. Convert a CSV / Parquet / JSON / Avro file to .he.
 #    --stripe-rows 10000 splits into 10k-row stripes so SQL filter pushdown
@@ -45,10 +68,11 @@ helium slice events.he -o subset.he --columns ts,user_id,event_type
 helium stats events.he --no-values
 # File:     events.he
 # Format:   v1
-# Size:     2,398,712 bytes total
-#   Schema header: 932 bytes
-#   Body:          2,394,288 bytes
-#   Footer:        3,492 bytes
+# Size:     102,173,198 bytes total
+#   Schema header: 1,127 bytes
+#   Body:          101,660,222 bytes
+#   Shared:        345,698 bytes counted for several columns or stripes, stored once
+#   Footer:        511,849 bytes
 # Stripes:  100
 # Rows:     1,000,000
 # ...
@@ -83,7 +107,7 @@ That's the end-to-end path. A few things worth knowing:
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
   constant-fold (no scan; the cost is parsing the footer).
-- **Library use**: `helium-columnar = { version = "0.3", features = ["arrow",
+- **Library use**: `helium-columnar = { version = "0.1", features = ["arrow",
   "datafusion"] }` then (as `use helium::...`) build a
   `HeliumTableProvider::try_new(path)?` and register it in your own
   `SessionContext`. See `examples/datafusion_smoke.rs`.
@@ -141,8 +165,7 @@ exceeds zstd-direct-on-wire on the same payload.
 Pre-training amortizes structural redundancy across batches without
 per-batch columnar framing.
 
-For the underlying analysis (per-column fixed-overhead breakdown
-showing why the threshold lands where it does) see
+For measurements with 100 to 100,000 rows per file see "Many small files" in
 [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 ---
@@ -179,7 +202,7 @@ decomposition and the matching `LogicalColumn` constructor.
 ```toml
 # Cargo.toml — the package is `helium-columnar`, imported as `helium`.
 [dependencies]
-helium-columnar = { version = "0.3", default-features = true }
+helium-columnar = { version = "0.1", default-features = true }
 ```
 
 ### 30-second example — pipeline only
@@ -268,7 +291,8 @@ either:
 - `NonBlockCoder` — can emit output as soon as it sees each input value
   (delta, varint, RLE, bit-packing with fixed width, Gorilla XOR)
 - `BlockCoder` — needs the whole buffer before emitting output (zstd, lz4,
-  pcodec, bit-packing with auto width, deltamin, Elias-Fano)
+  snappy, pcodec, decimal floats, UUIDs, bit-packing with auto width, deltamin,
+  Elias-Fano)
 
 This split is the framework's central abstraction.
 
@@ -301,7 +325,7 @@ match the next stage's accepted input type).
 |---|---|
 | signed integer | `I8`, `I16`, `I32`, `I64` |
 | unsigned integer | `U8`, `U16`, `U32`, `U64` |
-| float | `F32`, `F64` |
+| float | `F16`, `F32`, `F64` |
 | opaque | `Bytes` (post-encoding byte buffer, not a user-level column type) |
 
 `ColumnData` carries the actual values: `ColumnData::I64(Vec<i64>)`,
@@ -327,9 +351,9 @@ Maps stable string IDs to factories. `CoderRegistry::default()` / `::with_builti
 registers every coder in this crate:
 
 ```
-delta        leb128        rle          deltamin     bitpack_fixed {width: u32}
-bitpack_auto zstd {level}  lz4          pcodec {level}
-gorilla      elias_fano    delta_of_delta  decimal_float  uuid
+delta        delta_of_delta  leb128  rle   deltamin  bitpack_fixed {width}  bitpack_auto
+zstd {level} lz4             snappy  gorilla  elias_fano
+pcodec {level}  decimal_float  uuid
 ```
 
 Factories auto-specialize from the column's physical type — writing
@@ -533,6 +557,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `bitpack_auto` | block | integer | `Bytes` | — | scans for max, derives width, prepends it |
 | `zstd` | block | `Bytes` | `Bytes` | `level: i32` (default 3) | general-purpose compressor |
 | `lz4` | block | `Bytes` | `Bytes` | — | faster than zstd, lower ratio |
+| `snappy` | block | `Bytes` | `Bytes` | — | like `lz4`; for comparisons with other formats |
 | `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f16` / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
 | `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
@@ -567,6 +592,7 @@ writer needs exactly one pipeline per physical column, in the listed order.
 | `List { inner }` | `offsets: U32`, then `inner`'s leaves |
 | `Map { key, value }` | `offsets: U32`, then `key`'s leaves, then `value`'s leaves |
 | `Nullable { inner }` | `present: U8`, then `inner`'s leaves (values compacted to present rows) |
+| `Union { variants }` | `tag: U8`, then each variant's leaves |
 | `Dictionary { inner }` | `inner`'s leaves (the dictionary), then `indices: U32` |
 | `Bool` | `values: U8` (1 = true) |
 | `Decimal128` | `high: I64`, `low: I64` |
@@ -823,7 +849,7 @@ can isolate *which* column/stage failed. Common variants:
 | `UnknownCoder(String)` | schema references a coder ID the registry doesn't know |
 | `InvalidParam { coder, param, reason }` | coder parameter in schema is missing, wrong type, or out of range |
 | `Schema { column, reason }` | schema validation (duplicate names, shape mismatches, encodings count) |
-| `Format(String)` | file-level: bad magic, truncated, malformed footer |
+| `Format(String)` | file-level: bad magic, unsupported version, truncated, malformed footer |
 | `Io(std::io::Error)` | underlying writer/reader IO |
 | `Json(serde_json::Error)` | schema or footer JSON couldn't be parsed |
 
@@ -832,7 +858,7 @@ the problem. Example: a single-byte corruption inside a column's data
 produces an error like:
 
 ```
-coder 'name': stripe 2 physical column CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed
+coder 'name': data appears corrupted (stripe 2 leaf 'offsets' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)
 ```
 
 ---
@@ -963,8 +989,8 @@ The report carries **two helium columns**:
   Reveals whether helium's pre-pcodec shaping gives pcodec extra leverage
   versus pcodec alone. `—` where the swap isn't semantically defined.
 
-Representative ratios (Apple Silicon, release, 100k rows, **winner per row
-in bold**):
+Representative ratios (Apple Silicon, release, 100k rows, winner per row
+marked with `*`):
 
 ```
 Dataset            Raw      gzip   lz4    zstd    pcodec   helium(zstd)  helium(pco)
@@ -981,35 +1007,29 @@ user_agents_utf8   4.9 MB   23.1x  11.2x  21.3x   —        58.9x         61.6*
 log_messages_utf8  4.7 MB   5.7*   3.6x   5.3x    —        5.4x          —
 uuids_utf8         3.5 MB   1.7x   1.0x   1.9x    —        1.9*          —
 
-(* = best in row. Multi-tool ties go to the leftmost entry.)
+(Multi-tool ties go to the leftmost entry.)
 ```
 
 Takeaways:
 
-- **On structured data helium leads**: uniform timestamps (zstd tail shines
-  on the near-all-zero post-dod stream), temperature gauges (gorilla+zstd
-  crushes), low-cardinality strings (dict + bitpack/pcodec on indices).
-- **`helium(pco)` wins on dict-string columns**: swapping bitpack+zstd for
-  pcodec on the indices column compresses ~30% more on log levels and ~5%
-  more on user agents. **And decodes 2-3× faster** (see decode throughput
-  table in the full report).
-- **On pcodec's home turf (typed numerics with moderate entropy) pcodec
-  alone wins**: jittered timestamps, rsrp, sorted u32 postings. Helium's
-  shaping stages don't help pcodec beyond what it already does internally.
-- **On fundamentally random data nothing wins** — helium stays within
-  noise of the best byte-level compressor, proving there's no hidden
-  framework overhead eating the budget.
-- **On generic text (log_messages) gzip/zstd beats helium** by a whisker —
-  LZ77's sliding-window repetition model outperforms a pure offsets+data
-  split when the repetition is in the data bytes themselves.
+- **On structured data helium leads**: uniform timestamps, temperature gauges
+  (`gorilla` + zstd), low-cardinality strings (dictionary, then bit-packing or
+  `pcodec` on the indices).
+- **`helium(pco)` wins on dictionary columns**: with `pcodec` on the indices, log
+  levels take 23 % less space and user agents 4 % less, and decoding is about 1.5
+  times as fast.
+- **On numbers with moderate entropy `pcodec` alone wins or ties**: jittered
+  timestamps, rsrp, sorted u32 postings. The stages before it do not help there.
+  That is why `pcodec` is the default for integers.
+- **On random data there is little to gain**: at most 1.2x.
+- **On generic text (log_messages) gzip is slightly ahead.**
 
-**Encode/decode speed**: lz4 dominates raw throughput in almost every row.
-Helium's encode wins on a few shapes where its pipeline avoids a heavy
-generic compressor (e.g. `dod+leb128+zstd` on uniform timestamps, where
-the zstd stage sees near-empty input, hits ~3.9 GB/s). Helium(pco) decode
-is *significantly* faster than helium(zstd) decode on dict columns
-(~3× faster on user_agents). Full numbers live in
-`target/compression-report.md`.
+The report uses fixed pipelines to compare coders. It does not include
+`decimal_float`, the default for floats; see `tests/decimal_float.rs` and
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §1.6 for that.
+
+**Encode/decode speed**: lz4 has the highest throughput in most rows. Full numbers
+are in `target/compression-report.md`.
 
 Absolute numbers will shift across hardware; the *ordering* is what
 matters for coder selection.
@@ -1040,8 +1060,8 @@ source when upgrading.)
 
 The schema JSON in the header **and** the footer JSON are both
 zstd-compressed. `footer_len` is the compressed length; `footer_crc32c` is
-over the compressed bytes (so corruption is caught before zstd
-decompression, mirroring how the schema header is integrity-checked).
+over the compressed bytes, so corruption is caught before decompression. The
+footer holds the CRC32C of the compressed schema.
 
 ```
 [0..6]          magic = b"HELIUM"
@@ -1060,6 +1080,7 @@ body_start = 12 + S
 
 [..tail-20]     zstd-compressed footer JSON; decompressed contents:
                 {
+                  "schema_crc32c": <u32>,
                   "stripes": [
                     {
                       "row_count": <u64>,
@@ -1141,7 +1162,9 @@ On read the reader:
 2. Verifies `CRC32C(footer_bytes_on_disk) == footer_crc32c` **before**
    any decompression — detects tampering of the index structure before the
    compressed footer is decoded.
-3. For every physical column it reads, verifies `CRC32C(bytes) ==
+3. Verifies the CRC32C of the schema in the header, or of the schema hash in
+   catalog mode.
+4. For every physical column it reads, verifies `CRC32C(bytes) ==
    stored_crc32c` before handing bytes to the decode pipeline — detects
    single-byte flips in the body.
 
@@ -1150,10 +1173,7 @@ CRC failures surface as `HeliumError::Corrupted { coder, reason }` where
 dotted leaf path (e.g. `"outer.item.values"`) so operators can pinpoint
 the failing leaf even in a deeply nested type.
 
-The schema and footer bytes themselves are NOT separately CRC'd beyond
-the on-disk CRC: corruption that survives the on-disk CRC (vanishingly
-unlikely under random bit-flips) surfaces as a zstd decode error or
-JSON parse error wrapped in `HeliumError::Format`.
+For a damaged schema or footer, `coder` is `<schema>` or `<footer>`.
 
 ---
 
@@ -1164,8 +1184,8 @@ JSON parse error wrapped in `HeliumError::Format`.
   query latency, memory profile, file-format overheads, and reproduction
   commands.
 - **[`docs/ROADMAP.md`](./docs/ROADMAP.md)** — planned work (SIMD coders,
-  parallel query execution, `f16`, object-store backends).
-- **[`CLAUDE.md`](./CLAUDE.md)** — guidance for working inside this repo
+  random access within a stripe, object-store backends).
+- **[`CLAUDE.md`](https://github.com/vectorsss/helium-columnar/blob/main/CLAUDE.md)** — guidance for working inside this repo
   (module layout, gotchas, anti-patterns).
 
 Tests worth browsing for more examples:

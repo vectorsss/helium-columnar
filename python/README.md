@@ -8,7 +8,7 @@ Two complementary APIs:
 - a **numpy** API for numeric arrays and flat string/binary columns
   (`compress` / `decompress`, `write_he` / `read_he`); and
 - an **Arrow / pandas** API (`write_table` / `read_table`) that round-trips the
-  full Helium type set — nullable, nested (Struct / List), and semantic
+  full Helium type set — nullable, nested (Struct / List / Map), and semantic
   (Date / Datetime / Time / Duration / Decimal / UUID) columns.
 
 ## Installation (development)
@@ -16,7 +16,7 @@ Two complementary APIs:
 ```bash
 cd python/
 python -m venv .venv && source .venv/bin/activate
-pip install maturin numpy pytest
+pip install maturin numpy pytest   # needs Rust 1.88 or later too
 pip install pyarrow pandas        # for the Arrow / pandas API
 maturin develop
 ```
@@ -155,7 +155,5 @@ in [`PACKAGING.md`](PACKAGING.md); publishing is prepared but not yet enabled.
 
 ## Roadmap
 
-See [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings → pyhelium*. The headline
-Arrow / pandas interop, encoding control, and streaming/projection have landed;
-remaining items are Map round-trip (main-crate fix), dictionary-encoding control,
-and turning on PyPI publishing.
+See [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings → pyhelium*. What remains
+is control over dictionary encoding, and publishing on PyPI.

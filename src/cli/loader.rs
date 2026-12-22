@@ -1,20 +1,20 @@
-//! Format detection and data loading for helium-cli subcommands.
+//! Format detection and data loading for the subcommands.
 //!
 //! # Supported formats
 //!
 //! | Extension | Schema inference | Data loading |
 //! |---|---|---|
-//! | `.csv` | `helium_schema::csv` | Flat columns (Primitive / Utf8 / Nullable) |
-//! | `.json` / `.ndjson` | `helium_schema::json` | Recursive nested types |
-//! | `.parquet` | `helium_schema::parquet` | Recursive nested types |
-//! | `.avsc` | `helium_schema::avro` | Schema-only; no binary data |
-//! | `.avro` | `helium_schema::avro` | Full nested data via Avro OCF reader |
+//! | `.csv` | `helium::schema::csv` | Flat columns (Primitive / Utf8 / Nullable) |
+//! | `.json` / `.ndjson` | `helium::schema::json` | Recursive nested types |
+//! | `.parquet` | `helium::schema::parquet` | Recursive nested types |
+//! | `.avsc` | `helium::schema::avro` | Schema-only; no binary data |
+//! | `.avro` | `helium::schema::avro` | Full nested data via Avro OCF reader |
 //!
 //! # Data loading contract
 //!
 //! [`load_data`] returns a `Vec<(column_name, LogicalType, LogicalColumn)>` that
-//! can be passed directly to [`helium_optimizer::Optimizer::optimize`] or written
-//! via [`helium_core::HeliumWriter`].
+//! can be passed directly to [`helium::optimizer::Optimizer::optimize`] or written
+//! via [`helium::HeliumWriter`].
 //!
 //! The JSON loader supports all recursive `LogicalType` variants (Struct, List,
 //! Map, Nullable, Union), and the Parquet loader all that Parquet has.  The CSV

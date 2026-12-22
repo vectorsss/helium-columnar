@@ -1,4 +1,4 @@
-//! `helium optimize-schema` — produce a measured-optimal schema via helium-optimizer.
+//! `helium optimize-schema` — produce a measured-optimal schema.
 
 use std::path::Path;
 

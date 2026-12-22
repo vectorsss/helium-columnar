@@ -55,8 +55,7 @@ pub use crate::{canonicalize_json, schema_hash};
 /// `<blake3-hex>.json` file per registered schema.
 ///
 /// The catalog is a write/admin path; the read hot path can use direct
-/// filesystem lookups via [`Catalog::resolver`] without dragging the rest of
-/// helium-catalog through the dependency graph.
+/// filesystem lookups via [`Catalog::resolver`].
 #[derive(Debug, Clone)]
 pub struct Catalog {
     dir: PathBuf,
