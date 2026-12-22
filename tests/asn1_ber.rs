@@ -644,3 +644,135 @@ fn times_and_numbers_as_bytes() {
     let row = read(&decoder, &hex("30(80(05) 81(3132))")).unwrap();
     assert_eq!(row, ["5 \"12\""]);
 }
+
+/// A file of TS 32.297: its header, and a header before every record.
+fn cdr_file(count: u32, lost: u8, releases: &str, extensions: &str, records: &[&str]) -> Vec<u8> {
+    let extensions = hex(extensions);
+    let mut body = Vec::new();
+    for record in records {
+        body.extend(hex(record));
+    }
+    let len = 48 + extensions.len();
+    let mut file = u32::try_from(len + body.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    file.extend(u32::try_from(len).unwrap().to_be_bytes());
+    file.extend(hex(releases));
+    file.extend([0x4E; 8]);
+    file.extend(count.to_be_bytes());
+    file.extend([0; 25]);
+    file.push(lost);
+    file.extend(extensions);
+    file.extend(body);
+    file
+}
+
+fn read_with_warnings(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let decoder = decoder("", "T ::= SEQUENCE { a INTEGER }");
+    let mut reader = decoder.reader(bytes);
+    let mut rows = Vec::new();
+    while let Some(columns) = reader.next_chunk(2).unwrap() {
+        rows.extend((0..columns[0].row_count()).map(|row| show(&columns[0], row)));
+    }
+    (rows, reader.warnings().to_vec())
+}
+
+#[test]
+fn files_with_headers() {
+    let one = "0005 6020 30(02(01))";
+    // A release after Rel-9 has one more byte.
+    let two = "0005 E020 06 30(02(02))";
+    for (releases, extensions) in [
+        ("6060", "0000 0000"),
+        // Without a private extension, its length can be left out.
+        ("6060", "0000"),
+        ("6060", "0003 AABBCC 0002 DDEE"),
+        ("E060", "0003 AABBCC 0002 DDEE 06"),
+        ("E0E0", "0000 0001 DD 06 05"),
+        ("E0E0", "0000 06 05"),
+    ] {
+        let file = cdr_file(2, 0, releases, extensions, &[one, two]);
+        let expected = (vec!["1".to_string(), "2".to_string()], vec![]);
+        assert_eq!(
+            read_with_warnings(&file),
+            expected,
+            "{releases} {extensions}"
+        );
+
+        // Several files, one of them empty, and zeros at the end.
+        let mut files = file.clone();
+        files.extend(cdr_file(0, 0, "0000", "0000 0000", &[]));
+        files.extend(&file);
+        files.extend([0; 7]);
+        let (rows, warnings) = read_with_warnings(&files);
+        assert_eq!((rows.join(" "), warnings.len()), ("1 2 1 2".into(), 0));
+    }
+    let empty = cdr_file(0, 0, "0000", "0000 0000", &[]);
+    assert_eq!(read_with_warnings(&empty), (vec![], vec![]));
+}
+
+#[test]
+fn file_headers_that_report_missing_records() {
+    let one = "0005 6020 30(02(01))";
+    let mut files = cdr_file(3, 0, "6060", "0000 0000", &[one]);
+    files.extend(cdr_file(1, 0x84, "6060", "0000 0000", &[one]));
+    files.extend(cdr_file(1, 0x04, "6060", "0000 0000", &[one]));
+    files.extend(cdr_file(1, 0x80, "6060", "0000 0000", &[one]));
+    files.extend(cdr_file(0, 0x7F, "6060", "0000 0000", &[one]));
+    let (rows, warnings) = read_with_warnings(&files);
+    assert_eq!(rows.len(), 5);
+    let expected = [
+        "gives 3 records, but the file has 1",
+        "byte 61 says that 4 records were lost",
+        "byte 122 says that 4 or more records were lost",
+        "byte 183 says that an unknown number of records were lost",
+        "byte 244 says that 127 or more records were lost",
+        "gives 0 records, but the file has 1",
+    ];
+    assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+    for (warning, expected) in warnings.iter().zip(expected) {
+        assert!(warning.contains(expected), "{warning}");
+    }
+}
+
+#[test]
+fn files_with_headers_that_are_not_valid() {
+    let decoder = decoder("", "T ::= SEQUENCE { a INTEGER }");
+    for (record, reason) in [
+        ("0005 6040 30(02(01))", "encoded with PER"),
+        ("0005 6060 30(02(01))", "encoded with PER"),
+        ("0005 6080 30(02(01))", "encoded with XER"),
+        (
+            "0006 6020 30(02(01))",
+            "the input ends before the record does",
+        ),
+        ("0006 6020 30(02(01)) FF", "does not have the length"),
+        (
+            "0004 6020 30(02(01))",
+            "a value is longer than what contains it",
+        ),
+        ("0000 6020", "does not have the length"),
+        ("0005 60", "the input ends before the record does"),
+    ] {
+        let file = cdr_file(1, 0, "6060", "0000 0000", &[record]);
+        let message = match decoder.reader(&file[..]).next_chunk(0) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{record} was read"),
+        };
+        assert!(message.contains(reason), "{record}: {message}");
+    }
+}
+
+#[test]
+fn records_that_resemble_a_file_header() {
+    // The second length is that of a header, but the lengths inside do not fit.
+    let decoder = decoder("IMPLICIT TAGS", "T ::= [0] SEQUENCE { a [0] INTEGER }");
+    let mut file = Vec::new();
+    for _ in 0..300 {
+        file.extend(hex("A0(80(0000))"));
+    }
+    assert_eq!(read(&decoder, &file).unwrap().len(), 300);
+    // Shorter than a header.
+    assert_eq!(read(&decoder, &file[..12]).unwrap().len(), 2);
+}

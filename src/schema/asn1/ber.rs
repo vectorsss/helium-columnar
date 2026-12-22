@@ -5,11 +5,12 @@
 //! values that the module does not know.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read};
+use std::io::Read;
 
 use crate::{ColumnData, HeliumError, LogicalColumn, Result, Schema};
 
 use super::known::{Known, KnownValues};
+use super::source::Source;
 use super::{
     Class, Node, NodeField, NodeKind, Tag as ModuleTag, node_schema, part_name, schema_error,
 };
@@ -73,15 +74,13 @@ impl BerDecoder {
         self
     }
 
-    /// Read the records in `input`, which follow each other without anything between
-    /// them except zero bytes.
+    /// Read the records in `input`. They follow each other without anything between them
+    /// except zero bytes, or have the headers of 3GPP TS 32.297, which are recognized.
+    /// Several files with such headers can follow each other.
     pub fn reader<R: Read>(&self, input: R) -> BerReader<'_, R> {
         BerReader {
             decoder: self,
-            source: Source {
-                input: BufReader::new(input),
-                position: 0,
-            },
+            source: Source::new(input),
             context: Context {
                 skip_unknown: self.skip_unknown,
                 path: vec![self.name.clone()],
@@ -169,6 +168,13 @@ impl<R: Read> BerReader<'_, R> {
         &self.context.skipped
     }
 
+    /// What the headers of TS 32.297 say about records that are missing: a number that
+    /// differs from the records in the file, or records that were lost before. Complete
+    /// after the last chunk.
+    pub fn warnings(&self) -> &[String] {
+        &self.source.warnings
+    }
+
     fn error(&self, start: u64, reason: &str) -> HeliumError {
         HeliumError::Format(format!(
             "record {} at byte {start}, {}: {reason}",
@@ -183,10 +189,10 @@ impl<R: Read> BerReader<'_, R> {
 // ---------------------------------------------------------------------------
 
 /// A reason without its place, which is added by [`BerReader::error`].
-type Decoded<T> = std::result::Result<T, String>;
+pub(super) type Decoded<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Tag {
+pub(super) struct Tag {
     class: Class,
     number: u32,
 }
@@ -203,16 +209,16 @@ impl std::fmt::Display for Tag {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Header {
+pub(super) struct Header {
     tag: Tag,
     constructed: bool,
     /// `None` if the value ends with an end mark instead.
-    len: Option<u64>,
+    pub(super) len: Option<u64>,
 }
 
 impl Header {
     /// Read a header with a function that gives the next byte.
-    fn read(mut next: impl FnMut() -> Decoded<u8>) -> Decoded<Self> {
+    pub(super) fn read(mut next: impl FnMut() -> Decoded<u8>) -> Decoded<Self> {
         let first = next()?;
         let class = match first >> 6 {
             0 => Class::Universal,
@@ -269,11 +275,17 @@ impl Header {
 }
 
 /// Finds the end of a value without length.
-struct Open(usize);
+pub(super) struct Open(usize);
+
+impl Default for Open {
+    fn default() -> Self {
+        Self(1)
+    }
+}
 
 impl Open {
     /// Take the next header. Returns the bytes to skip after it, or `None` at the end.
-    fn next(&mut self, header: &Header) -> Option<u64> {
+    pub(super) fn next(&mut self, header: &Header) -> Option<u64> {
         if header.is_end() {
             self.0 -= 1;
         } else if header.len.is_none() {
@@ -285,7 +297,7 @@ impl Open {
 
 /// An encoded value.
 #[derive(Debug, Clone, Copy)]
-struct Value<'a> {
+pub(super) struct Value<'a> {
     tag: Tag,
     constructed: bool,
     content: &'a [u8],
@@ -294,8 +306,8 @@ struct Value<'a> {
 }
 
 /// The values in a buffer, one after the other.
-struct Values<'a> {
-    rest: &'a [u8],
+pub(super) struct Values<'a> {
+    pub(super) rest: &'a [u8],
 }
 
 impl<'a> Values<'a> {
@@ -316,7 +328,7 @@ impl<'a> Values<'a> {
         Ok(taken)
     }
 
-    fn next(&mut self) -> Decoded<Option<Value<'a>>> {
+    pub(super) fn next(&mut self) -> Decoded<Option<Value<'a>>> {
         if self.rest.is_empty() {
             return Ok(None);
         }
@@ -326,7 +338,7 @@ impl<'a> Values<'a> {
             Some(len) => self.take(len)?,
             None => {
                 let content = self.rest;
-                let mut open = Open(1);
+                let mut open = Open::default();
                 loop {
                     let before = self.rest.len();
                     let inner = self.header()?;
@@ -374,73 +386,6 @@ impl<'a> Value<'a> {
         }
     }
 }
-
-/// The input, read one record at a time.
-#[derive(Debug)]
-struct Source<R> {
-    input: BufReader<R>,
-    position: u64,
-}
-
-impl<R: Read> Source<R> {
-    /// Append the next record to `record`. Returns false at the end of the input.
-    fn read_record(&mut self, record: &mut Vec<u8>) -> Decoded<bool> {
-        // Some systems fill their blocks with zeros.
-        loop {
-            let read = self.read(1, record)?;
-            match record.first() {
-                _ if read == 0 => return Ok(false),
-                Some(0) => record.clear(),
-                _ => break,
-            }
-        }
-        let mut first = record.first().copied();
-        let header = self.header(&mut first, record)?;
-        match header.len {
-            Some(len) => self.read_all(len, record)?,
-            None => {
-                let mut open = Open(1);
-                while let Some(len) = open.next(&self.header(&mut None, record)?) {
-                    self.read_all(len, record)?;
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// `first` is a byte that was read before.
-    fn header(&mut self, first: &mut Option<u8>, record: &mut Vec<u8>) -> Decoded<Header> {
-        Header::read(|| match first.take() {
-            Some(byte) => Ok(byte),
-            None => {
-                self.read_all(1, record)?;
-                record.last().copied().ok_or_else(|| CUT_OFF.to_string())
-            }
-        })
-    }
-
-    fn read_all(&mut self, len: u64, record: &mut Vec<u8>) -> Decoded<()> {
-        if self.read(len, record)? == len {
-            Ok(())
-        } else {
-            Err(CUT_OFF.into())
-        }
-    }
-
-    /// Memory grows with what is there, not with what a length claims.
-    fn read(&mut self, len: u64, record: &mut Vec<u8>) -> Decoded<u64> {
-        let read = self
-            .input
-            .by_ref()
-            .take(len)
-            .read_to_end(record)
-            .map_err(|e| format!("reading the input: {e}"))? as u64;
-        self.position += read;
-        Ok(read)
-    }
-}
-
-const CUT_OFF: &str = "the input ends before the record does";
 
 // ---------------------------------------------------------------------------
 // What to expect

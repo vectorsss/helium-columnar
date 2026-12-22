@@ -788,6 +788,9 @@ fn load_ber_data_chunked(
         }
         on_chunk(data)?;
     }
+    for warning in reader.warnings() {
+        eprintln!("warning: {warning}");
+    }
     for (place, count) in reader.skipped() {
         eprintln!("warning: skipped a tag that the type does not define: {place} ({count} times)");
     }

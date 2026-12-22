@@ -198,8 +198,10 @@ that describe them, for example the charging records in 3GPP TS 32.298:
 helium convert cdr.ber -o cdr.he --asn1 GPRSChargingDataTypes.asn --asn1 modules/
 ```
 
-The file must hold the records one after the other, without headers between them. A file
-with several kinds of records becomes one `Union` column. PER is not supported.
+The file holds the records one after the other, or has the headers of 3GPP TS 32.297,
+which are recognized. If such a header counts more records than there are, or says that
+records were lost before, the command prints a warning. A file with several kinds of
+records becomes one `Union` column. PER is not supported.
 
 Times, IMSIs, IMEIs and phone numbers are bytes in the ASN.1 of 3GPP. They are recognized
 by the names of their types, such as `TimeStamp` and `MSISDN`, and become datetimes in UTC

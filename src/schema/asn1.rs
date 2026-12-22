@@ -82,6 +82,7 @@ use super::encodings::default_encodings;
 
 mod ber;
 mod known;
+mod source;
 
 pub use ber::{BerDecoder, BerReader};
 use known::Known;
