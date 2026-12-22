@@ -51,12 +51,12 @@ jobs:
         shell: bash
 
       # Full test suite. --all-features pulls in datafusion + arrow + every
-      # schema adapter; this is the gating bar referenced in CLAUDE.md.
+      # schema adapter.
       - name: cargo test --all-features
         run: cargo test --all-features --verbose
 
       # Clippy with -D warnings on every target. Matches the project's
-      # acceptance bar from CLAUDE.md.
+      # acceptance bar.
       - name: cargo clippy --all-targets --all-features
         run: cargo clippy --all-targets --all-features -- -D warnings
 

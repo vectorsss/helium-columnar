@@ -26,8 +26,8 @@ read-only, with:
   MAP vectors.
 - **Catalog-mode files** — pass `catalog := '<dir>'` to resolve the schema.
 
-Remaining items (replacement scan, scalar UDFs, and the predicate-pushdown
-caveat below) are tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings*.
+Not there yet: replacement scans, scalar functions, and predicate pushdown (see
+below).
 
 ### A note on predicate pushdown
 
@@ -206,8 +206,6 @@ on Linux with DuckDB 2.0.1.
 | `Datetime { unit, tz: Some(_) }` | `TIMESTAMPTZ` (microseconds; nanoseconds are rounded down) |
 
 ## Limitations
-
-These are tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings*.
 
 - **Predicate pushdown is not auto-driven.** DuckDB applies `WHERE` clauses
   after reading the projected rows. The stripe-pruning logic exists and is

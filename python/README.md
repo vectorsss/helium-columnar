@@ -152,8 +152,3 @@ window = pyhelium.read_table("big.he", stripe_range=(2, 5))
 Wheels are built **abi3** (`cp39-abi3`) — one wheel per platform serves all
 CPython >= 3.9. The `cibuildwheel` matrix and PyPI publish steps are documented
 in [`PACKAGING.md`](PACKAGING.md); publishing is prepared but not yet enabled.
-
-## Roadmap
-
-See [`docs/ROADMAP.md`](../docs/ROADMAP.md) → *Bindings → pyhelium*. What remains
-is control over dictionary encoding, and publishing on PyPI.

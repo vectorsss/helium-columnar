@@ -371,5 +371,3 @@ Honest accounting of where the current implementation underperforms:
 - **Opening a many-stripe file**: the footer is one JSON document that must be parsed in full, about 25 ms for 100 stripes × 105 columns. This is the floor for every query on such a file.
 - **All coders are scalar.** SIMD bit-packing (the TurboPFor family) is not implemented; for encode/decode-throughput-bound workloads expect a 1–2 order-of-magnitude headroom unrealized.
 - **No external storage backend.** Local filesystem only; `object_store` (S3 / GCS) is a follow-up.
-
-Planned improvements for all of the above are tracked in [`ROADMAP.md`](ROADMAP.md). None are currently a blocker for the demonstrated use cases (analytical query workloads on fits-in-memory-or-streaming Parquet conversion).
