@@ -8,9 +8,9 @@
 
 use arbtest::arbtest;
 use helium::{
-    BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, DecimalFloat, Delta, DeltaMin,
-    DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline, Rle, Snappy,
-    StageCoder, UuidCoder, Zstd, compress, decompress,
+    BitpackAuto, BitpackFixed, BlockCoder, ColumnData, DataType, DatetimeText, DecimalFloat, Delta,
+    DeltaMin, DeltaOfDelta, EliasFano, GorillaXor, Leb128, Lz4, NonBlockCoder, Pcodec, Pipeline,
+    Rle, Snappy, StageCoder, UuidCoder, Zstd, compress, decompress,
 };
 
 // ---------------------------------------------------------------------------
@@ -619,6 +619,44 @@ fn decimal_float_roundtrip_arbitrary() {
                 .map(|x| x.to_bits())
                 .eq(singles.iter().map(|x| x.to_bits()))
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn datetime_text_roundtrip_arbitrary() {
+    // Datetimes, some of them impossible, with pieces of other text between them.
+    arbtest(|u| {
+        let digits = u.int_in_range(0..=10)?;
+        let suffix = *u.choose(&["", "Z", "+01:00", "2023", "."])?;
+        let clean: bool = u.arbitrary()?;
+        let mut text = Vec::new();
+        for _ in 0..u.int_in_range(0..=40)? {
+            let (year, month, day) = (
+                u.int_in_range(1600..=2400)?,
+                u.int_in_range(1..=12)?,
+                u.int_in_range(1..=if clean { 28 } else { 31 })?,
+            );
+            let time: u32 = u.int_in_range(0..=if clean { 86_399 } else { 90_000 })?;
+            let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+            text.extend(
+                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}").bytes(),
+            );
+            if digits > 0 && u.arbitrary()? {
+                text.push(b'.');
+                for _ in 0..digits {
+                    text.push(b'0' + u.int_in_range(0..=9)?);
+                }
+            }
+            text.extend(suffix.bytes());
+            if !clean && u.ratio(1, 20)? {
+                text.extend(u.arbitrary::<Vec<u8>>()?);
+            }
+        }
+        let coder = DatetimeText::new().unwrap();
+        let input = ColumnData::Bytes(text);
+        let encoded = coder.encode_block(&input).unwrap();
+        assert_eq!(coder.decode_block(&encoded).unwrap(), input);
         Ok(())
     });
 }

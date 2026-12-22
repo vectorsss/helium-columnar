@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use super::coder::{DataType, StageCoder};
 use super::error::{HeliumError, Result};
 use crate::coders::{
-    BitpackAuto, BitpackFixed, DecimalFloat, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor,
-    Leb128, Lz4, Pcodec, Rle, Snappy, UuidCoder, Zstd,
+    BitpackAuto, BitpackFixed, DatetimeText, DecimalFloat, Delta, DeltaMin, DeltaOfDelta,
+    EliasFano, GorillaXor, Leb128, Lz4, Pcodec, Rle, Snappy, UuidCoder, Zstd,
 };
 
 /// Declarative description of one coder in a pipeline — the unit that gets
@@ -183,6 +183,10 @@ impl CoderRegistry {
         });
         r.register("decimal_float", |_spec, input_type| {
             Ok(StageCoder::Block(Box::new(DecimalFloat::new(input_type)?)))
+        });
+        r.register("datetime_text", |_spec, input_type| {
+            expect_bytes("datetime_text", input_type)?;
+            Ok(StageCoder::Block(Box::new(DatetimeText::new()?)))
         });
         r.register("uuid", |_spec, _input_type| {
             Ok(StageCoder::Block(Box::new(UuidCoder::new()?)))

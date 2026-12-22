@@ -7,6 +7,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 
 ## [Unreleased]
 
+### Added
+- The coder `datetime_text`, the new default for strings. It stores datetimes such as
+  `2023-02-02 17:50:52.832999` as integers and gives back the same text; other strings
+  use zstd as before. Version 0.1.0 cannot read files that use it.
+
 ## [0.1.0] — 2026-12-22
 
 The first release. `.he` files from earlier builds may have to be written again.

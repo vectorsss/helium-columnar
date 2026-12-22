@@ -1488,6 +1488,10 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
             ColumnData::F64((0..100).map(|i| f64::from(i) / 10.0).collect()),
             ColumnData::F64(floats.to_vec()),
         ),
+        (
+            ColumnData::Bytes(b"2023-02-02 17:50:52.8329992023-02-02 17:50:53".to_vec()),
+            ColumnData::Bytes(b"2023-02-02 17:50:52.832NaT".to_vec()),
+        ),
         // Also as UUIDs, of 16 bytes each.
         (
             ColumnData::Bytes(b"aaaa".to_vec()),
@@ -1500,7 +1504,8 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
         let roles: &[&str] = match data_type {
             DataType::U32 => &["offsets", "indices"],
             DataType::U8 => &["present", "tag", "bool"],
-            DataType::Bytes => &["data", "uuid"],
+            DataType::Bytes if data.len() % 16 == 0 => &["data", "uuid"],
+            DataType::Bytes => &["data"],
             _ => &[],
         };
         for role in roles {
@@ -1523,4 +1528,30 @@ fn encodings_chosen_on_a_sample_accept_any_data() {
             assert_eq!(format!("{decoded:?}"), format!("{data:?}"));
         }
     }
+}
+
+#[test]
+fn datetimes_in_text_get_their_own_encoding() {
+    let choose = |values: Vec<String>| {
+        let column = LogicalColumn::Utf8(values);
+        let schema = Optimizer::new()
+            .optimize(vec![("t".into(), LogicalType::Utf8, column.clone())])
+            .unwrap();
+        let spec = &schema.columns[0];
+        assert_eq!(roundtrip_spec(spec, column.clone()), column);
+        serde_json::to_string(spec).unwrap()
+    };
+    let time = |i: u32| {
+        let s = i * 7 + i % 5;
+        format!(
+            "2023-02-02 {:02}:{:02}:{:02}.{:06}",
+            s / 3600,
+            s / 60 % 60,
+            s % 60,
+            i * 7919 % 1_000_000
+        )
+    };
+    assert!(choose((0..5_000).map(time).collect()).contains("datetime_text"));
+    let names = choose((0..5_000).map(|i| format!("cell {}", i * 7919)).collect());
+    assert!(!names.contains("datetime_text"));
 }
