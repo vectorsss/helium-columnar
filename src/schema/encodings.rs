@@ -15,12 +15,14 @@
 //! | `F16` | `pcodec` |
 //! | `F32`, `F64` — floating-point **data** | `decimal_float` |
 //! | `Uuid` | `uuid` |
-//! | `Bytes` — string/binary data payloads | `zstd` |
+//! | `Bytes` — strings | `datetime_text` |
+//! | `Bytes` — binary blobs | `zstd` |
 //! | `U32` offsets (list, map, utf8, binary) | `delta → leb128 → zstd` |
 //!
 //! Integer data columns default to `pcodec`, which adapts per chunk internally
 //! (no monotonic/time-series assumption); monotonic `offsets` keep `delta`. Floats
 //! default to `decimal_float`, which is `pcodec` with a better layout for decimals.
+//! Strings default to `datetime_text`, which is `zstd` unless all of them are datetimes.
 //!
 //! Composite types prepend one header encoding (offsets/present/tag) then
 //! extend with the inner type's encodings.  [`crate::LogicalType::Struct`] always
@@ -39,7 +41,7 @@ use crate::{CoderSpec, DataType, DateUnit, LogicalType};
 pub fn default_encodings(lt: &LogicalType) -> Vec<Vec<CoderSpec>> {
     match lt {
         LogicalType::Primitive { data_type } => vec![prim_coders(*data_type)],
-        LogicalType::Utf8 => vec![offset_coders(), data_coders()],
+        LogicalType::Utf8 => vec![offset_coders(), text_coders()],
         LogicalType::Binary => vec![offset_coders(), data_coders()],
         LogicalType::List { inner } => {
             let mut enc = vec![offset_coders()]; // offsets: U32
@@ -147,7 +149,12 @@ pub(crate) fn offset_coders() -> Vec<CoderSpec> {
     ]
 }
 
-/// Pipeline for raw `Bytes` payloads (string data, binary blobs).
+/// Pipeline for the bytes of strings: zstd, except for datetimes of one format.
+pub(crate) fn text_coders() -> Vec<CoderSpec> {
+    vec![CoderSpec::new("datetime_text")]
+}
+
+/// Pipeline for raw `Bytes` payloads (binary blobs).
 pub(crate) fn data_coders() -> Vec<CoderSpec> {
     vec![CoderSpec::new("zstd")]
 }

@@ -352,7 +352,7 @@ registers every coder in this crate:
 ```
 delta        delta_of_delta  leb128  rle   deltamin  bitpack_fixed {width}  bitpack_auto
 zstd {level} lz4             snappy  gorilla  elias_fano
-pcodec {level}  decimal_float  uuid
+pcodec {level}  decimal_float  datetime_text  uuid
 ```
 
 Factories auto-specialize from the column's physical type — writing
@@ -559,6 +559,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `snappy` | block | `Bytes` | `Bytes` | — | like `lz4`; for comparisons with other formats |
 | `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f16` / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
 | `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
+| `datetime_text` | block | `Bytes` | `Bytes` | — | for strings such as `2023-02-02 17:50:52.832999`: stores the times as integers, compressed with `pcodec`, and gives back the same text; `zstd` plus one byte when the strings do not all have one such format. The default for strings |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
 | `elias_fano` | block | `U32 / U64` | `Bytes` | — | strictly-increasing sequences only |
 | `uuid` | block | `Bytes`, 16 per UUID | `Bytes` | — | the upper and lower halves with `pcodec`, or each UUID once and an index per row, whichever is smaller. The default for UUIDs |
@@ -573,7 +574,8 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 - **Low-cardinality strings/enums**: dict-encode (`LogicalType::Dictionary { inner: Utf8 }`) then `bitpack_auto → zstd` on the indices.
 - **Low-cardinality integers**: `rle → leb128 → zstd` or `bitpack_auto → zstd`.
 - **Inverted-index postings (sorted unique)**: `elias_fano`.
-- **General bytes / text blobs**: `zstd` (default) or `lz4` (if speed matters more than ratio).
+- **Datetimes as text**: `datetime_text`. One value of another form makes it store the whole stripe with `zstd`.
+- **General bytes / text blobs**: `zstd` or `lz4` (if speed matters more than ratio).
 
 ---
 

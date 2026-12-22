@@ -119,7 +119,18 @@ pub fn structural_candidates(
         // -----------------------------------------------------------------------
         // Byte buffer roles (terminal-only).
         // -----------------------------------------------------------------------
-        "data" | "dict_data" => bytes_candidates(terminal),
+        "data" | "dict_data" => {
+            let mut candidates = bytes_candidates(terminal);
+            if let ColumnData::Bytes(text) = data
+                && crate::coders::starts_with_datetime(text)
+            {
+                candidates.push(LeafCandidate::new(
+                    "datetime_text",
+                    vec![CoderSpec::new("datetime_text")],
+                ));
+            }
+            candidates
+        }
 
         // -----------------------------------------------------------------------
         // 16 bytes per UUID. The terminal coder alone is better when whole sequences
