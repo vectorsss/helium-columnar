@@ -74,8 +74,8 @@ pub use codec::{
     decompress_with_pipeline,
 };
 pub use coders::{
-    BitpackAuto, BitpackFixed, DecimalFloat, Delta, DeltaMin, DeltaOfDelta, EliasFano, GorillaXor,
-    Leb128, Lz4, Pcodec, Rle, Snappy, UuidCoder, Zstd,
+    BitpackAuto, BitpackFixed, DatetimeText, DecimalFloat, Delta, DeltaMin, DeltaOfDelta,
+    EliasFano, GorillaXor, Leb128, Lz4, Pcodec, Rle, Snappy, UuidCoder, Zstd,
 };
 pub use core::{
     AccessPattern, BlockCoder, CATALOG_SCHEMA_SLOT_LEN, CURRENT_SCHEMA_VERSION, Coder, CoderKind,

@@ -6,6 +6,7 @@
 
 mod bitpack;
 mod bitstream;
+mod datetime_text;
 mod decimal_float;
 mod delta;
 mod delta_of_delta;
@@ -22,6 +23,8 @@ mod uuid;
 mod zstd_coder;
 
 pub use bitpack::{BitpackAuto, BitpackFixed};
+pub use datetime_text::DatetimeText;
+pub(crate) use datetime_text::starts_with_datetime;
 pub use decimal_float::DecimalFloat;
 pub use delta::Delta;
 pub use delta_of_delta::DeltaOfDelta;
