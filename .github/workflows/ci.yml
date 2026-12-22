@@ -45,7 +45,7 @@ jobs:
       # Each feature must compile without the others.
       - name: cargo check, one feature at a time
         run: |
-          for feature in schema-avro schema-csv schema-json schema-parquet arrow; do
+          for feature in schema-avro schema-csv schema-json schema-parquet schema-asn1 arrow; do
             cargo check --no-default-features --features "$feature"
           done
         shell: bash

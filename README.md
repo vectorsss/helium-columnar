@@ -191,6 +191,10 @@ are expressed through `Nullable`, `List`, and `Dictionary` rather than dedicated
 flat variants. The Avro / CSV / JSON / Parquet adapters (under `src/schema/`)
 emit these recursive forms.
 
+ASN.1 modules can become schemas too, for example those of the charging records in
+3GPP TS 32.298: `helium infer-schema GPRSChargingDataTypes.asn --type SGWRecord
+--import modules/`. The records themselves (BER) cannot be read yet.
+
 See [Logical types catalog](#logical-types-catalog) for each type's physical
 decomposition and the matching `LogicalColumn` constructor.
 

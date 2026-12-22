@@ -21,7 +21,7 @@
 //! 2^53 in a column that also has fractions.
 //!
 //! A column without a name in the header is called `col_0`, `col_1`, … after its
-//! position; see [`column_names`].
+//! position; see [`crate::schema::csv::column_names`].
 //!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!

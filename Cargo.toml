@@ -38,10 +38,11 @@ name = "helium"
 
 [features]
 default = ["schema-avro"]
-cli = ["dep:clap", "dep:anyhow", "schema-avro", "schema-csv", "schema-json", "schema-parquet"]
+cli = ["dep:clap", "dep:anyhow", "schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"]
 schema-avro = ["dep:apache-avro"]
 schema-csv = ["dep:csv"]
 schema-json = []
+schema-asn1 = []
 schema-parquet = ["dep:parquet"]
 arrow = ["dep:arrow"]
 # DataFusion SQL query support. Enables `helium::sql::HeliumTableProvider`.
