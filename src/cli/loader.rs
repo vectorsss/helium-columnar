@@ -141,7 +141,6 @@ pub fn infer_schema_for_fmt(
             Ok(schema)
         }
     }
-    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,12 +280,7 @@ fn load_csv_data_chunked(
         .from_path(path)
         .with_context(|| format!("opening CSV file '{}'", path.display()))?;
 
-    let headers: Vec<String> = rdr
-        .headers()
-        .context("reading CSV headers")?
-        .iter()
-        .map(|h| h.to_string())
-        .collect();
+    let headers = helium::schema::csv::column_names(rdr.headers().context("reading CSV headers")?);
     let hdr_map: HashMap<&str, usize> = headers
         .iter()
         .enumerate()

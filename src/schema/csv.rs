@@ -8,18 +8,20 @@
 //!
 //! # Algorithm
 //!
-//! Reads the **entire** CSV to determine nullability, but samples only the
-//! first N rows (default N = 1 000) for type inference.  This ensures that a
-//! column whose first null appears beyond the sample window is still correctly
-//! inferred as `Nullable<T>` rather than a non-nullable `T`.
+//! Reads the **entire** CSV, so that the type of a column fits all of its values.
+//! The first type that holds for every non-null value of a column is taken:
 //!
-//! Type inference priority per column (sampled from first `max_rows` rows):
+//! 1. Integers that an `i64` gives back as they are written → `DataType::I64`
+//! 2. Numbers → `DataType::F64`
+//! 3. UUIDs in lower case with hyphens → `LogicalType::Uuid`
+//! 4. Anything else → `LogicalType::Utf8`
 //!
-//! 1. All non-null values parse as `i64`  → `DataType::I64`
-//! 2. All non-null values parse as `f64` (at least one fails `i64`) → `DataType::F64`
-//! 3. All non-null values, also after the sample, are UUIDs in lower case with
-//!    hyphens → `LogicalType::Uuid`
-//! 4. Otherwise → `LogicalType::Utf8`
+//! Integers that a number type would change make the column `Utf8`: those with leading
+//! zeros or a plus sign (`007`, `+49`), those too long for an `i64`, and those beyond
+//! 2^53 in a column that also has fractions.
+//!
+//! A column without a name in the header is called `col_0`, `col_1`, … after its
+//! position; see [`column_names`].
 //!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!
@@ -47,12 +49,6 @@ use super::text::is_uuid;
 /// Options controlling CSV schema inference.
 #[derive(Debug, Clone)]
 pub struct CsvInferOptions {
-    /// Maximum number of data rows to sample for **type** inference.  Default: 1 000.
-    ///
-    /// Nullability is always determined from the full file (every row is checked
-    /// for null sentinels), so a column whose first null appears after row
-    /// `max_rows` is still correctly inferred as `Nullable<T>`.
-    pub max_rows: usize,
     /// Whether the first row is a header row with column names. Default: `true`.
     pub has_header: bool,
     /// Field delimiter byte. Default: `b','`.
@@ -64,7 +60,6 @@ pub struct CsvInferOptions {
 impl Default for CsvInferOptions {
     fn default() -> Self {
         Self {
-            max_rows: 1_000,
             has_header: true,
             delimiter: b',',
             null_values: vec![
@@ -83,7 +78,7 @@ impl Default for CsvInferOptions {
 
 /// Infer a Helium [`Schema`] from a CSV file at `path`.
 ///
-/// Reads up to 1 000 rows with default inference options.
+/// Uses the default inference options.
 ///
 /// # Errors
 ///
@@ -114,6 +109,29 @@ pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Re
     infer_csv(csv, opts)
 }
 
+/// The column names for the fields of a CSV header.
+///
+/// These are the fields themselves, except that an empty one, which a schema cannot
+/// have, becomes `col_` and its position, counted from 0. Programs that write the row
+/// numbers of a table often leave the name of that column empty.
+pub fn column_names<'a>(header: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let header: Vec<&str> = header.into_iter().collect();
+    header
+        .iter()
+        .enumerate()
+        .map(|(i, &field)| {
+            let mut name = field.to_string();
+            if name.is_empty() {
+                name = format!("col_{i}");
+                while header.contains(&name.as_str()) {
+                    name.push('_');
+                }
+            }
+            name
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -125,6 +143,8 @@ pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Re
 #[derive(Debug)]
 struct ColState {
     has_null: bool,
+    /// Whether there is an integer that an `f64` may round.
+    has_wide_int: bool,
     kind: ScalarKind,
 }
 
@@ -133,7 +153,7 @@ struct ColState {
 enum ScalarKind {
     /// No non-null values seen yet (column might be all-null).
     None,
-    /// All non-null values parse as `i64`.
+    /// All non-null values are integers that an `i64` gives back unchanged.
     Int,
     /// Some non-null values need `f64` but not wider.
     Float,
@@ -147,26 +167,28 @@ impl ColState {
     fn new() -> Self {
         Self {
             has_null: false,
+            has_wide_int: false,
             kind: ScalarKind::None,
         }
     }
 
     /// Update state for a single cell value.
-    ///
-    /// `infer_type` controls whether this row is within the type-sampling window.
-    /// Nullability (`has_null`) is **always** updated regardless of `infer_type`.
-    fn update(&mut self, value: &str, null_values: &[String], infer_type: bool) {
+    fn update(&mut self, value: &str, null_values: &[String]) {
         if null_values.iter().any(|nv| nv == value) {
             self.has_null = true;
             return;
         }
-        // Only update the type detector within the sampling window, except that every
-        // value of a UUID column must be one.
-        if !infer_type && self.kind != ScalarKind::Uuid {
+        if self.kind == ScalarKind::Utf8 {
             return;
         }
-        let new_kind = if value.parse::<i64>().is_ok() {
-            ScalarKind::Int
+        let new_kind = if is_integer(value) {
+            match value.parse::<i64>() {
+                Ok(n) if is_canonical(value) => {
+                    self.has_wide_int |= n.unsigned_abs() > MAX_EXACT_F64;
+                    ScalarKind::Int
+                }
+                _ => ScalarKind::Utf8,
+            }
         } else if value.parse::<f64>().is_ok() {
             ScalarKind::Float
         } else if is_uuid(value) {
@@ -190,12 +212,12 @@ impl ColState {
             ScalarKind::Int => LogicalType::Primitive {
                 data_type: DataType::I64,
             },
-            ScalarKind::Float => LogicalType::Primitive {
+            ScalarKind::Float if !self.has_wide_int => LogicalType::Primitive {
                 data_type: DataType::F64,
             },
             ScalarKind::Uuid => LogicalType::Uuid,
-            // All-null or explicitly Utf8.
-            ScalarKind::Utf8 | ScalarKind::None => LogicalType::Utf8,
+            // Also for columns without any value.
+            ScalarKind::Float | ScalarKind::Utf8 | ScalarKind::None => LogicalType::Utf8,
         };
         if self.has_null {
             LogicalType::Nullable {
@@ -205,6 +227,21 @@ impl ColState {
             leaf
         }
     }
+}
+
+/// Integers up to here have an exact `f64`.
+const MAX_EXACT_F64: u64 = 1 << 53;
+
+/// Whether `value` is only digits, after an optional sign.
+fn is_integer(value: &str) -> bool {
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether an integer is written the way that numbers are printed.
+fn is_canonical(integer: &str) -> bool {
+    let digits = integer.strip_prefix('-').unwrap_or(integer);
+    integer == "0" || !digits.starts_with(['0', '+'])
 }
 
 /// Preprocess a CSV string so blank lines are replaced by null-sentinel rows.
@@ -268,12 +305,11 @@ fn infer_csv(csv: &str, opts: &CsvInferOptions) -> Result<Schema> {
 
     // ── Step 2: get column names ────────────────────────────────────────────
     let col_names: Vec<String> = if opts.has_header {
-        rdr_hdr
-            .headers()
-            .map_err(|e| HeliumError::Format(format!("CSV header error: {e}")))?
-            .iter()
-            .map(|h| h.to_string())
-            .collect()
+        column_names(
+            rdr_hdr
+                .headers()
+                .map_err(|e| HeliumError::Format(format!("CSV header error: {e}")))?,
+        )
     } else {
         // No header: peek at first record to determine column count, then
         // rewind by building a new reader from the same string.
@@ -321,22 +357,18 @@ fn infer_csv(csv: &str, opts: &CsvInferOptions) -> Result<Schema> {
     }
 
     // ── Step 4: scan data rows ──────────────────────────────────────────────
-    // Iterate ALL rows so nullability is inferred from the full file.
-    // Type detection is restricted to the first `max_rows` rows (sampling).
     let mut states: Vec<ColState> = (0..col_names.len()).map(|_| ColState::new()).collect();
 
     for (row_idx, result) in rdr.records().enumerate() {
         let record = result.map_err(|e| {
             HeliumError::Format(format!("CSV parse error at row {}: {e}", row_idx + 1))
         })?;
-        // Type inference is sampled; nullability always uses the full scan.
-        let infer_type = row_idx < opts.max_rows;
         for i in 0..col_names.len() {
             // After normalization, missing fields (short rows) are treated as
             // empty-string null sentinels.
             let field = record.get(i).unwrap_or("");
             if let Some(state) = states.get_mut(i) {
-                state.update(field, &opts.null_values, infer_type);
+                state.update(field, &opts.null_values);
             }
         }
     }

@@ -200,19 +200,62 @@ fn csv_no_header_generates_col_names() {
 }
 
 #[test]
-fn csv_max_rows_option_limits_scan() {
-    let opts = CsvInferOptions {
-        max_rows: 2,
-        ..CsvInferOptions::default()
+fn csv_types_fit_values_late_in_the_file() {
+    let numbers: String = (0..5_000).map(|i| format!("{i}\n")).collect();
+    let infer = |last: &str| {
+        let schema = schema_from_csv_str(&format!("v\n{numbers}{last}\n")).expect("infer");
+        schema.columns[0].logical_type.clone()
     };
-    let csv = "v\n1\n2\nhello\n"; // row 3 would widen to Utf8
-    let schema = schema_from_csv_str_with_options(csv, &opts).expect("infer");
-    assert_eq!(
-        schema.columns[0].logical_type,
-        LogicalType::Primitive {
-            data_type: DataType::I64
-        }
-    );
+    let number = |data_type| LogicalType::Primitive { data_type };
+    assert_eq!(infer("5000"), number(DataType::I64));
+    assert_eq!(infer("0.5"), number(DataType::F64));
+    assert_eq!(infer("None"), LogicalType::Utf8);
+}
+
+#[test]
+fn csv_integers_that_a_number_would_change_are_text() {
+    let infer = |values: &[&str]| {
+        let schema = schema_from_csv_str(&format!("v\n{}\n", values.join("\n"))).expect("infer");
+        schema.columns[0].logical_type.clone()
+    };
+    let number = |data_type| LogicalType::Primitive { data_type };
+    for same in [
+        "0",
+        "-1",
+        "10",
+        "9223372036854775807",
+        "-9223372036854775808",
+    ] {
+        assert_eq!(infer(&["1", same]), number(DataType::I64), "{same}");
+    }
+    for changed in [
+        "007",
+        "00",
+        "-01",
+        "-0",
+        "+49",
+        "+0",
+        "89430100000012345678",
+    ] {
+        assert_eq!(infer(&["1", changed]), LogicalType::Utf8, "{changed}");
+        assert_eq!(infer(&[changed, "1.5"]), LogicalType::Utf8, "{changed}");
+    }
+    assert_eq!(infer(&["9007199254740992", "1.5"]), number(DataType::F64));
+    assert_eq!(infer(&["9007199254740993", "1.5"]), LogicalType::Utf8);
+    assert_eq!(infer(&["1.5", "9007199254740993"]), LogicalType::Utf8);
+    assert_eq!(infer(&["-1.5", "1e5"]), number(DataType::F64));
+}
+
+#[test]
+fn csv_columns_without_a_name_get_one() {
+    let names = |header: &str| {
+        let schema = schema_from_csv_str(&format!("{header}\n1,2,3\n")).expect("infer");
+        let names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        names.join(" ")
+    };
+    assert_eq!(names(",a,b"), "col_0 a b");
+    assert_eq!(names(",a,"), "col_0 a col_2");
+    assert_eq!(names(",col_0,b"), "col_0_ col_0 b");
 }
 
 #[test]
@@ -224,21 +267,16 @@ fn csv_schema_validates_cleanly() {
 
 // ── Nullability full-scan regression tests ─────────────────────────────────
 
-/// A column whose first null appears beyond the type-sample window must be
-/// inferred as `Nullable<T>`.  Here `max_rows=10` but the null is at row 15.
+/// A column whose first null appears late must be inferred as `Nullable<T>`.
 #[test]
-fn csv_late_null_beyond_sample_window_promotes_to_nullable() {
-    let opts = CsvInferOptions {
-        max_rows: 10,
-        ..CsvInferOptions::default()
-    };
+fn csv_late_null_promotes_to_nullable() {
     // 14 rows of pure integers, then one empty (null) cell.
     let mut csv = "x\n".to_string();
     for i in 0..14 {
         csv.push_str(&format!("{}\n", i));
     }
     csv.push('\n'); // row 15: empty = null sentinel
-    let schema = schema_from_csv_str_with_options(&csv, &opts).expect("infer");
+    let schema = schema_from_csv_str(&csv).expect("infer");
     assert_eq!(schema.columns.len(), 1);
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
         panic!(
@@ -258,16 +296,12 @@ fn csv_late_null_beyond_sample_window_promotes_to_nullable() {
 /// A column with no null values anywhere in the file stays non-nullable.
 #[test]
 fn csv_no_null_stays_non_nullable() {
-    let opts = CsvInferOptions {
-        max_rows: 5,
-        ..CsvInferOptions::default()
-    };
     // 20 rows, all non-empty integers — no null at any position.
     let mut csv = "count\n".to_string();
     for i in 1..=20 {
         csv.push_str(&format!("{}\n", i));
     }
-    let schema = schema_from_csv_str_with_options(&csv, &opts).expect("infer");
+    let schema = schema_from_csv_str(&csv).expect("infer");
     assert_eq!(
         schema.columns[0].logical_type,
         LogicalType::Primitive {
@@ -277,21 +311,17 @@ fn csv_no_null_stays_non_nullable() {
     );
 }
 
-/// Two-column test: one column has a late null (beyond sample), the other does
+/// Two-column test: one column has a late null, the other does
 /// not.  Both are correctly classified independently.
 #[test]
 fn csv_late_null_only_on_affected_column() {
-    let opts = CsvInferOptions {
-        max_rows: 5,
-        ..CsvInferOptions::default()
-    };
     // 8 rows: `a` gets a null at row 7; `b` is clean throughout.
     let mut csv = "a,b\n".to_string();
     for i in 0..6 {
         csv.push_str(&format!("{},{}\n", i, i * 2));
     }
     csv.push_str(&format!(",{}\n", 12)); // row 7: a is null, b is fine
-    let schema = schema_from_csv_str_with_options(&csv, &opts).expect("infer");
+    let schema = schema_from_csv_str(&csv).expect("infer");
     assert_eq!(schema.columns.len(), 2);
     // `a` should be Nullable<I64>
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
