@@ -1552,6 +1552,9 @@ fn datetimes_in_text_get_their_own_encoding() {
         )
     };
     assert!(choose((0..5_000).map(time).collect()).contains("datetime_text"));
+    let dotted = |i: u32| time(i)[..19].replace(['-', ':'], ".").replace(' ', "_");
+    assert_eq!(dotted(0), "2023.02.02_00.00.00");
+    assert!(choose((0..5_000).map(dotted).collect()).contains("datetime_text"));
     let names = choose((0..5_000).map(|i| format!("cell {}", i * 7919)).collect());
     assert!(!names.contains("datetime_text"));
 }

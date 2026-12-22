@@ -629,6 +629,15 @@ fn datetime_text_roundtrip_arbitrary() {
     arbtest(|u| {
         let digits = u.int_in_range(0..=10)?;
         let suffix = *u.choose(&["", "Z", "+01:00", "2023", "."])?;
+        let point = *u.choose(b".,")?;
+        let [a, b, c, d, e] = *u
+            .choose(&[
+                "-- ::", "--T::", ".._..", "// ::", "-----", ".....", "::x::",
+            ])?
+            .as_bytes()
+            .first_chunk::<5>()
+            .unwrap();
+        let [a, b, c, d, e] = [a, b, c, d, e].map(char::from);
         let clean: bool = u.arbitrary()?;
         let mut text = Vec::new();
         for _ in 0..u.int_in_range(0..=40)? {
@@ -640,10 +649,13 @@ fn datetime_text_roundtrip_arbitrary() {
             let time: u32 = u.int_in_range(0..=if clean { 86_399 } else { 90_000 })?;
             let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
             text.extend(
-                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}").bytes(),
+                format!(
+                    "{year:04}{a}{month:02}{b}{day:02}{c}{hour:02}{d}{minute:02}{e}{second:02}"
+                )
+                .bytes(),
             );
             if digits > 0 && u.arbitrary()? {
-                text.push(b'.');
+                text.push(point);
                 for _ in 0..digits {
                     text.push(b'0' + u.int_in_range(0..=9)?);
                 }

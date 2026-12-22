@@ -559,7 +559,7 @@ Reference for `CoderRegistry::default()` — every ID here works in a
 | `snappy` | block | `Bytes` | `Bytes` | — | like `lz4`; for comparisons with other formats |
 | `pcodec` | block | integer (`i8`..`i64`, `u8`..`u64`) / `f16` / `f32` / `f64` | `Bytes` | `level: usize` (optional) | typed numeric compressor (`pco`) |
 | `decimal_float` | block | `F32 / F64` | `Bytes` | — | for floats that come from decimal text: stores the digits as integers, compressed with `pcodec`; plain `pcodec` plus one byte when they are not decimals. The default for floats |
-| `datetime_text` | block | `Bytes` | `Bytes` | — | for strings such as `2023-02-02 17:50:52.832999`: stores the times as integers, compressed with `pcodec`, and gives back the same text; `zstd` plus one byte when the strings do not all have one such format. The default for strings |
+| `datetime_text` | block | `Bytes` | `Bytes` | — | for strings such as `2023-02-02 17:50:52.832999` or `2017.12.14_17.49.58`, year first: stores the times as integers, compressed with `pcodec`, and gives back the same text; `zstd` plus one byte when the strings do not all have one such format. The default for strings |
 | `gorilla` | non-block | `F32 / F64` | `Bytes` | — | XOR-based float coder (Facebook TSDB) |
 | `elias_fano` | block | `U32 / U64` | `Bytes` | — | strictly-increasing sequences only |
 | `uuid` | block | `Bytes`, 16 per UUID | `Bytes` | — | the upper and lower halves with `pcodec`, or each UUID once and an index per row, whichever is smaller. The default for UUIDs |
