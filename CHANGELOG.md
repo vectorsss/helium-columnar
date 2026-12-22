@@ -7,6 +7,17 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 
 ## [Unreleased]
 
+### Fixed
+- CSV files: integers with leading zeros or a plus sign, and those too long for 64 bits,
+  such as `007` or a 20-digit ICCID, are read as strings. They were read as numbers,
+  which changed them.
+- CSV files: the type of a column is chosen from all of its values, not from the first
+  1,000 rows, so a later value of another form no longer stops the conversion.
+  `CsvInferOptions::max_rows` is gone.
+- CSV files: a column without a name in the header is called `col_` and its position
+  instead of being an error.
+- Errors about the schema of an input file say what is wrong with it.
+
 ### Added
 - The coder `datetime_text`, the new default for strings. It stores datetimes such as
   `2023-02-02 17:50:52.832999` or `2017.12.14_17.49.58` as integers and gives back the

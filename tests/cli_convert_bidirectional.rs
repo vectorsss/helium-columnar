@@ -724,17 +724,12 @@ fn bad_delimiter_empty_fails() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Regression: late-null beyond type-sample window must not fail convert
+// 14. Regression: a null late in the file must not fail convert
 // ---------------------------------------------------------------------------
-//
-// Before the fix, `schema_from_csv` only checked nullability in the first
-// `max_rows` (default 1000) rows.  A column with all non-empty values in the
-// first 1000 rows but an empty value at row 1050 would be inferred as
-// non-nullable, causing the data loader to fail with a parse error.
 //
 // This test generates a CSV with 1050 rows where column `x` is numeric for
 // the first 1000 rows and empty at row 1050, then verifies that `helium convert`
-// succeeds (it would have panicked / errored before the fix).
+// succeeds.
 
 fn write_late_null_csv(dir: &TempDir) -> std::path::PathBuf {
     use std::io::BufWriter;
@@ -752,7 +747,7 @@ fn write_late_null_csv(dir: &TempDir) -> std::path::PathBuf {
 }
 
 #[test]
-fn late_null_beyond_sample_window_convert_succeeds() {
+fn late_null_convert_succeeds() {
     let dir = TempDir::new().unwrap();
     let csv_in = write_late_null_csv(&dir);
     let he_path = dir.path().join("late_null.he");
@@ -776,4 +771,47 @@ fn late_null_beyond_sample_window_convert_succeeds() {
         .assert()
         .success()
         .stdout(predicate::str::contains("OK"));
+}
+
+// ---------------------------------------------------------------------------
+// 15. CSV files that number types or a schema cannot take as they are
+// ---------------------------------------------------------------------------
+
+#[test]
+fn csv_values_survive_as_written() {
+    let dir = TempDir::new().unwrap();
+    let csv_in = dir.path().join("in.csv");
+    let mut rows: String = (0..1_500)
+        .map(|i| format!("{i},89430100000012345678,{:03},{i}\n", i % 100))
+        .collect();
+    rows.push_str("1500,89430100000012345679,007,None\n");
+    fs::write(&csv_in, format!(",iccid,mnc,cell\n{rows}")).unwrap();
+
+    let (he, csv_out) = (dir.path().join("a.he"), dir.path().join("out.csv"));
+    for (from, to) in [(&csv_in, &he), (&he, &csv_out)] {
+        helium()
+            .arg("convert")
+            .arg(from)
+            .arg("-o")
+            .arg(to)
+            .assert()
+            .success();
+    }
+    let out = fs::read_to_string(&csv_out).unwrap().replace("\r\n", "\n");
+    assert_eq!(out, format!("col_0,iccid,mnc,cell\n{rows}"));
+}
+
+#[test]
+fn csv_errors_name_the_reason() {
+    let dir = TempDir::new().unwrap();
+    let csv_in = dir.path().join("in.csv");
+    fs::write(&csv_in, "a,a\n1,2\n").unwrap();
+    helium()
+        .arg("convert")
+        .arg(&csv_in)
+        .arg("-o")
+        .arg(dir.path().join("a.he"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("duplicate column name"));
 }
