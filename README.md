@@ -16,7 +16,6 @@ compression framework in Rust with its own file format, `.he`.
 [Performance](docs/PERFORMANCE.md) ·
 [Python](python/README.md) ·
 [DuckDB](duckdb/README.md) ·
-[Roadmap](docs/ROADMAP.md) ·
 [Changelog](CHANGELOG.md)
 
 - 🗜️ **Small.** An encoding for every column, chosen by measuring if you like.
@@ -1183,10 +1182,6 @@ For a damaged schema or footer, `coder` is `<schema>` or `<footer>`.
 - **[`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)** — compression ratios,
   query latency, memory profile, file-format overheads, and reproduction
   commands.
-- **[`docs/ROADMAP.md`](./docs/ROADMAP.md)** — planned work (SIMD coders,
-  random access within a stripe, object-store backends).
-- **[`CLAUDE.md`](https://github.com/vectorsss/helium-columnar/blob/main/CLAUDE.md)** — guidance for working inside this repo
-  (module layout, gotchas, anti-patterns).
 
 Tests worth browsing for more examples:
 

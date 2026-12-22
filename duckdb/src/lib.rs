@@ -25,7 +25,7 @@
 //!   pushdown but **no** filter-pushdown hook, so DuckDB never hands the
 //!   extension the `WHERE` bounds. The machinery is wired and unit-tested so it
 //!   is ready the moment the C-API gains filter access; until then DuckDB
-//!   applies `WHERE` after the scan. See `docs/ROADMAP.md`.
+//!   applies `WHERE` after the scan. See `README.md`.
 //!
 //! ## Type coverage
 //! - Scalar: all primitives, `Utf8`, `Binary`, `Nullable`,

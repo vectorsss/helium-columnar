@@ -24,7 +24,6 @@ exclude = [
     "duckdb/",
     "plan_backup/",
     ".github/",
-    "CLAUDE.md",
     "scripts/",
     "target/",
 ]
