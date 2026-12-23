@@ -6,7 +6,8 @@ use std::process::{Command, Output};
 
 use helium::schema::encodings::default_encodings;
 use helium::{
-    CoderRegistry, ColumnSpec, DataType, FieldSpec, HeliumReader, LogicalType, Schema, TimeUnit,
+    CoderRegistry, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumReader, LogicalType, Schema,
+    TimeUnit,
 };
 use tempfile::TempDir;
 
@@ -347,4 +348,55 @@ fn encodings_and_groups_stay() {
     assert_eq!(wider.columns[1].logical_type, LogicalType::Utf8);
     assert_eq!(wider.columns[2], chosen.columns[2]);
     assert_eq!(wider.column_groups, chosen.column_groups);
+}
+
+/// Parquet files have times as numbers of a unit, which must not end up as text.
+#[test]
+fn times_keep_their_meaning() {
+    let dir = TempDir::new().unwrap();
+    let time = |unit| LogicalType::Datetime {
+        unit,
+        timezone: None,
+    };
+    let date = LogicalType::Date {
+        unit: DateUnit::Days,
+    };
+    let day = "\"2026-12-24\"";
+    let instant = "\"2026-12-24T10:00:00.250Z\"";
+    let (ms, us, s) = (TimeUnit::Millis, TimeUnit::Micros, TimeUnit::Seconds);
+    for (from, value, to, fits) in [
+        (date, day, LogicalType::Utf8, false),
+        (time(ms), instant, LogicalType::Utf8, false),
+        (time(ms), instant, time(us), true),
+        (time(us), instant, time(ms), true),
+        (time(ms), instant, time(s), false),
+    ] {
+        for (name, lt) in [("from.json", &from), ("to.json", &to)] {
+            let column = ColumnSpec::new("a", lt.clone(), default_encodings(lt));
+            let json = Schema::new(vec![column]).to_json().unwrap();
+            write(&dir, name, std::str::from_utf8(&json).unwrap());
+        }
+        write(&dir, "d.json", &format!("{{\"a\":{value}}}\n"));
+        ok(
+            &dir,
+            &["convert", "d.json", "-o", "d.he", "--schema", "from.json"],
+        );
+        ok(&dir, &["convert", "d.he", "-o", "d.parquet"]);
+        let message = ok(
+            &dir,
+            &["convert", "d.parquet", "-o", "x.he", "--schema", "to.json"],
+        );
+        assert_eq!(
+            message.contains("warning"),
+            !fits,
+            "{from:?} {to:?}: {message}"
+        );
+        let stored = schema(&dir.path().join("x.he")).columns[0]
+            .logical_type
+            .clone();
+        assert_eq!(stored, if fits { to } else { from });
+        ok(&dir, &["convert", "x.he", "-o", "back.json"]);
+        let back = read(&dir, "back.json").replace("250000", "250");
+        assert_eq!(back, read(&dir, "d.json"));
+    }
 }

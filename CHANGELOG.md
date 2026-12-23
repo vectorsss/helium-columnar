@@ -39,6 +39,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   per variant, one of which is set in each row.
 - `helium infer-schema records.asn --import modules/` makes a schema from ASN.1 modules.
   Both are also in the library, as `helium::schema::asn1` (feature `schema-asn1`).
+- `helium optimize-schema day1.csv day2.csv --out s.json` makes one schema for several
+  files. The types fit all of their values, and the encodings are the ones that make the
+  files smallest together. In the library: `CsvInferrer`, `JsonInferrer` and
+  `Optimizer::optimize_files`.
 - `helium convert --strict-schema` makes the schema of `--schema` a contract: values that
   do not fit it, and columns that it does not have, are an error.
 - `read_avro_schema` reads only the header of an Avro file.
@@ -52,6 +56,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 ### Fixed
 - `helium convert --schema` changed values without a message: `007` became `7`, integers
   beyond 2^53 were rounded in a column of floats, and `true` in JSON became `1`.
+- Dates and times in Parquet and Avro files became numbers without a meaning, such as
+  `20811`, if the schema of `--schema` had text for them. They now stay times, with a
+  warning. Times in another unit are converted if that does not change them.
+- JSON fields with more than three kinds of values, such as integers, fractions, text and
+  arrays, could not be converted, or became text. They are now a `Union`.
 - JSON fields with booleans and numbers became numbers, and large integers were rounded
   if the field also had fractions. Both are now a `Union`. Fields with integers, fractions
   and text, and integers beyond the range of `i64`, can be converted.

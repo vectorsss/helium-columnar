@@ -2,6 +2,8 @@
 #![cfg(feature = "cli")]
 
 use assert_cmd::Command;
+use helium::schema::encodings::default_encodings;
+use helium::{ColumnSpec, DataType, DateUnit, LogicalType, Schema, TimeUnit};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -350,4 +352,208 @@ fn convert_optimize_edge_cases() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("no row data"));
+}
+
+/// Run the program in `dir`. Returns what it prints, and whether it succeeded.
+fn run(dir: &TempDir, args: &[&str]) -> (String, bool) {
+    let output = helium().current_dir(dir).args(args).output().unwrap();
+    let message = String::from_utf8(output.stderr).unwrap();
+    (message, output.status.success())
+}
+
+/// Choose a schema for `files`, and convert all of them with it and back. Returns what is
+/// printed about the types, and the files that come back.
+fn share_schema<const N: usize>(extension: &str, files: [&str; N]) -> (String, [String; N]) {
+    let dir = TempDir::new().unwrap();
+    let names: Vec<String> = (1..=N).map(|i| format!("{i}.{extension}")).collect();
+    for (name, text) in names.iter().zip(files) {
+        std::fs::write(dir.path().join(name), text).unwrap();
+    }
+    let mut args = vec!["optimize-schema", "--out", "s.json"];
+    args.extend(names.iter().map(String::as_str));
+    let (notes, success) = run(&dir, &args);
+    assert!(success, "{notes}");
+    let mut names = names.iter();
+    let back = files.map(|_| {
+        let args = ["convert", names.next().unwrap(), "-o", "x.he"];
+        let args = [&args[..], &["--schema", "s.json", "--strict-schema"]].concat();
+        let (message, success) = run(&dir, &args);
+        assert!(success, "{message}");
+        let back = format!("back.{extension}");
+        assert!(run(&dir, &["convert", "x.he", "-o", &back]).1);
+        std::fs::read_to_string(dir.path().join(back)).unwrap()
+    });
+    (notes, back)
+}
+
+#[test]
+fn csv_files_share_a_schema() {
+    let files = [
+        "snr,id,cell,gone\n1.5,1,,1\n",
+        "snr,id,cell\n-,2,\n",
+        "new,cell,id,snr\nx,5,007,2\n",
+    ];
+    let (notes, back) = share_schema("csv", files);
+    for note in [
+        "'snr' is stored as Utf8 instead of F64, because of '2.csv'",
+        "'id' is stored as Utf8 instead of I64, because of '3.csv'",
+        "'cell' is stored as I64 instead of Utf8, because of '3.csv'",
+        "'gone' is stored as Nullable<I64> instead of I64, because of '2.csv'",
+        "'new' is stored as Nullable<Utf8>, because not all files have it",
+    ] {
+        assert!(notes.contains(note), "{note}: {notes}");
+    }
+    let want = [
+        "snr,id,cell,gone,new\n1.5,1,,1,\n",
+        "snr,id,cell,gone,new\n-,2,,,\n",
+        "snr,id,cell,gone,new\n2,007,5,,x\n",
+    ];
+    assert_eq!(back, want);
+
+    let same = ["a\n1\n", "a\n2\n", "a\n"];
+    let (notes, back) = share_schema("csv", same);
+    assert!(!notes.contains("note"), "{notes}");
+    assert_eq!(back, same);
+}
+
+#[test]
+fn json_files_share_a_schema() {
+    let files = [
+        "",
+        "{\"a\":[1],\"b\":{\"x\":1}}\n",
+        "{\"a\":[],\"b\":{\"y\":[true]}}\n",
+        "{\"a\":[1.5],\"b\":null}\n",
+    ];
+    let (notes, back) = share_schema("json", files);
+    let note = "'a' is stored as List<F64> instead of List<I64>, because of '4.json'";
+    assert!(notes.contains(note), "{notes}");
+    let want = [
+        "",
+        "{\"a\":[1.0],\"b\":{\"x\":1,\"y\":null}}\n",
+        "{\"a\":[],\"b\":{\"x\":null,\"y\":[true]}}\n",
+        "{\"a\":[1.5],\"b\":null}\n",
+    ];
+    assert_eq!(back, want);
+
+    // All kinds of values in one field.
+    let kinds = ["true", "1", "1.5", "\"x\"", "{\"y\":1}", "[1]"];
+    let (_, back) = share_schema(
+        "json",
+        kinds
+            .map(|v| format!("{{\"a\":{v}}}\n"))
+            .each_ref()
+            .map(String::as_str),
+    );
+    let names = ["bool", "int", "float", "string", "object", "array"];
+    for ((back, name), value) in back.iter().zip(names).zip(kinds) {
+        assert_eq!(*back, format!("{{\"a\":{{\"{name}\":{value}}}}}\n"));
+    }
+}
+
+/// Parquet files say which types they have, so the types are joined.
+#[test]
+fn parquet_files_share_a_schema() {
+    let number = |data_type| LogicalType::Primitive { data_type };
+    let time = |unit| LogicalType::Datetime {
+        unit,
+        timezone: None,
+    };
+    let text = LogicalType::Utf8;
+    let date = LogicalType::Date {
+        unit: DateUnit::Days,
+    };
+    let instant = "\"2026-12-24T10:00:00Z\"";
+    let share = |files: [(&LogicalType, &str); 2]| {
+        let dir = TempDir::new().unwrap();
+        for (i, (lt, value)) in files.into_iter().enumerate() {
+            let [json, he, parquet] = ["json", "he", "parquet"].map(|e| format!("{i}.{e}"));
+            let column = ColumnSpec::new("a", lt.clone(), default_encodings(lt));
+            let schema = Schema::new(vec![column]).to_json().unwrap();
+            std::fs::write(dir.path().join("in.json"), schema).unwrap();
+            std::fs::write(dir.path().join(&json), format!("{{\"a\":{value}}}\n")).unwrap();
+            let (message, ok) = run(&dir, &["convert", &json, "-o", &he, "--schema", "in.json"]);
+            assert!(ok && !message.contains("warning"), "{message}");
+            assert!(run(&dir, &["convert", &he, "-o", &parquet]).1);
+        }
+        let (message, ok) = run(
+            &dir,
+            &[
+                "optimize-schema",
+                "0.parquet",
+                "1.parquet",
+                "--out",
+                "s.json",
+            ],
+        );
+        if !ok {
+            return Err(message);
+        }
+        let back = ["0", "1"].map(|name| {
+            let input = format!("{name}.parquet");
+            let args = ["convert", &input, "-o", "x.he", "--schema", "s.json"];
+            let (message, ok) = run(&dir, &[&args[..], &["--strict-schema"]].concat());
+            assert!(ok, "{message}");
+            assert!(run(&dir, &["convert", "x.he", "-o", "back.json"]).1);
+            let back = std::fs::read_to_string(dir.path().join("back.json")).unwrap();
+            back.trim()
+                .replace("{\"a\":", "")
+                .trim_end_matches('}')
+                .to_owned()
+        });
+        Ok((message, back))
+    };
+    let (small, large, unsigned) = (
+        number(DataType::I32),
+        number(DataType::I64),
+        number(DataType::U32),
+    );
+    let float = number(DataType::F64);
+    for (files, lt, back) in [
+        ([(&small, "1"), (&large, "2")], "I64", ["1", "2"]),
+        ([(&unsigned, "1"), (&small, "-2")], "I64", ["1", "-2"]),
+        ([(&large, "3"), (&float, "1.5")], "F64", ["3.0", "1.5"]),
+        // A float would round it.
+        (
+            [(&large, "9007199254740993"), (&float, "1.5")],
+            "Utf8",
+            ["\"9007199254740993\"", "\"1.5\""],
+        ),
+        (
+            [(&large, "3"), (&text, "\"-\"")],
+            "Utf8",
+            ["\"3\"", "\"-\""],
+        ),
+        (
+            [
+                (&time(TimeUnit::Seconds), instant),
+                (&time(TimeUnit::Nanos), instant),
+            ],
+            "Datetime<Nanos>",
+            [instant, instant],
+        ),
+    ] {
+        let (message, got) = share(files).unwrap();
+        assert!(
+            message.contains(&format!("'a' is stored as {lt} instead")),
+            "{message}"
+        );
+        assert_eq!(got.map(|t| t.replace("00.000000000", "00")), back);
+    }
+    let error = share([(&date, "\"2026-12-24\""), (&text, "\"x\"")]).unwrap_err();
+    let want = "'1.parquet': 'a' is Utf8 here and Date<Days> before, and no type holds both";
+    assert!(error.contains(want), "{error}");
+}
+
+#[test]
+fn files_that_cannot_share_a_schema() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.csv"), "a\n1\n").unwrap();
+    std::fs::write(dir.path().join("b.json"), "{\"a\":1}\n").unwrap();
+    let (message, success) = run(&dir, &["optimize-schema", "a.csv", "b.json"]);
+    assert!(
+        !success && message.contains("'a.csv' and 'b.json' have different formats"),
+        "{message}"
+    );
+    let (message, success) = run(&dir, &["optimize-schema", "a.csv", "missing.csv"]);
+    assert!(!success && message.contains("missing.csv"), "{message}");
 }

@@ -29,8 +29,7 @@
 //! | Objects only | `Struct { fields }` (recursive) |
 //! | Arrays only | `List { inner }` (element type merged across all rows) |
 //! | `null` + one other type | `Nullable { inner: T }` |
-//! | 2–3 incompatible non-null types | `Union { variants }` |
-//! | ≥ 4 incompatible non-null types | `Utf8` (fallback) |
+//! | Several incompatible non-null types | `Union { variants }` |
 //! | Only `null` values | `Utf8` (no usable type information) |
 //!
 //! If a field is **absent** in some records it is considered nullable.
@@ -39,7 +38,6 @@
 //!
 //! * Nested types are inferred recursively but depth is capped at
 //!   16 levels (`JSON_MAX_DEPTH`) to avoid unbounded recursion.
-//! * Arrays of mixed or heterogeneous types fall back to `List<Utf8>`.
 //! * Union variant names are fixed: `"bool"`, `"int"`, `"float"`, `"string"`,
 //!   `"object"`, `"array"` — these become wire-frozen once written to a `.he`
 //!   file (per Helium Union semantics).
@@ -63,9 +61,8 @@ const JSON_MAX_DEPTH: usize = 16;
 /// Integers up to here have an exact `f64`.
 const MAX_EXACT_F64: u64 = 1 << 53;
 
-/// Maximum number of distinct non-null variant types before a mixed-type
-/// field falls back from `Union` to `Utf8`.
-const DEFAULT_MAX_UNION_VARIANTS: usize = 3;
+/// The kinds of JSON values: booleans, integers, fractions, strings, objects and arrays.
+const KINDS: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -80,8 +77,8 @@ pub struct JsonInferOptions {
     /// that the first ones did not show.
     pub max_records: usize,
     /// Maximum number of distinct non-null variant types in a field before
-    /// falling back from [`LogicalType::Union`] to [`LogicalType::Utf8`].
-    /// Default: 3.
+    /// falling back from [`LogicalType::Union`] to [`LogicalType::Utf8`], which cannot
+    /// hold objects and arrays. Default: 6, which is all kinds of values that JSON has.
     pub max_union_variants: usize,
 }
 
@@ -89,7 +86,7 @@ impl Default for JsonInferOptions {
     fn default() -> Self {
         Self {
             max_records: usize::MAX,
-            max_union_variants: DEFAULT_MAX_UNION_VARIANTS,
+            max_union_variants: KINDS,
         }
     }
 }
@@ -117,18 +114,47 @@ pub fn schema_from_json_str(json: &str) -> Result<Schema> {
 
 /// Infer a Helium [`Schema`] from an in-memory JSON or NDJSON string with custom options.
 pub fn schema_from_json_str_with_options(json: &str, opts: &JsonInferOptions) -> Result<Schema> {
-    let mut acc = ObjAcc::default();
-    for_each_json_record(json, opts.max_records, |record| acc.observe(&record, 0))?;
-    if acc.total_records == 0 {
-        return Err(HeliumError::Schema {
-            column: "<json>".into(),
-            reason: "JSON input has no objects to infer a schema from".into(),
-        });
+    let mut inferrer = JsonInferrer::new(opts.clone());
+    inferrer.add(json)?;
+    inferrer.schema()
+}
+
+/// Infers one [`Schema`] for the records of several JSON or NDJSON files.
+///
+/// The type of a field fits its values in all files.
+#[derive(Debug)]
+pub struct JsonInferrer {
+    opts: JsonInferOptions,
+    acc: ObjAcc,
+}
+
+impl JsonInferrer {
+    /// Create an inferrer that has not seen any file.
+    pub fn new(opts: JsonInferOptions) -> Self {
+        Self {
+            opts,
+            acc: ObjAcc::default(),
+        }
     }
-    let columns = columns_from_acc(&acc, opts);
-    let schema = Schema::new(columns);
-    schema.validate()?;
-    Ok(schema)
+
+    /// Take the records of one more file into account.
+    pub fn add(&mut self, json: &str) -> Result<()> {
+        let left = self.opts.max_records - self.acc.total_records;
+        for_each_json_record(json, left, |record| self.acc.observe(&record, 0))
+    }
+
+    /// The schema for the files so far. An error if they have no records.
+    pub fn schema(&self) -> Result<Schema> {
+        if self.acc.total_records == 0 {
+            return Err(HeliumError::Schema {
+                column: "<json>".into(),
+                reason: "JSON input has no objects to infer a schema from".into(),
+            });
+        }
+        let schema = Schema::new(columns_from_acc(&self.acc, &self.opts));
+        schema.validate()?;
+        Ok(schema)
+    }
 }
 
 // ---------------------------------------------------------------------------

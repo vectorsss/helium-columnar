@@ -38,8 +38,15 @@ mod groups;
 pub mod picker;
 pub mod recursive;
 
+use std::cmp::Reverse;
+
 use crate::core::parallel;
-use crate::{CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, Result, Schema};
+use crate::{
+    CoderRegistry, CoderSpec, ColumnSpec, HeliumError, LogicalColumn, LogicalType, Result, Schema,
+};
+
+/// How many encodings of a column are measured on all files.
+const MAX_CANDIDATES: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Schema-shape reconciliation
@@ -295,16 +302,102 @@ impl Optimizer {
     ///
     /// Works on several columns at the same time; see [`Optimizer::with_threads`].
     pub fn optimize(&self, columns: Vec<(String, LogicalType, LogicalColumn)>) -> Result<Schema> {
+        self.optimize_files(vec![columns])
+    }
+
+    /// Optimize encodings for several files that will be stored one by one with the same
+    /// schema.
+    ///
+    /// `files` has rows of each of them, with the same names and types. That is better
+    /// than one sample with the rows of all files: a dictionary that pays off once can
+    /// be too large for every single file.
+    pub fn optimize_files(
+        &self,
+        files: Vec<Vec<(String, LogicalType, LogicalColumn)>>,
+    ) -> Result<Schema> {
         let terminal = self.terminal_spec();
-        let data: Vec<LogicalColumn> = columns.iter().map(|(_, _, c)| c.clone()).collect();
-        let specs = parallel::map(columns, self.threads, |(name, lt, lc)| {
-            recursive::optimize_column(&name, lt, lc, &terminal, &self.registry)
+        let skeleton = |file: &Vec<(String, LogicalType, _)>| -> Vec<(String, LogicalType)> {
+            file.iter()
+                .map(|(n, lt, _)| (n.clone(), lt.clone()))
+                .collect()
+        };
+        let columns = files.first().map(skeleton).unwrap_or_default();
+        if files.iter().any(|file| skeleton(file) != columns) {
+            return Err(HeliumError::Schema {
+                column: "<optimizer>".into(),
+                reason: "the files must have the same columns with the same types".into(),
+            });
+        }
+        // The data by column, and the best encodings for every file.
+        let mut data: Vec<Vec<LogicalColumn>> = vec![Vec::new(); columns.len()];
+        for file in files {
+            for (data, (_, _, column)) in data.iter_mut().zip(file) {
+                data.push(column);
+            }
+        }
+        let jobs = columns.iter().zip(&data).enumerate();
+        let jobs = jobs.flat_map(|(i, (column, data))| data.iter().map(move |d| (i, column, d)));
+        let best = parallel::map(jobs.collect(), self.threads, |(i, (name, lt), data)| {
+            let (lt, data) = (lt.clone(), data.clone());
+            let spec = recursive::optimize_column(name, lt, data, &terminal, &self.registry)?;
+            Ok((i, spec))
+        });
+        let best = best
+            .into_iter()
+            .collect::<Result<Vec<(usize, ColumnSpec)>>>()?;
+        let mut candidates = vec![Vec::new(); columns.len()];
+        for (i, spec) in best {
+            candidates[i].push(spec);
+        }
+
+        let jobs = candidates.into_iter().zip(&data).collect();
+        let specs = parallel::map(jobs, self.threads, |(candidates, data)| {
+            self.best_for_all(candidates, data)
         });
         let schema = Schema::new(specs.into_iter().collect::<Result<_>>()?);
-        let data = data.into_iter().zip(&schema.columns);
-        let data = data.map(|(column, spec)| reshape_to_schema_type(column, &spec.logical_type));
-        let data = data.collect::<Result<_>>()?;
-        let groups = groups::choose(&schema, data, &self.registry, self.threads)?;
+        let mut files: Vec<Vec<LogicalColumn>> = Vec::new();
+        for (column, spec) in data.into_iter().zip(&schema.columns) {
+            files.resize_with(column.len(), Vec::new);
+            for (file, column) in files.iter_mut().zip(column) {
+                file.push(reshape_to_schema_type(column, &spec.logical_type)?);
+            }
+        }
+        let groups = groups::choose(&schema, files, &self.registry, self.threads)?;
         Ok(schema.with_column_groups(groups))
+    }
+
+    /// The one of `candidates` that makes a column smallest in all files together.
+    fn best_for_all(
+        &self,
+        candidates: Vec<ColumnSpec>,
+        data: &[LogicalColumn],
+    ) -> Result<ColumnSpec> {
+        let mut distinct: Vec<(usize, ColumnSpec)> = Vec::new();
+        for spec in candidates {
+            match distinct.iter_mut().find(|(_, s)| *s == spec) {
+                Some((files, _)) => *files += 1,
+                None => distinct.push((1, spec)),
+            }
+        }
+        // What suits hardly any file is not worth measuring.
+        distinct.sort_by_key(|&(files, _)| Reverse(files));
+        distinct.truncate(MAX_CANDIDATES);
+        let mut best: Option<(usize, ColumnSpec)> = None;
+        let measure = distinct.len() > 1;
+        for (_, spec) in distinct {
+            let sizes = data.iter().filter(|_| measure).map(|column| {
+                let column = reshape_to_schema_type(column.clone(), &spec.logical_type)?;
+                measure_encoding(&spec, column, &self.registry)
+            });
+            let size = sizes.sum::<Result<usize>>()?;
+            if best.as_ref().is_none_or(|(least, _)| size < *least) {
+                best = Some((size, spec));
+            }
+        }
+        best.map(|(_, spec)| spec)
+            .ok_or_else(|| HeliumError::Schema {
+                column: "<optimizer>".into(),
+                reason: "no data to measure".into(),
+            })
     }
 }

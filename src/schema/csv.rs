@@ -8,7 +8,8 @@
 //!
 //! # Algorithm
 //!
-//! Reads the **entire** CSV, so that the type of a column fits all of its values.
+//! Reads the **entire** CSV, so that the type of a column fits all of its values. To get
+//! one schema for several files, use [`crate::schema::csv::CsvInferrer`].
 //! The first type that holds for every non-null value of a column is taken:
 //!
 //! 1. Integers that an `i64` gives back as they are written → `DataType::I64`
@@ -106,7 +107,9 @@ pub fn schema_from_csv_str(csv: &str) -> Result<Schema> {
 
 /// Infer a Helium [`Schema`] from an in-memory CSV string with custom options.
 pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Result<Schema> {
-    infer_csv(csv, opts)
+    let mut inferrer = CsvInferrer::new(opts.clone());
+    inferrer.add(csv)?;
+    inferrer.schema()
 }
 
 /// The column names for the fields of a CSV header.
@@ -294,99 +297,108 @@ fn normalize_blank_lines(csv: &str, n_cols: usize, delimiter: u8) -> String {
     out
 }
 
-fn infer_csv(csv: &str, opts: &CsvInferOptions) -> Result<Schema> {
-    // ── Step 1: get column names (without blank-line preprocessing) ─────────
-    //   We need the column count BEFORE normalizing blank lines.
-    let mut rdr_hdr = csv::ReaderBuilder::new()
-        .delimiter(opts.delimiter)
-        .has_headers(opts.has_header)
-        .flexible(true)
-        .from_reader(csv.as_bytes());
+/// Infers one [`Schema`] for the rows of several CSV files.
+///
+/// The type of a column fits its values in all files. A column that some files do not
+/// have is nullable.
+#[derive(Debug)]
+pub struct CsvInferrer {
+    opts: CsvInferOptions,
+    columns: Vec<(String, ColState)>,
+    files: usize,
+}
 
-    // ── Step 2: get column names ────────────────────────────────────────────
-    let col_names: Vec<String> = if opts.has_header {
-        column_names(
-            rdr_hdr
-                .headers()
-                .map_err(|e| HeliumError::Format(format!("CSV header error: {e}")))?,
-        )
-    } else {
-        // No header: peek at first record to determine column count, then
-        // rewind by building a new reader from the same string.
-        let peek_count = {
-            let mut peek_rdr = csv::ReaderBuilder::new()
-                .delimiter(opts.delimiter)
-                .has_headers(false)
-                .flexible(true)
-                .from_reader(csv.as_bytes());
-            peek_rdr
-                .records()
-                .next()
-                .transpose()
-                .map_err(|e| HeliumError::Format(format!("CSV peek error: {e}")))?
-                .map(|r| r.len())
-                .unwrap_or(0)
-        };
-        (0..peek_count).map(|i| format!("col_{i}")).collect()
-    };
-
-    if col_names.is_empty() {
-        return Err(HeliumError::Schema {
-            column: "<csv>".into(),
-            reason: "CSV has no columns (empty input or header with no fields)".into(),
-        });
-    }
-
-    // ── Step 3: normalize blank lines and build the data reader ────────────
-    // Blank lines in the CSV may be silently skipped by the csv crate instead of
-    // producing an empty record. Preprocess the CSV to replace blank lines with
-    // explicit null-sentinel rows (n_cols quoted empty fields).
-    let normalized = normalize_blank_lines(csv, col_names.len(), opts.delimiter);
-
-    let mut rdr = csv::ReaderBuilder::new()
-        .delimiter(opts.delimiter)
-        .has_headers(opts.has_header)
-        .flexible(true)
-        .from_reader(normalized.as_bytes());
-
-    // Re-consume the header so records() starts at data rows.
-    if opts.has_header {
-        let _ = rdr
-            .headers()
-            .map_err(|e| HeliumError::Format(format!("CSV re-read header error: {e}")))?;
-    }
-
-    // ── Step 4: scan data rows ──────────────────────────────────────────────
-    let mut states: Vec<ColState> = (0..col_names.len()).map(|_| ColState::new()).collect();
-
-    for (row_idx, result) in rdr.records().enumerate() {
-        let record = result.map_err(|e| {
-            HeliumError::Format(format!("CSV parse error at row {}: {e}", row_idx + 1))
-        })?;
-        for i in 0..col_names.len() {
-            // After normalization, missing fields (short rows) are treated as
-            // empty-string null sentinels.
-            let field = record.get(i).unwrap_or("");
-            if let Some(state) = states.get_mut(i) {
-                state.update(field, &opts.null_values);
-            }
+impl CsvInferrer {
+    /// Create an inferrer that has not seen any file.
+    pub fn new(opts: CsvInferOptions) -> Self {
+        Self {
+            opts,
+            columns: Vec::new(),
+            files: 0,
         }
     }
 
-    // ── Step 4: build schema ────────────────────────────────────────────────
-    let columns: Vec<ColumnSpec> = col_names
-        .iter()
-        .zip(states.iter())
-        .map(|(name, state)| {
-            let lt = state.to_logical_type();
-            let enc = default_encodings(&lt);
-            ColumnSpec::new(name.clone(), lt, enc)
-        })
-        .collect();
+    /// Take the rows of one more file into account.
+    pub fn add(&mut self, csv: &str) -> Result<()> {
+        let opts = &self.opts;
+        let reader = |csv| {
+            csv::ReaderBuilder::new()
+                .delimiter(opts.delimiter)
+                .has_headers(opts.has_header)
+                .flexible(true)
+                .from_reader(csv)
+        };
+        let error = |place: &str, e| HeliumError::Format(format!("CSV {place} error: {e}"));
 
-    let schema = Schema::new(columns);
-    schema.validate()?;
-    Ok(schema)
+        let mut header = reader(csv.as_bytes());
+        let names = if opts.has_header {
+            column_names(header.headers().map_err(|e| error("header", e))?)
+        } else {
+            let first = header.records().next().transpose();
+            let columns = first.map_err(|e| error("peek", e))?.map_or(0, |r| r.len());
+            (0..columns).map(|i| format!("col_{i}")).collect()
+        };
+        if names.is_empty() {
+            return Err(HeliumError::Schema {
+                column: "<csv>".into(),
+                reason: "CSV has no columns (empty input or header with no fields)".into(),
+            });
+        }
+        let places = places(&mut self.columns, names, self.files > 0);
+        self.files += 1;
+
+        // Blank lines may be silently skipped by the csv crate instead of producing an
+        // empty record, so they become rows of empty fields.
+        let normalized = normalize_blank_lines(csv, places.len(), opts.delimiter);
+        for (row, record) in reader(normalized.as_bytes()).records().enumerate() {
+            let record = record.map_err(|e| {
+                HeliumError::Format(format!("CSV parse error at row {}: {e}", row + 1))
+            })?;
+            for (i, &place) in places.iter().enumerate() {
+                // Fields that a short row does not have are null.
+                let field = record.get(i).unwrap_or("");
+                if let Some((_, state)) = self.columns.get_mut(place) {
+                    state.update(field, &opts.null_values);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The schema for the files so far.
+    pub fn schema(&self) -> Result<Schema> {
+        let columns = self.columns.iter().map(|(name, state)| {
+            let lt = state.to_logical_type();
+            let encodings = default_encodings(&lt);
+            ColumnSpec::new(name.clone(), lt, encodings)
+        });
+        let schema = Schema::new(columns.collect());
+        schema.validate()?;
+        Ok(schema)
+    }
+}
+
+/// The positions in `columns` of the columns of a file. New ones are added at the end.
+/// Columns that only some files have become nullable.
+fn places(columns: &mut Vec<(String, ColState)>, names: Vec<String>, more: bool) -> Vec<usize> {
+    let known = columns.len();
+    let mut found = vec![false; known];
+    let mut places = Vec::with_capacity(names.len());
+    for name in names {
+        let place = columns[..known].iter().position(|(n, _)| *n == name);
+        // A second column with the same name is added too. The schema is then invalid.
+        let place = place.filter(|&i| !std::mem::replace(&mut found[i], true));
+        places.push(place.unwrap_or(columns.len()));
+        if place.is_none() {
+            let mut state = ColState::new();
+            state.has_null = more;
+            columns.push((name, state));
+        }
+    }
+    for ((_, state), found) in columns.iter_mut().zip(found) {
+        state.has_null |= !found;
+    }
+    places
 }
 
 // ---------------------------------------------------------------------------

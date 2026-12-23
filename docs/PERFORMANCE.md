@@ -203,8 +203,8 @@ the file:
 - With 100,000 rows per file Helium is 24 % smaller than Vortex, with 1,000 rows
   44 %, with 100 rows 62 %. The growing difference is per-file overhead.
 - The encodings here were chosen on a sample of 100,000 rows. For small files, give
-  `optimize-schema` a sample of about the size of one file: dictionaries that pay off
-  in a large file cost space in a small one. With a sample of 100 rows, files of 100
+  `optimize-schema` some of the files instead of one large sample: it measures them one
+  by one, and dictionaries that pay off in a large file cost space in a small one. With a sample of 100 rows, files of 100
   rows are 10 % smaller; with a sample of 1,000 rows, files of 1,000 rows are 3 %
   smaller.
 - Keeping the schema outside saves only about 750 bytes per file, because the
