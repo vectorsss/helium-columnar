@@ -30,10 +30,11 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   datetimes and text; `--raw TYPE` keeps the bytes. Files can have the headers of
   TS 32.297. `--split` writes a file for every kind of record.
 - Columns that repeat together, such as the operator, frequency and ID of a cell, can be
-  stored as a table of their distinct rows and a number per row:
-  `helium convert --group operator,frequency,cell_id`, or
-  `HeliumWriter::with_column_groups`. Version 0.1.0 cannot read files that use it; other
-  files do not change.
+  stored as a table of their distinct rows and a number per row. `convert --optimize`,
+  `optimize-schema` and `Optimizer` find such columns and keep them in the schema, so
+  that one choice serves all files of the same kind. To name them yourself, use
+  `helium convert --group operator,frequency,cell_id` or `Schema::with_column_groups`.
+  Version 0.1.0 cannot read files that use it; other files do not change.
 - `Union` columns can be exported to Parquet. They become a struct with a nullable field
   per variant, one of which is set in each row.
 - `helium infer-schema records.asn --import modules/` makes a schema from ASN.1 modules.

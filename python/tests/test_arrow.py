@@ -6,6 +6,7 @@ write_he / read_he: nullable, nested (Struct / List / Map), and semantic
 """
 import datetime
 import decimal
+import json
 import os
 
 import numpy as np
@@ -592,3 +593,24 @@ def test_categories_and_fixed_size_binary(tmp_path):
     )
     pyhelium.write_table(path, table)
     assert pyhelium.read_table(path).to_pydict() == table.to_pydict()
+
+
+def test_columns_that_repeat_together_are_in_the_schema(tmp_path):
+    """One choice, stored in the schema, serves all tables of the same kind."""
+
+    def table(seed: int) -> pa.Table:
+        rng = np.random.default_rng(seed)
+        cells = rng.integers(0, 200, 20_000)
+        return pa.table(
+            {
+                "cell": cells * 7919 + seed,
+                "operator": [f"op{c % 4}" for c in cells],
+                "power": rng.normal(size=20_000),
+            }
+        )
+
+    schema = pyhelium.optimize_schema(table(1))
+    assert json.loads(schema)["column_groups"] == [["cell", "operator"]]
+    path = str(tmp_path / "t.he")
+    pyhelium.write_table(path, table(2), schema=schema)
+    assert pyhelium.read_table(path).equals(table(2))

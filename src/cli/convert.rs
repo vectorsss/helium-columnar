@@ -115,7 +115,8 @@ pub struct ConvertOptions<'a> {
     pub stripe_rows: Option<usize>,
     /// Columns to write Bloom filters for (import only).
     pub bloom: &'a [String],
-    /// Groups of columns that repeat together (import only).
+    /// Groups of columns that repeat together, instead of those of the schema (import
+    /// only).
     pub groups: &'a [Vec<String>],
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
@@ -295,13 +296,14 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     if let Some(name) = bloom.iter().find(|n| schema.column_index(n).is_none()) {
         bail!("convert: --bloom column '{name}' is not in the schema");
     }
-    let mut grouped = groups.iter().flatten();
-    if let Some(name) = grouped.find(|n| schema.column_index(n).is_none()) {
-        bail!("convert: --group column '{name}' is not in the schema");
-    }
+    let schema = match groups {
+        [] => schema,
+        groups => schema.with_column_groups(groups.to_vec()),
+    };
+    schema.validate().context("--group")?;
 
     write_output(output, |out| {
-        let mut writer = open_writer(out, &schema, catalog_dir, bloom, groups)?;
+        let mut writer = open_writer(out, &schema, catalog_dir, bloom)?;
 
         let chunk_rows = stripe_rows.unwrap_or(0);
         if chunk_rows == 0 {
@@ -455,7 +457,6 @@ pub fn open_writer(
     schema: &Schema,
     catalog_dir: Option<&Path>,
     bloom: &[String],
-    groups: &[Vec<String>],
 ) -> anyhow::Result<HeliumWriter<File>> {
     let registry = CoderRegistry::default();
     let file = output.create()?;
@@ -467,11 +468,7 @@ pub fn open_writer(
     } else {
         HeliumWriter::new(file, schema.clone(), &registry).context("initialising HeliumWriter")?
     };
-    let writer = writer.with_bloom_filters(bloom).context("--bloom")?;
-    if groups.is_empty() {
-        return Ok(writer);
-    }
-    writer.with_column_groups(groups).context("--group")
+    writer.with_bloom_filters(bloom).context("--bloom")
 }
 
 pub fn write_columns(

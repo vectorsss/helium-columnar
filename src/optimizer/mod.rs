@@ -34,6 +34,7 @@
 //! - [`crate::optimizer::picker::pick_best_leaf`] — pick best encoding for one physical leaf.
 
 pub mod candidates;
+mod groups;
 pub mod picker;
 pub mod recursive;
 
@@ -286,14 +287,24 @@ impl Optimizer {
     /// The skeleton specifies the structural type (which physical leaves exist and
     /// their data types); the optimizer fills in the encoding pipelines.
     ///
-    /// Returns a [`Schema`] ready for use with [`crate::HeliumWriter`].
+    /// Returns a [`Schema`] ready for use with [`crate::HeliumWriter`]. It can be stored
+    /// as JSON and used for all data of the same kind.
+    ///
+    /// Columns that repeat together become [`Schema::column_groups`] if that makes the
+    /// sample at least 0.5 % smaller.
     ///
     /// Works on several columns at the same time; see [`Optimizer::with_threads`].
     pub fn optimize(&self, columns: Vec<(String, LogicalType, LogicalColumn)>) -> Result<Schema> {
         let terminal = self.terminal_spec();
+        let data: Vec<LogicalColumn> = columns.iter().map(|(_, _, c)| c.clone()).collect();
         let specs = parallel::map(columns, self.threads, |(name, lt, lc)| {
             recursive::optimize_column(&name, lt, lc, &terminal, &self.registry)
         });
-        Ok(Schema::new(specs.into_iter().collect::<Result<_>>()?))
+        let schema = Schema::new(specs.into_iter().collect::<Result<_>>()?);
+        let data = data.into_iter().zip(&schema.columns);
+        let data = data.map(|(column, spec)| reshape_to_schema_type(column, &spec.logical_type));
+        let data = data.collect::<Result<_>>()?;
+        let groups = groups::choose(&schema, data, &self.registry, self.threads)?;
+        Ok(schema.with_column_groups(groups))
     }
 }

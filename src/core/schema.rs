@@ -28,6 +28,7 @@ use super::error::{HeliumError, Result};
 use super::int256::I256;
 use super::pipeline::Pipeline;
 use super::registry::{CoderRegistry, CoderSpec};
+use super::rows::can_group;
 
 // ---------------------------------------------------------------------------
 // DateUnit / TimeUnit
@@ -124,6 +125,9 @@ pub struct Schema {
     pub version: u32,
     /// Ordered list of top-level column specifications.
     pub columns: Vec<ColumnSpec>,
+    /// Names of columns that repeat together. See [`Schema::with_column_groups`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_groups: Vec<Vec<String>>,
 }
 
 /// A single top-level logical column in a [`Schema`].
@@ -1035,7 +1039,55 @@ impl Schema {
         Self {
             version: CURRENT_SCHEMA_VERSION,
             columns,
+            column_groups: Vec::new(),
         }
+    }
+
+    /// Store columns that repeat together, such as the operator, the frequency and the
+    /// position of a cell, as a table of their distinct rows and a row number per row.
+    ///
+    /// Each stripe has its own table. A group is only used in the stripes that it makes
+    /// smaller, so the groups of one file can be used for others of the same kind.
+    /// Readers see the same columns either way, but reading one column of a group also
+    /// needs the row numbers. A file that uses a group cannot be read by version 0.1.0.
+    ///
+    /// [`Schema::validate`] fails if a column is not in the schema, is in two groups, or
+    /// is nested (`Struct`, `List`, `Map`, `Union`), and if a group has fewer than two
+    /// columns. [`Optimizer`](crate::optimizer::Optimizer) chooses groups by itself.
+    pub fn with_column_groups(mut self, groups: Vec<Vec<String>>) -> Self {
+        self.column_groups = groups;
+        self
+    }
+
+    /// The columns of every group, by their position.
+    pub(super) fn column_group_positions(&self) -> Result<Vec<Vec<usize>>> {
+        let error = |name: &str, reason: &str| HeliumError::Schema {
+            column: name.into(),
+            reason: reason.into(),
+        };
+        let mut used = HashSet::new();
+        let mut groups = Vec::with_capacity(self.column_groups.len());
+        for names in &self.column_groups {
+            let mut columns = Vec::with_capacity(names.len());
+            for name in names {
+                let idx = self
+                    .column_index(name)
+                    .ok_or_else(|| error(name, "column of a group is not in the schema"))?;
+                if !can_group(&self.columns[idx].logical_type) {
+                    return Err(error(name, "nested columns cannot be in a column group"));
+                }
+                if !used.insert(idx) {
+                    return Err(error(name, "column is in the column groups twice"));
+                }
+                columns.push(idx);
+            }
+            if columns.len() < 2 {
+                let name = names.first().map_or("", String::as_str);
+                return Err(error(name, "a column group needs at least two columns"));
+            }
+            groups.push(columns);
+        }
+        Ok(groups)
     }
 
     /// Serialize this schema to JSON bytes (embedded in the `.he` header).
@@ -1068,6 +1120,7 @@ impl Schema {
                 });
             }
         }
+        self.column_group_positions()?;
         Ok(())
     }
 
@@ -1083,7 +1136,8 @@ impl Schema {
     }
 
     /// Build a new schema containing only `names`, in the given order,
-    /// preserving each column's logical type and encodings.
+    /// preserving each column's logical type and encodings, and the column groups that
+    /// still have at least two columns.
     ///
     /// This is the schema-level half of a column projection ("slice"): pair it
     /// with [`crate::HeliumReader::project_to`] to write a subset `.he` file.
@@ -1104,7 +1158,12 @@ impl Schema {
             })?;
             columns.push(spec.clone());
         }
-        Ok(Schema::new(columns))
+        let mut groups = self.column_groups.clone();
+        for group in &mut groups {
+            group.retain(|name| seen.contains(name.as_str()));
+        }
+        groups.retain(|group| group.len() > 1);
+        Ok(Schema::new(columns).with_column_groups(groups))
     }
 
     /// Build the physical [`Pipeline`]s for a single column using `registry`.

@@ -100,7 +100,8 @@ pyhelium.write_table("events.he", table, optimize=False)  # fast defaults
 
 It measures on 100,000 rows spread over the table; `sample_rows` changes that. To
 write many files of the same kind, choose the encodings once. That saves most of the
-time:
+time. The schema also names the columns that repeat together, which are then stored as
+one table:
 
 ```python
 schema = pyhelium.optimize_schema(typical_table)   # JSON text, can be stored

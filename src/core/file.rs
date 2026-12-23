@@ -26,7 +26,7 @@
 //!
 //! Bit 1 of the flags (`0x02`) says that some stripes store columns that repeat
 //! together as a table of their distinct rows and a row number per row. See
-//! [`HeliumWriter::with_column_groups`].
+//! [`Schema::with_column_groups`].
 //!
 //! In both modes the schema header (when present) and the footer JSON are
 //! zstd-compressed, every physical column and the footer carry a CRC32C, and
@@ -75,7 +75,10 @@ use super::footer_stats::{
 use super::parallel;
 use super::pipeline::Pipeline;
 use super::registry::{CoderRegistry, CoderSpec};
-use super::rows::{DistinctRows, can_group, distinct_rows, take_rows};
+use super::rows::{
+    DistinctRows, GROUP_OVERHEAD, can_group, distinct_rows, encode_row_numbers, number_values,
+    take_rows,
+};
 use super::schema::{ColumnSpec, LogicalColumn, LogicalType, Schema, build_single_pipeline};
 
 pub use super::footer_stats::{
@@ -201,29 +204,6 @@ fn corrupted_group(reason: String) -> HeliumError {
         reason,
     }
 }
-
-/// Encodings to try for the row numbers of a group with `distinct` rows. pcodec is best
-/// for long runs, and zstd for patterns such as the same cells in every scan. zstd finds
-/// more of them in whole bytes, which are also fast to unpack.
-fn group_encodings(distinct: usize) -> [Vec<CoderSpec>; 2] {
-    let width = match distinct {
-        0..=0x100 => 8,
-        0x101..=0x1_0000 => 16,
-        0x1_0001..=0x100_0000 => 24,
-        _ => 32,
-    };
-    [
-        vec![CoderSpec::new("pcodec")],
-        vec![
-            CoderSpec::new("bitpack_fixed").with_param("width", width),
-            CoderSpec::new("zstd").with_param("level", 6),
-        ],
-    ]
-}
-
-/// A group must save more than this many bytes in a stripe, which is about what its
-/// entry in the footer needs.
-const GROUP_OVERHEAD: u64 = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LogicalLocation {
@@ -409,6 +389,10 @@ fn resolve_and_validate_pipelines(
 /// [`write_column`]: HeliumWriter::write_column
 /// [`finish_stripe`]: HeliumWriter::finish_stripe
 /// [`finish`]: HeliumWriter::finish
+///
+/// If the schema has [column groups](Schema::with_column_groups), their data is kept in
+/// memory until the last column of a group is written, and [`finish`] overwrites a byte
+/// of the header, so a file opened for appending does not work.
 pub struct HeliumWriter<W: Write + Seek> {
     inner: W,
     schema: Schema,
@@ -442,12 +426,52 @@ pub struct HeliumWriter<W: Write + Seek> {
     current_groups: Vec<GroupLocation>,
 }
 
-/// Columns that repeat together. See [`HeliumWriter::with_column_groups`].
+/// Columns that repeat together. See [`Schema::with_column_groups`].
 struct ColumnGroup {
     /// Positions in the schema.
     columns: Vec<usize>,
     /// The columns of the current stripe that wait for the others.
     waiting: Vec<Option<LogicalColumn>>,
+}
+
+/// A group, encoded both ways.
+struct EncodedGroup {
+    columns: Vec<usize>,
+    separate: Vec<Vec<EncodedLeaf>>,
+    /// The distinct rows, by column. Empty if rows hardly repeat.
+    table: Vec<Vec<EncodedLeaf>>,
+    distinct: u64,
+    row_numbers: Option<(Vec<CoderSpec>, Vec<u8>)>,
+}
+
+/// A part of a group to encode.
+enum GroupJob<'a> {
+    Column(ColumnEncoder<'a>, &'a LogicalColumn),
+    Table(ColumnEncoder<'a>, &'a LogicalColumn, &'a DistinctRows),
+    RowNumbers(&'a DistinctRows),
+}
+
+enum GroupPart {
+    Column(Vec<EncodedLeaf>),
+    Table(Vec<EncodedLeaf>),
+    RowNumbers(Vec<CoderSpec>, Vec<u8>),
+}
+
+impl GroupJob<'_> {
+    fn run(self) -> Result<GroupPart> {
+        Ok(match self {
+            Self::Column(encoder, data) => GroupPart::Column(encoder.encode(data.clone())?),
+            Self::Table(mut encoder, data, rows) => {
+                encoder.stats = false;
+                encoder.filters = false;
+                GroupPart::Table(encoder.encode(take_rows(data, &rows.first)?)?)
+            }
+            Self::RowNumbers(rows) => {
+                let (encoding, ids) = encode_row_numbers(rows, 1)?;
+                GroupPart::RowNumbers(encoding, ids)
+            }
+        })
+    }
 }
 
 /// Everything needed to encode one column, without access to the file.
@@ -685,6 +709,12 @@ impl<W: Write + Seek> HeliumWriter<W> {
             .map(|(i, c)| (c.name.clone(), i))
             .collect();
         let n = schema.columns.len();
+        let groups = schema.column_group_positions()?.into_iter();
+        let groups = groups.map(|columns| ColumnGroup {
+            waiting: vec![None; columns.len()],
+            columns,
+        });
+        let groups = groups.collect();
 
         Ok(Self {
             inner,
@@ -703,7 +733,7 @@ impl<W: Write + Seek> HeliumWriter<W> {
             filters_enabled: true,
             bloom_columns: vec![false; n],
             threads: parallel::default_threads(),
-            groups: Vec::new(),
+            groups,
             current_groups: Vec::new(),
         })
     }
@@ -783,62 +813,6 @@ impl<W: Write + Seek> HeliumWriter<W> {
         self
     }
 
-    /// Store columns that repeat together, such as the operator, the frequency and the
-    /// position of a cell, as a table of their distinct rows and a row number per row.
-    ///
-    /// Each stripe has its own table. A group is only used in the stripes that it makes
-    /// smaller. Readers see the same columns either way, but reading one column of a
-    /// group also needs the row numbers. A file that uses a group cannot be read by
-    /// version 0.1.0.
-    ///
-    /// The data of a group is kept in memory until its last column is written. The file
-    /// gets its final header in [`finish`], so the writer must be able to overwrite
-    /// it: a file opened for appending does not work.
-    ///
-    /// Must be called before the first [`write_column`] call.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HeliumError::Schema`] if a column is not in the schema, is in two
-    /// groups, or is nested (`Struct`, `List`, `Map`, `Union`), and if a group has fewer
-    /// than two columns.
-    ///
-    /// [`write_column`]: HeliumWriter::write_column
-    /// [`finish`]: HeliumWriter::finish
-    pub fn with_column_groups<S: AsRef<str>>(mut self, groups: &[Vec<S>]) -> Result<Self> {
-        let error = |name: &str, reason: &str| HeliumError::Schema {
-            column: name.into(),
-            reason: reason.into(),
-        };
-        let mut used = HashSet::new();
-        for names in groups {
-            let mut columns = Vec::with_capacity(names.len());
-            for name in names {
-                let name = name.as_ref();
-                let &idx = self
-                    .column_index
-                    .get(name)
-                    .ok_or_else(|| error(name, "column not in schema"))?;
-                if !can_group(&self.schema.columns[idx].logical_type) {
-                    return Err(error(name, "nested columns cannot be in a column group"));
-                }
-                if !used.insert(idx) {
-                    return Err(error(name, "column is in the column groups twice"));
-                }
-                columns.push(idx);
-            }
-            if let [] | [_] = columns[..] {
-                let name = names.first().map_or("", AsRef::as_ref);
-                return Err(error(name, "a column group needs at least two columns"));
-            }
-            self.groups.push(ColumnGroup {
-                waiting: vec![None; columns.len()],
-                columns,
-            });
-        }
-        Ok(self)
-    }
-
     /// Limit the threads that [`write_columns`] uses. The default is one per CPU.
     ///
     /// [`write_columns`]: HeliumWriter::write_columns
@@ -858,7 +832,11 @@ impl<W: Write + Seek> HeliumWriter<W> {
         let idx = self.unwritten_column(name)?;
         self.check_row_count(name, data.row_count())?;
         if self.group_slot(idx).is_some() {
-            return self.add_to_group(idx, data);
+            self.add_to_group(idx, data);
+            return match self.encode_complete_groups()?.pop() {
+                Some(group) => self.append_group(group),
+                None => Ok(()),
+            };
         }
         let encoded = self.column_encoder(idx).encode(data)?;
         self.append_column(idx, encoded)
@@ -914,14 +892,34 @@ impl<W: Write + Seek> HeliumWriter<W> {
             })
         };
         let encoded = parallel::map(jobs, self.threads, encode);
+        let mut columns = Vec::with_capacity(names.len());
         for ((name, idx), result) in names.into_iter().zip(encoded) {
             let (rows, prepared) = result?;
             // A name may be in the list twice.
             self.unwritten_column(name)?;
             self.check_row_count(name, rows)?;
             match prepared {
-                Prepared::Encoded(leaves) => self.append_column(idx, leaves)?,
-                Prepared::ForGroup(data) => self.add_to_group(idx, data)?,
+                Prepared::Encoded(leaves) => columns.push((name, idx, Some(leaves))),
+                Prepared::ForGroup(data) => {
+                    self.add_to_group(idx, data);
+                    columns.push((name, idx, None));
+                }
+            }
+        }
+        // A group is written in the place of its last column.
+        let mut groups = Vec::new();
+        for group in self.encode_complete_groups()? {
+            let last = columns
+                .iter()
+                .rposition(|(_, i, _)| group.columns.contains(i));
+            groups.push((last, group));
+        }
+        for (i, (name, idx, leaves)) in columns.into_iter().enumerate() {
+            if let Some(leaves) = leaves {
+                self.unwritten_column(name)?;
+                self.append_column(idx, leaves)?;
+            } else if let Some(group) = groups.iter().position(|(last, _)| *last == Some(i)) {
+                self.append_group(groups.swap_remove(group).1)?;
             }
         }
         Ok(())
@@ -993,71 +991,114 @@ impl<W: Write + Seek> HeliumWriter<W> {
         })
     }
 
-    /// Keep a column until its group is complete, and then write the group.
-    fn add_to_group(&mut self, idx: usize, data: LogicalColumn) -> Result<()> {
-        let Some((group, slot)) = self.group_slot(idx) else {
-            return Err(HeliumError::Format("the column is not in a group".into()));
-        };
-        let group = &mut self.groups[group];
-        group.waiting[slot] = Some(data);
-        if group.waiting.iter().any(Option::is_none) {
-            return Ok(());
+    /// Keep a column until its group is complete.
+    fn add_to_group(&mut self, idx: usize, data: LogicalColumn) {
+        if let Some((group, slot)) = self.group_slot(idx) {
+            self.groups[group].waiting[slot] = Some(data);
         }
-        let columns = group.columns.clone();
-        let data = group.waiting.iter_mut().filter_map(Option::take).collect();
-        self.write_group(&columns, data)
     }
 
-    /// Write the columns of a group, in whichever way is smaller.
-    fn write_group(&mut self, columns: &[usize], data: Vec<LogicalColumn>) -> Result<()> {
-        // Tables with nearly as many rows as the stripe do not save anything.
-        let distinct = distinct_rows(&data, self.threads)
-            .filter(|rows| rows.first.len() < rows.ids.len() - rows.ids.len() / 10);
-        let tables = distinct
-            .as_ref()
-            .map(|rows| {
-                data.iter()
-                    .map(|column| take_rows(column, &rows.first))
-                    .collect()
-            })
-            .transpose()?
-            .unwrap_or_else(Vec::new);
-        let jobs = |data: Vec<LogicalColumn>| -> Vec<_> {
-            let encoders = columns.iter().map(|&idx| self.column_encoder(idx));
-            encoders.zip(data).collect()
-        };
-        let mut plain = parallel::map(jobs(data), self.threads, |(encoder, data)| {
-            encoder.encode(data)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    /// Encode the groups that have all their columns, and stop keeping their data.
+    fn encode_complete_groups(&mut self) -> Result<Vec<EncodedGroup>> {
+        let mut groups = Vec::new();
+        for group in &mut self.groups {
+            if group.waiting.iter().all(Option::is_some) {
+                let data: Vec<_> = group.waiting.iter_mut().filter_map(Option::take).collect();
+                groups.push((group.columns.clone(), data));
+            }
+        }
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        if let Some(rows) = distinct {
-            let tables = parallel::map(jobs(tables), self.threads, |(mut encoder, table)| {
-                // Statistics come from the whole column.
-                encoder.stats = false;
-                encoder.filters = false;
-                encoder.encode(table)
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-            let (encoding, ids) = self.encode_row_numbers(&rows)?;
-            let ids_hash = blake3::hash(&ids);
-            let grouped = self.stored.added_bytes(tables.iter().flatten()) + ids.len() as u64;
-            let separate = self.stored.added_bytes(plain.iter().flatten());
-            if grouped + GROUP_OVERHEAD < separate {
-                for (leaf, table) in plain.iter_mut().flatten().zip(tables.into_iter().flatten()) {
+        let all = groups.iter().flat_map(|(_, data)| data).collect();
+        let mut numbered = parallel::map(all, self.threads, number_values).into_iter();
+        let numbered = groups.iter().map(|(columns, _)| {
+            let numbered = numbered.by_ref().take(columns.len());
+            numbered.collect::<Vec<_>>()
+        });
+        let distinct = parallel::map(numbered.collect(), self.threads, |numbered| {
+            let numbered: Option<Vec<_>> = numbered.iter().map(Option::as_deref).collect();
+            distinct_rows(&numbered?)
+        });
+
+        // Encode everything both ways at once, so that no thread waits for a long column.
+        let mut jobs = Vec::new();
+        for ((columns, data), distinct) in groups.iter().zip(&distinct) {
+            let encoders = || {
+                columns
+                    .iter()
+                    .map(|&idx| self.column_encoder(idx))
+                    .zip(data)
+            };
+            jobs.extend(encoders().map(|(encoder, data)| GroupJob::Column(encoder, data)));
+            if let Some(rows) = distinct {
+                let table = encoders();
+                jobs.extend(table.map(|(encoder, data)| GroupJob::Table(encoder, data, rows)));
+                jobs.push(GroupJob::RowNumbers(rows));
+            }
+        }
+        let encoded = parallel::map(jobs, self.threads, GroupJob::run);
+        let encoded = encoded.into_iter().collect::<Result<Vec<_>>>()?;
+
+        let mut encoded = encoded.into_iter();
+        let mut results = Vec::with_capacity(groups.len());
+        for ((columns, _), distinct) in groups.into_iter().zip(&distinct) {
+            let mut group = EncodedGroup {
+                separate: Vec::with_capacity(columns.len()),
+                table: Vec::new(),
+                distinct: 0,
+                row_numbers: None,
+                columns,
+            };
+            let mut jobs = group.columns.len();
+            if let Some(rows) = distinct {
+                group.distinct = rows.first.len() as u64;
+                jobs = 2 * jobs + 1;
+            }
+            for part in encoded.by_ref().take(jobs) {
+                match part {
+                    GroupPart::Column(leaves) => group.separate.push(leaves),
+                    GroupPart::Table(leaves) => group.table.push(leaves),
+                    GroupPart::RowNumbers(encoding, ids) => {
+                        group.row_numbers = Some((encoding, ids));
+                    }
+                }
+            }
+            results.push(group);
+        }
+        Ok(results)
+    }
+
+    /// Write a group as a table of its distinct rows if that is smaller, and as separate
+    /// columns if not.
+    fn append_group(&mut self, group: EncodedGroup) -> Result<()> {
+        let EncodedGroup {
+            columns,
+            mut separate,
+            table,
+            distinct,
+            row_numbers,
+        } = group;
+        if let Some((encoding, ids)) = row_numbers {
+            let grouped = self.stored.added_bytes(table.iter().flatten()) + ids.len() as u64;
+            let alone = self.stored.added_bytes(separate.iter().flatten());
+            if grouped + GROUP_OVERHEAD < alone {
+                let table = table.into_iter().flatten();
+                for (leaf, table) in separate.iter_mut().flatten().zip(table) {
+                    // Statistics come from the whole column.
                     leaf.location.length = table.location.length;
                     leaf.location.crc32c = table.location.crc32c;
                     leaf.hash = table.hash;
                     leaf.bytes = table.bytes;
                 }
+                let hash = blake3::hash(&ids);
                 let offset = self
                     .stored
-                    .write(&mut self.inner, self.body_start, &ids, ids_hash)?;
+                    .write(&mut self.inner, self.body_start, &ids, hash)?;
                 self.current_groups.push(GroupLocation {
-                    columns: columns.to_vec(),
-                    distinct: rows.first.len() as u64,
+                    columns: columns.clone(),
+                    distinct,
                     offset,
                     length: ids.len() as u64,
                     crc32c: crc32c::crc32c(&ids),
@@ -1065,33 +1106,10 @@ impl<W: Write + Seek> HeliumWriter<W> {
                 });
             }
         }
-        for (&idx, leaves) in columns.iter().zip(plain) {
+        for (idx, leaves) in columns.into_iter().zip(separate) {
             self.append_column(idx, leaves)?;
         }
         Ok(())
-    }
-
-    /// Encode the row numbers of a group with the encoding that suits them best.
-    fn encode_row_numbers(&self, rows: &DistinctRows) -> Result<(Vec<CoderSpec>, Vec<u8>)> {
-        let registry = CoderRegistry::default();
-        let encode = |coders: Vec<CoderSpec>| {
-            let pipeline =
-                build_single_pipeline(DataType::U32, &coders, "<column group>", &registry)?;
-            match pipeline.encode(ColumnData::U32(rows.ids.clone()))? {
-                ColumnData::Bytes(bytes) => Ok((coders, bytes)),
-                _ => Err(HeliumError::Format("row numbers must become bytes".into())),
-            }
-        };
-        parallel::map(
-            group_encodings(rows.first.len()).into(),
-            self.threads,
-            encode,
-        )
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .min_by_key(|(_, bytes)| bytes.len())
-        .ok_or_else(|| HeliumError::Format("no encoding for row numbers".into()))
     }
 
     /// Close the current stripe and start a new one. All columns must have
@@ -1669,7 +1687,7 @@ impl<R: Read + Seek> HeliumReader<R> {
     }
 
     /// Bytes of the row numbers of column groups, which belong to no single column.
-    /// Zero if the file has no groups. See [`HeliumWriter::with_column_groups`].
+    /// Zero if the file has no groups. See [`Schema::with_column_groups`].
     pub fn group_bytes(&self) -> u64 {
         let groups = self.meta.stripes.iter().flat_map(|s| &s.groups);
         groups.map(|g| g.length).sum()

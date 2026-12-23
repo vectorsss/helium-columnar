@@ -47,8 +47,8 @@ pub fn run(
     Ok(())
 }
 
-/// Choose the encodings for `input` by measuring them on its first `sample_rows`
-/// rows (0 = all rows).
+/// Choose the encodings and the column groups for `input` by measuring them on its first
+/// `sample_rows` rows (0 = all rows).
 pub fn optimize(
     input: &Path,
     fmt: Format,
