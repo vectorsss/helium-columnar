@@ -39,13 +39,17 @@
 //!   document in memory.  This fallback is documented in the function's doc
 //!   comment.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use helium::optimizer::reshape_to_schema_type;
 use helium::schema::asn1::{BerDecoder, BerReader};
-use helium::{ColumnData, DataType, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16};
+use helium::{
+    ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16,
+};
+
+use super::stats::fmt_logical_type;
 
 /// A loaded dataset: column name, logical type, and data.
 pub type LoadedData = Vec<(String, LogicalType, LogicalColumn)>;
@@ -152,12 +156,8 @@ pub fn infer_schema_for_fmt(
             helium::schema::avsc_to_schema(&content)
                 .with_context(|| format!("parsing Avro schema '{}'", path.display()))
         }
-        Format::Avro => {
-            // Read just the schema from the Avro OCF file (discards the data).
-            let (schema, _) = helium::schema::read_avro_data(path)
-                .with_context(|| format!("reading Avro schema from '{}'", path.display()))?;
-            Ok(schema)
-        }
+        Format::Avro => helium::schema::read_avro_schema(path)
+            .with_context(|| format!("reading Avro schema from '{}'", path.display())),
         Format::Ber => Ok(opts.ber()?.schema().clone()),
     }
 }
@@ -269,14 +269,160 @@ pub fn load_data_chunked(
     chunk_rows: usize,
     opts: &LoadOptions<'_>,
     on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
+    let mut convert = |chunk: RawChunk| {
+        let columns = schema.columns.iter().zip(chunk.columns);
+        let columns = columns.map(|(spec, values)| {
+            let lt = &spec.logical_type;
+            let column = values.into_column(lt).map_err(|(values, e)| {
+                match values.misfit(lt, chunk.first_row) {
+                    Some(misfit) => anyhow!(
+                        "column '{}' does not fit its type {}: {misfit}",
+                        spec.name,
+                        fmt_logical_type(lt),
+                    ),
+                    None => e.context(format!("converting column '{}'", spec.name)),
+                }
+            })?;
+            Ok((spec.name.clone(), lt.clone(), column))
+        });
+        on_chunk(columns.collect::<anyhow::Result<_>>()?)
+    };
     match fmt {
-        Format::Csv => load_csv_data_chunked(input, schema, chunk_rows, opts.delimiter, on_chunk),
-        Format::Parquet => load_parquet_data_chunked(input, schema, chunk_rows, on_chunk),
-        Format::Json => load_json_data_chunked(input, schema, chunk_rows, on_chunk),
-        Format::Avro => load_avro_data_chunked(input, schema, chunk_rows, on_chunk),
-        Format::Ber => load_ber_data_chunked(input, schema, chunk_rows, opts.ber()?, on_chunk),
-        Format::AvroSchema => anyhow::bail!(
+        Format::Ber => load_ber_data_chunked(input, schema, chunk_rows, opts.ber()?, on_chunk)
+            .map(|()| Vec::new()),
+        _ => read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert),
+    }
+}
+
+/// Rows of an input before they get the types of a schema.
+pub struct RawChunk {
+    /// How many rows are before these.
+    pub first_row: usize,
+    /// The columns of the schema, in its order.
+    pub columns: Vec<Values>,
+}
+
+/// The values of a column as the input has them.
+pub enum Values {
+    Text(Vec<String>),
+    Json(Vec<serde_json::Value>),
+    Typed(LogicalType, LogicalColumn),
+    /// The input does not have the column. It has this many rows.
+    Missing(usize),
+}
+
+impl Values {
+    /// The values as type `lt`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a value does not fit. Values are not changed to make them fit: `007` is
+    /// not an integer, for example.
+    pub fn read(&self, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
+        match self {
+            Self::Text(values) => strings_to_logical_column(values, lt, CSV_NULLS),
+            Self::Json(values) => json_values_to_logical_column(values, lt),
+            Self::Typed(from, column) => convert_column(column.clone(), from, lt),
+            Self::Missing(rows) => missing_column(*rows, lt),
+        }
+    }
+
+    /// Like [`Values::read`], but without a copy if the type is the same.
+    fn into_column(self, lt: &LogicalType) -> Result<LogicalColumn, (Self, anyhow::Error)> {
+        match self {
+            Self::Typed(from, column) if same_values(&from, lt) => {
+                reshape_to_schema_type(column, lt)
+                    .map_err(|e| (Self::Missing(0), anyhow::Error::from(e)))
+            }
+            values => values.read(lt).map_err(|e| (values, e)),
+        }
+    }
+
+    fn rows(&self) -> usize {
+        match self {
+            Self::Text(values) => values.len(),
+            Self::Json(values) => values.len(),
+            Self::Typed(_, column) => column.row_count(),
+            Self::Missing(rows) => *rows,
+        }
+    }
+
+    fn slice(&self, start: usize, rows: usize) -> Option<Self> {
+        let range = start..start + rows;
+        Some(match self {
+            Self::Text(values) => Self::Text(values.get(range)?.to_vec()),
+            Self::Json(values) => Self::Json(values.get(range)?.to_vec()),
+            Self::Typed(lt, column) => Self::Typed(lt.clone(), column.slice(start, rows).ok()?),
+            Self::Missing(_) => Self::Missing(rows),
+        })
+    }
+
+    /// Why the values do not fit type `lt`, if one row is the reason. `first_row` is the
+    /// number of rows before these.
+    pub fn misfit(&self, lt: &LogicalType, first_row: usize) -> Option<String> {
+        if let Self::Missing(_) = self {
+            return Some("the input does not have it".into());
+        }
+        let (mut start, mut rows) = (0, self.rows());
+        while rows > 1 {
+            let half = rows / 2;
+            if self.slice(start, half)?.read(lt).is_ok() {
+                start += half;
+                rows -= half;
+            } else {
+                rows = half;
+            }
+        }
+        let value = self.slice(start, rows)?;
+        if rows == 0 || value.read(lt).is_ok() {
+            return None;
+        }
+        let text = match value {
+            Self::Text(values) => values.first().map(|v| format!("{v:?}")),
+            Self::Json(values) => values.first().map(ToString::to_string),
+            Self::Typed(_, LogicalColumn::Nullable { present, .. }) if present == [false] => {
+                Some("null".into())
+            }
+            Self::Typed(_, LogicalColumn::Nullable { value, .. }) => as_text(&value),
+            Self::Typed(_, column) => as_text(&column),
+            Self::Missing(_) => None,
+        };
+        let mut text = text.unwrap_or("another type".into());
+        if let Some((end, _)) = text.char_indices().nth(60) {
+            text.truncate(end);
+            text.push('…');
+        }
+        Some(format!("row {} has {text}", first_row + start + 1))
+    }
+}
+
+/// The only value of a column, for a message.
+fn as_text(column: &LogicalColumn) -> Option<String> {
+    let text = numbers_or_text(column)?.pop()?;
+    Some(match column {
+        LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
+        _ => text,
+    })
+}
+
+/// Read `chunk_rows` rows at a time. Returns the columns and fields of the input that
+/// `schema` does not have, which are left out.
+pub fn read_chunks(
+    input: &Path,
+    fmt: Format,
+    schema: &Schema,
+    chunk_rows: usize,
+    opts: &LoadOptions<'_>,
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
+    match fmt {
+        Format::Csv => read_csv_chunks(input, schema, chunk_rows, opts.delimiter, on_chunk),
+        Format::Parquet => read_parquet_chunks(input, schema, chunk_rows, on_chunk),
+        Format::Json => read_json_chunks(input, schema, chunk_rows, on_chunk),
+        Format::Avro => read_avro_chunks(input, schema, chunk_rows, on_chunk),
+        Format::Ber => bail!("the types of BER records come from their ASN.1 modules"),
+        Format::AvroSchema => bail!(
             "Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input"
         ),
     }
@@ -286,13 +432,13 @@ pub fn load_data_chunked(
 // CSV chunked loader
 // ---------------------------------------------------------------------------
 
-fn load_csv_data_chunked(
+fn read_csv_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
     delimiter: u8,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
@@ -307,40 +453,52 @@ fn load_csv_data_chunked(
         .map(|(i, h)| (h.as_str(), i))
         .collect();
 
-    let n = schema.columns.len();
     // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
     // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
     let cap = chunk_rows.min(4096);
-    let mut raw: Vec<Vec<String>> = vec![Vec::with_capacity(cap); n];
-    let mut count = 0usize;
-    let mut any_chunk_emitted = false;
+    let places: Vec<Option<usize>> = schema
+        .columns
+        .iter()
+        .map(|spec| hdr_map.get(spec.name.as_str()).copied())
+        .collect();
+    let empty = || vec![Vec::with_capacity(cap); places.len()];
+    let mut raw: Vec<Vec<String>> = empty();
+    let mut rows = 0;
+    let mut first_row = 0;
+    let mut emit = |raw: Vec<Vec<String>>, first_row, rows| {
+        let columns = places.iter().zip(raw).map(|(place, values)| match place {
+            Some(_) => Values::Text(values),
+            None => Values::Missing(rows),
+        });
+        on_chunk(RawChunk {
+            first_row,
+            columns: columns.collect(),
+        })
+    };
 
     for (row_idx, result) in rdr.records().enumerate() {
         let record = result.with_context(|| format!("reading CSV row {}", row_idx + 1))?;
-        for (ci, spec) in schema.columns.iter().enumerate() {
-            let csv_idx = hdr_map.get(spec.name.as_str()).copied();
-            let val = csv_idx
-                .and_then(|i| record.get(i))
-                .unwrap_or("")
-                .to_string();
-            raw[ci].push(val);
+        for (values, place) in raw.iter_mut().zip(&places) {
+            if let Some(i) = *place {
+                values.push(record.get(i).unwrap_or("").to_owned());
+            }
         }
-        count += 1;
-        if count == chunk_rows {
-            let chunk = build_chunk_from_strings(schema, std::mem::take(&mut raw))?;
-            on_chunk(chunk)?;
-            raw = vec![Vec::with_capacity(cap); n];
-            count = 0;
-            any_chunk_emitted = true;
+        rows += 1;
+        if rows == chunk_rows {
+            emit(std::mem::replace(&mut raw, empty()), first_row, rows)?;
+            first_row += rows;
+            rows = 0;
         }
     }
     // Flush the final partial chunk (or, for zero-row files, emit one empty
     // chunk so that load_data_for_fmt always receives at least one LoadedData).
-    if count > 0 || !any_chunk_emitted {
-        let chunk = build_chunk_from_strings(schema, raw)?;
-        on_chunk(chunk)?;
+    if rows > 0 || first_row == 0 {
+        emit(raw, first_row, rows)?;
     }
-    Ok(())
+    let left_out = headers
+        .into_iter()
+        .filter(|name| schema.column(name).is_none());
+    Ok(left_out.collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -348,12 +506,12 @@ fn load_csv_data_chunked(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "schema-parquet")]
-fn load_parquet_data_chunked(
+fn read_parquet_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     let mut reader = helium::schema::parquet::ParquetReader::open(path)
         .with_context(|| format!("opening Parquet file '{}'", path.display()))?;
     // `None` for columns that the file does not have.
@@ -364,26 +522,66 @@ fn load_parquet_data_chunked(
         types.push(index.map(|i| reader.schema().columns[i].logical_type.clone()));
         selected.extend(index);
     }
+    let left_out = fields_left_out(reader.schema(), schema);
     reader.select(selected)?;
+    let mut first_row = 0;
     while let Some(chunk) = reader.next_chunk(chunk_rows)? {
         let mut columns = chunk.columns.into_iter();
-        let mut data = Vec::with_capacity(schema.columns.len());
-        for (spec, from) in schema.columns.iter().zip(&types) {
-            let to = &spec.logical_type;
-            let column = match from.as_ref().and_then(|from| Some((from, columns.next()?))) {
-                Some((from, column)) => convert_column(column, from, to),
-                None => missing_column(chunk.rows, to),
+        let columns = types.iter().map(|from| {
+            let column = from.as_ref().and_then(|_| columns.next());
+            match from.clone().zip(column) {
+                Some((from, column)) => Values::Typed(from, column),
+                None => Values::Missing(chunk.rows),
             }
-            .with_context(|| format!("converting column '{}'", spec.name))?;
-            data.push((spec.name.clone(), to.clone(), column));
-        }
-        on_chunk(data)?;
+        });
+        on_chunk(RawChunk {
+            first_row,
+            columns: columns.collect(),
+        })?;
+        first_row += chunk.rows;
     }
-    Ok(())
+    Ok(left_out)
+}
+
+/// The columns and fields of `from` that `to` does not have.
+fn fields_left_out(from: &Schema, to: &Schema) -> Vec<String> {
+    fn compare(from: &LogicalType, to: &LogicalType, path: &str, left_out: &mut Vec<String>) {
+        use LogicalType as T;
+        match (from, to) {
+            (T::Nullable { inner }, to) => compare(inner, to, path, left_out),
+            (from, T::Nullable { inner }) => compare(from, inner, path, left_out),
+            (T::List { inner: from }, T::List { inner: to })
+            | (T::Map { value: from, .. }, T::Map { value: to, .. }) => {
+                compare(from, to, path, left_out);
+            }
+            (T::Struct { fields: from }, T::Struct { fields: to }) => {
+                for field in from {
+                    let path = format!("{path}.{}", field.name);
+                    match to.iter().find(|f| f.name == field.name) {
+                        Some(f) => compare(&field.logical_type, &f.logical_type, &path, left_out),
+                        None => left_out.push(path),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut left_out = Vec::new();
+    for column in &from.columns {
+        match to.column(&column.name) {
+            Some(to) => compare(
+                &column.logical_type,
+                &to.logical_type,
+                &column.name,
+                &mut left_out,
+            ),
+            None => left_out.push(column.name.clone()),
+        }
+    }
+    left_out
 }
 
 /// A column that the input does not have, as nulls.
-#[cfg(feature = "schema-parquet")]
 fn missing_column(rows: usize, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
     let LogicalType::Nullable { inner } = lt else {
         bail!("the input does not have this column, and its type does not allow nulls");
@@ -396,13 +594,15 @@ fn missing_column(rows: usize, lt: &LogicalType) -> anyhow::Result<LogicalColumn
 
 /// Change a column of type `from` to type `to`, for a schema other than the
 /// one inferred from the file. Values that do not fit are an error.
-#[cfg(feature = "schema-parquet")]
 fn convert_column(
     column: LogicalColumn,
     from: &LogicalType,
     to: &LogicalType,
 ) -> anyhow::Result<LogicalColumn> {
     use LogicalType as T;
+    if same_values(from, to) {
+        return Ok(reshape_to_schema_type(column, to)?);
+    }
     Ok(match (column, from, to) {
         (column, T::Primitive { data_type: a }, T::Primitive { data_type: b }) if a == b => column,
         (column, T::Bool, T::Bool)
@@ -555,8 +755,31 @@ fn convert_column(
     })
 }
 
+/// Whether `to` is `from`, or stores the same values with dictionaries.
+fn same_values(from: &LogicalType, to: &LogicalType) -> bool {
+    use LogicalType as T;
+    match (from, to) {
+        (T::Utf8 | T::Primitive { .. }, T::Dictionary { inner }) => from == inner.as_ref(),
+        (T::Nullable { inner: from }, T::Nullable { inner: to })
+        | (T::List { inner: from }, T::List { inner: to }) => same_values(from, to),
+        (T::Map { key, value }, T::Map { key: k, value: v }) => key == k && same_values(value, v),
+        (T::Struct { fields: from }, T::Struct { fields: to }) => {
+            let same = |(from, to): (&FieldSpec, &FieldSpec)| {
+                from.name == to.name && same_values(&from.logical_type, &to.logical_type)
+            };
+            from.len() == to.len() && from.iter().zip(to).all(same)
+        }
+        (T::Union { variants: from }, T::Union { variants: to }) => {
+            let same = |((a, from), (b, to)): (&(String, T), &(String, T))| {
+                a == b && same_values(from, to)
+            };
+            from.len() == to.len() && from.iter().zip(to).all(same)
+        }
+        _ => from == to,
+    }
+}
+
 /// The values as text that [`strings_to_logical_column`] can read.
-#[cfg(feature = "schema-parquet")]
 fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
     fn text<T: ToString>(values: &[T]) -> Option<Vec<String>> {
         Some(values.iter().map(T::to_string).collect())
@@ -576,7 +799,7 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
             ColumnData::F64(v) => text(v),
             ColumnData::Bytes(_) => None,
         },
-        LogicalColumn::Bool(v) => Some(v.iter().map(|&b| u8::from(b).to_string()).collect()),
+        LogicalColumn::Bool(v) => text(v),
         LogicalColumn::Utf8(v) => Some(v.clone()),
         LogicalColumn::Binary(v) => v
             .iter()
@@ -597,12 +820,12 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<Vec<String>> {
 // exists solely to keep the module compilable in hypothetical partial-feature
 // builds.)
 #[cfg(not(feature = "schema-parquet"))]
-fn load_parquet_data_chunked(
+fn read_parquet_chunks(
     path: &Path,
     _schema: &Schema,
     _chunk_rows: usize,
-    _on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    _on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     anyhow::bail!(
         "Parquet loading requires the 'schema-parquet' feature (file: '{}')",
         path.display()
@@ -613,12 +836,12 @@ fn load_parquet_data_chunked(
 // NDJSON chunked loader
 // ---------------------------------------------------------------------------
 
-fn load_json_data_chunked(
+fn read_json_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     use std::io::{BufRead, BufReader};
 
     let file = std::fs::File::open(path)
@@ -644,18 +867,48 @@ fn load_json_data_chunked(
         line.trim().starts_with('[')
     };
 
+    let mut left_out = BTreeSet::new();
+    let mut first_row = 0;
+    let mut emit = |records: &[serde_json::Map<String, serde_json::Value>]| {
+        // How many fields of every record the schema has.
+        let mut known = vec![0; records.len()];
+        let mut columns = Vec::with_capacity(schema.columns.len());
+        for spec in &schema.columns {
+            let values = records.iter().zip(&mut known).map(|(record, known)| {
+                let value = record.get(&spec.name)?;
+                *known += 1;
+                json_fields_left_out(value, &spec.logical_type, &spec.name, &mut left_out);
+                Some(value.clone())
+            });
+            columns.push(Values::Json(
+                values.map(Option::unwrap_or_default).collect(),
+            ));
+        }
+        for (record, known) in records.iter().zip(known) {
+            if known < record.len() {
+                let names = record.keys().filter(|name| schema.column(name).is_none());
+                left_out.extend(names.cloned());
+            }
+        }
+        let chunk = RawChunk { first_row, columns };
+        first_row += records.len();
+        on_chunk(chunk)
+    };
+
     if content_peek {
         // JSON-array fallback: the whole document must be parsed before any
-        // record is available (no SAX parser is used).  Read everything into
-        // memory, build one in-memory LoadedData, then slice into chunks via
-        // `slice_and_callback`.
+        // record is available (no SAX parser is used).
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("reading JSON file '{}'", path.display()))?;
         let records = parse_json_records(&content)
             .with_context(|| format!("loading JSON array from '{}'", path.display()))?;
-        let n = schema.columns.len();
-        let data = build_chunk_from_json_records(schema, &records, n)?;
-        return slice_and_callback(data, chunk_rows, on_chunk);
+        if records.is_empty() {
+            emit(&[])?;
+        }
+        for records in records.chunks(chunk_rows.max(1)) {
+            emit(records)?;
+        }
+        return Ok(left_out.into_iter().collect());
     }
 
     // NDJSON: line-at-a-time streaming.
@@ -663,7 +916,6 @@ fn load_json_data_chunked(
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
     let reader = BufReader::new(file2);
 
-    let n = schema.columns.len();
     // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
     // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
     let cap = chunk_rows.min(4096);
@@ -685,19 +937,59 @@ fn load_json_data_chunked(
             _ => anyhow::bail!("NDJSON line {} is not an object", line_idx + 1),
         }
         if chunk_records.len() == chunk_rows {
-            let chunk = build_chunk_from_json_records(schema, &chunk_records, n)?;
-            on_chunk(chunk)?;
-            chunk_records = Vec::with_capacity(cap);
+            emit(&chunk_records)?;
+            chunk_records.clear();
             any_chunk_emitted = true;
         }
     }
     // Flush the final partial chunk (or, for zero-row files, emit one empty
     // chunk so that load_data_for_fmt always receives at least one LoadedData).
     if !chunk_records.is_empty() || !any_chunk_emitted {
-        let chunk = build_chunk_from_json_records(schema, &chunk_records, n)?;
-        on_chunk(chunk)?;
+        emit(&chunk_records)?;
     }
-    Ok(())
+    Ok(left_out.into_iter().collect())
+}
+
+/// Add the fields of `value` that type `lt` does not have to `left_out`.
+fn json_fields_left_out(
+    value: &serde_json::Value,
+    lt: &LogicalType,
+    path: &str,
+    left_out: &mut BTreeSet<String>,
+) {
+    use serde_json::Value;
+    match (value, lt) {
+        (_, LogicalType::Nullable { inner }) => json_fields_left_out(value, inner, path, left_out),
+        (Value::Array(items), LogicalType::List { inner }) => {
+            for item in items {
+                json_fields_left_out(item, inner, path, left_out);
+            }
+        }
+        (Value::Object(object), LogicalType::Map { value: lt, .. }) => {
+            for item in object.values() {
+                json_fields_left_out(item, lt, path, left_out);
+            }
+        }
+        (Value::Object(object), LogicalType::Struct { fields }) => {
+            for (name, value) in object {
+                let path = format!("{path}.{name}");
+                match fields.iter().find(|f| f.name == *name) {
+                    Some(field) => {
+                        json_fields_left_out(value, &field.logical_type, &path, left_out);
+                    }
+                    None => {
+                        left_out.insert(path);
+                    }
+                }
+            }
+        }
+        (Value::Object(_) | Value::Array(_), LogicalType::Union { variants }) => {
+            if let Ok(variant) = pick_union_variant(value, variants) {
+                json_fields_left_out(value, &variants[variant].1, path, left_out);
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -705,12 +997,12 @@ fn load_json_data_chunked(
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "schema-avro")]
-fn load_avro_data_chunked(
+fn read_avro_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     // Clamp chunk_rows to avoid capacity overflow in read_avro_data_chunked
     // when called with usize::MAX (the "load everything" sentinel).
     // A value of 0 means "no chunking" — read_avro_data_chunked treats 0 as
@@ -720,22 +1012,36 @@ fn load_avro_data_chunked(
     } else {
         chunk_rows
     };
+    let from = helium::schema::read_avro_schema(path)?;
+    let mut first_row = 0;
+    // The error of `on_chunk`, which is not one of the library.
+    let mut failed = None;
     // read_avro_data_chunked streams records one-at-a-time internally;
     // peak memory is bounded by chunk_rows × column_count.
-    helium::schema::read_avro_data_chunked(path, effective_chunk, |columns| {
-        let mut data: LoadedData = Vec::with_capacity(schema.columns.len());
-        for spec in &schema.columns {
-            let lc = columns.get(&spec.name).cloned().ok_or_else(|| {
-                helium::HeliumError::Format(format!("Avro chunk missing column '{}'", spec.name))
-            })?;
-            // An optimized schema may store the column as a dictionary.
-            let lc = reshape_to_schema_type(lc, &spec.logical_type)?;
-            data.push((spec.name.clone(), spec.logical_type.clone(), lc));
-        }
-        on_chunk(data).map_err(|e| helium::HeliumError::Format(format!("on_chunk error: {e:#}")))
-    })
-    .map(|_schema| ())
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    let result = helium::schema::read_avro_data_chunked(path, effective_chunk, |mut columns| {
+        let rows = columns.values().next().map_or(0, LogicalColumn::row_count);
+        let values = schema.columns.iter().map(|spec| {
+            let from = from.column(&spec.name);
+            match from.zip(columns.remove(&spec.name)) {
+                Some((from, column)) => Values::Typed(from.logical_type.clone(), column),
+                None => Values::Missing(rows),
+            }
+        });
+        let chunk = RawChunk {
+            first_row,
+            columns: values.collect(),
+        };
+        first_row += rows;
+        on_chunk(chunk).map_err(|e| {
+            failed = Some(e);
+            helium::HeliumError::Format("stopped".into())
+        })
+    });
+    match failed {
+        Some(e) => return Err(e),
+        None => result?,
+    };
+    Ok(fields_left_out(&from, schema))
 }
 
 // When the avro feature is not enabled, Avro loading is unsupported.
@@ -743,12 +1049,12 @@ fn load_avro_data_chunked(
 // exists solely to keep the module compilable in hypothetical partial-feature
 // builds.)
 #[cfg(not(feature = "schema-avro"))]
-fn load_avro_data_chunked(
+fn read_avro_chunks(
     path: &Path,
     _schema: &Schema,
     _chunk_rows: usize,
-    _on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    _on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     anyhow::bail!(
         "Avro loading requires the 'schema-avro' feature (file: '{}')",
         path.display()
@@ -803,86 +1109,6 @@ pub fn print_ber_warnings<R: std::io::Read>(reader: &BerReader<'_, R>) {
 }
 
 // ---------------------------------------------------------------------------
-// Shared chunk-building helpers
-// ---------------------------------------------------------------------------
-
-/// Convert a column-major `Vec<Vec<String>>` into a [`LoadedData`] chunk.
-///
-/// `raw[ci]` must hold exactly the string values for column `ci` in this chunk.
-fn build_chunk_from_strings(schema: &Schema, raw: Vec<Vec<String>>) -> anyhow::Result<LoadedData> {
-    let mut result = Vec::with_capacity(schema.columns.len());
-    for (ci, spec) in schema.columns.iter().enumerate() {
-        let strings = &raw[ci];
-        let lc = strings_to_logical_column(strings, &spec.logical_type, CSV_NULLS)
-            .with_context(|| format!("converting column '{}'", spec.name))?;
-        result.push((spec.name.clone(), spec.logical_type.clone(), lc));
-    }
-    Ok(result)
-}
-
-/// Convert a slice of NDJSON record objects into a [`LoadedData`] chunk.
-fn build_chunk_from_json_records(
-    schema: &Schema,
-    records: &[serde_json::Map<String, serde_json::Value>],
-    _n: usize,
-) -> anyhow::Result<LoadedData> {
-    let mut result = Vec::with_capacity(schema.columns.len());
-    for spec in &schema.columns {
-        let column_values: Vec<serde_json::Value> = records
-            .iter()
-            .map(|rec| {
-                rec.get(&spec.name)
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null)
-            })
-            .collect();
-        let lc = json_values_to_logical_column(&column_values, &spec.logical_type)
-            .with_context(|| format!("converting column '{}'", spec.name))?;
-        result.push((spec.name.clone(), spec.logical_type.clone(), lc));
-    }
-    Ok(result)
-}
-
-/// Fallback: slice an in-memory [`LoadedData`] into chunks and invoke the callback.
-fn slice_and_callback(
-    data: LoadedData,
-    chunk_rows: usize,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let total = data.first().map(|(_, _, lc)| lc.row_count()).unwrap_or(0);
-    if total == 0 {
-        // Emit one empty chunk so the caller knows the schema exists.
-        on_chunk(
-            data.iter()
-                .map(|(n, lt, lc)| {
-                    let empty = lc
-                        .slice(0, 0)
-                        .map_err(|e| anyhow::anyhow!("slice(0,0) failed: {e}"))?;
-                    Ok((n.clone(), lt.clone(), empty))
-                })
-                .collect::<anyhow::Result<_>>()?,
-        )?;
-        return Ok(());
-    }
-    let mut offset = 0usize;
-    while offset < total {
-        let chunk_len = chunk_rows.min(total - offset);
-        let chunk: LoadedData = data
-            .iter()
-            .map(|(name, lt, lc)| {
-                let slice = lc
-                    .slice(offset, chunk_len)
-                    .map_err(|e| anyhow::anyhow!("slicing column '{name}': {e}"))?;
-                Ok((name.clone(), lt.clone(), slice))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        on_chunk(chunk)?;
-        offset += chunk_len;
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // CSV data loader helpers
 // ---------------------------------------------------------------------------
 
@@ -910,11 +1136,10 @@ pub fn json_values_to_logical_column(
                         "row {i}: null value where Primitive({data_type:?}) is required; \
                          wrap the column in Nullable to allow nulls"
                     ),
-                    serde_json::Value::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
                     serde_json::Value::Number(n) => Ok(n.to_string()),
                     serde_json::Value::String(s) => Ok(s.clone()),
                     other => bail!(
-                        "row {i}: expected a primitive JSON value (number/bool/string), \
+                        "row {i}: expected a primitive JSON value (number/string), \
                          got {}",
                         other
                     ),
@@ -1096,19 +1321,18 @@ pub fn json_values_to_logical_column(
         // Struct
         // ----------------------------------------------------------------
         LogicalType::Struct { fields } => {
+            if let Some(row) = values.iter().position(|v| !v.is_object()) {
+                bail!(
+                    "row {row}: expected a JSON object for Struct, got {}",
+                    values[row]
+                );
+            }
             // For each field, collect one Value per row.
             let mut field_columns: Vec<(String, LogicalColumn)> = Vec::with_capacity(fields.len());
             for fspec in fields {
                 let field_vals: Vec<serde_json::Value> = values
                     .iter()
-                    .map(|v| match v {
-                        serde_json::Value::Object(obj) => obj
-                            .get(&fspec.name)
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null),
-                        serde_json::Value::Null => serde_json::Value::Null,
-                        _ => serde_json::Value::Null,
-                    })
+                    .map(|v| v.get(&fspec.name).cloned().unwrap_or_default())
                     .collect();
                 let fc = json_values_to_logical_column(&field_vals, &fspec.logical_type)
                     .with_context(|| format!("inside Struct field '{}'", fspec.name))?;
@@ -1203,6 +1427,25 @@ fn pick_union_variant(
     v: &serde_json::Value,
     variants: &[(String, LogicalType)],
 ) -> anyhow::Result<usize> {
+    // The optimizer can promote a variant to Dictionary.
+    let plain = |lt: &'_ LogicalType| match lt {
+        LogicalType::Dictionary { inner } => inner.as_ref().clone(),
+        lt => lt.clone(),
+    };
+    // Integers and fractions have variants of their own.
+    if let serde_json::Value::Number(n) = v {
+        let integer = n.is_i64() || n.is_u64();
+        let exact = variants.iter().position(|(_, lt)| match plain(lt) {
+            LogicalType::Primitive { data_type } => {
+                let float = matches!(data_type, DataType::F16 | DataType::F32 | DataType::F64);
+                float != integer
+            }
+            _ => false,
+        });
+        if let Some(variant) = exact {
+            return Ok(variant);
+        }
+    }
     let shape_ok = |lt: &LogicalType, val: &serde_json::Value| -> bool {
         matches!(
             (val, lt),
@@ -1227,7 +1470,7 @@ fn pick_union_variant(
     };
     variants
         .iter()
-        .position(|(_, lt)| shape_ok(lt, v))
+        .position(|(_, lt)| shape_ok(&plain(lt), v))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "no Union variant matches JSON shape '{}'",
@@ -1259,7 +1502,7 @@ fn json_values_to_strings(values: &[serde_json::Value]) -> Vec<String> {
 fn json_value_to_string(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => s.clone(),
         // Nested objects / arrays → serialise as JSON string.
@@ -1519,17 +1762,45 @@ fn split_nullable(values: &[String], nulls: &[&str]) -> (Vec<bool>, Vec<String>)
     (present, non_null)
 }
 
-/// Parse a slice of string values into a [`ColumnData`] of the requested type.
+/// Whether an integer is written the way that numbers are printed, without leading
+/// zeros or a plus sign.
+fn is_canonical(integer: &str) -> bool {
+    integer == "0" || !integer.trim_start_matches('-').starts_with(['0', '+'])
+}
+
+/// Whether a float is the number that `text` says. Text with fewer digits than the type
+/// has is, such as `0.1`; integers must be exact. `printed` gives the digits of types
+/// with fewer than an `f64`.
+fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        // Below 2^63, where the cast does not saturate.
+        let same = |n: i64| value.abs() < i64::MAX as f64 && value as i64 == n;
+        return is_canonical(text) && text.parse().is_ok_and(same);
+    }
+    let Some(printed) = printed else {
+        return true;
+    };
+    let exact = text.parse::<f64>();
+    exact == Ok(value) || value.is_nan() || printed().parse() == exact
+}
+
+/// Parse a slice of string values into a [`ColumnData`] of the requested type. Values
+/// that the type would change are an error.
 fn parse_primitive_vec(values: &[String], dt: DataType) -> anyhow::Result<ColumnData> {
     macro_rules! parse {
-        ($rust_ty:ty, $ctor:ident) => {{
+        ($rust_ty:ty, $ctor:ident, $exact:expr) => {{
             let v: Vec<$rust_ty> = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    s.parse::<$rust_ty>().with_context(|| {
+                    let value = s.parse::<$rust_ty>().with_context(|| {
                         format!("row {i}: cannot parse {:?} as {}", s, stringify!($rust_ty))
-                    })
+                    })?;
+                    if !$exact(s, value) {
+                        bail!("row {i}: {} would change {s:?}", stringify!($rust_ty));
+                    }
+                    Ok(value)
                 })
                 .collect::<anyhow::Result<_>>()?;
             Ok(ColumnData::$ctor(v))
@@ -1537,17 +1808,25 @@ fn parse_primitive_vec(values: &[String], dt: DataType) -> anyhow::Result<Column
     }
 
     match dt {
-        DataType::I8 => parse!(i8, I8),
-        DataType::I16 => parse!(i16, I16),
-        DataType::I32 => parse!(i32, I32),
-        DataType::I64 => parse!(i64, I64),
-        DataType::U8 => parse!(u8, U8),
-        DataType::U16 => parse!(u16, U16),
-        DataType::U32 => parse!(u32, U32),
-        DataType::U64 => parse!(u64, U64),
-        DataType::F16 => parse!(f16, F16),
-        DataType::F32 => parse!(f32, F32),
-        DataType::F64 => parse!(f64, F64),
+        DataType::I8 => parse!(i8, I8, |s: &str, _| is_canonical(s)),
+        DataType::I16 => parse!(i16, I16, |s: &str, _| is_canonical(s)),
+        DataType::I32 => parse!(i32, I32, |s: &str, _| is_canonical(s)),
+        DataType::I64 => parse!(i64, I64, |s: &str, _| is_canonical(s)),
+        DataType::U8 => parse!(u8, U8, |s: &str, _| is_canonical(s)),
+        DataType::U16 => parse!(u16, U16, |s: &str, _| is_canonical(s)),
+        DataType::U32 => parse!(u32, U32, |s: &str, _| is_canonical(s)),
+        DataType::U64 => parse!(u64, U64, |s: &str, _| is_canonical(s)),
+        DataType::F16 => {
+            parse!(f16, F16, |s: &str, v: f16| {
+                is_exact(s, v.into(), Some(&|| v.to_string()))
+            })
+        }
+        DataType::F32 => {
+            parse!(f32, F32, |s: &str, v: f32| {
+                is_exact(s, v.into(), Some(&|| v.to_string()))
+            })
+        }
+        DataType::F64 => parse!(f64, F64, |s: &str, v: f64| is_exact(s, v, None)),
         DataType::Bytes => bail!("DataType::Bytes is an internal type and cannot be loaded"),
     }
 }

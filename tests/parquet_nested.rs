@@ -366,8 +366,15 @@ fn another_schema_changes_the_types() {
     let u8 = LogicalType::Primitive {
         data_type: DataType::U8,
     };
-    assert!(!import(vec![("n", u8)]).status.success());
-    assert!(!import(vec![("new", I64)]).status.success());
+    assert_ok(import(vec![("n", u8.clone()), ("new", I64)]));
+    let got = read_he(&back);
+    assert_eq!(got["n"], some(vec![true, true], ints(vec![7, 300])));
+    assert_eq!(got["new"], some(vec![false, false], ints(vec![])));
+    for wrong in [("n", u8), ("new", I64)] {
+        std::fs::write(&path, schema(vec![wrong]).to_json().unwrap()).unwrap();
+        let args = ["--schema", path.to_str().unwrap(), "--strict-schema"];
+        assert!(!convert(&parquet, &back, &args).status.success());
+    }
 }
 
 /// Nesting as older programs write it.

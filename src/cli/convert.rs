@@ -103,6 +103,9 @@ impl Fmt {
 pub struct ConvertOptions<'a> {
     pub input: &'a Path,
     pub schema_path: Option<&'a Path>,
+    /// Fail if the input does not fit the schema of `schema_path`, instead of changing
+    /// the types in it.
+    pub strict_schema: bool,
     /// Measure encodings on a sample instead of using the defaults (import only).
     pub optimize: bool,
     pub output: &'a Path,
@@ -152,6 +155,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
     let ConvertOptions {
         input,
         schema_path,
+        strict_schema,
         optimize,
         output,
         from_flag,
@@ -213,6 +217,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
                      (schema is embedded in the .he file)"
                 );
             }
+            if strict_schema {
+                eprintln!("warning: --strict-schema has no effect when exporting from .he");
+            }
             if optimize {
                 eprintln!("warning: --optimize has no effect when exporting from .he");
             }
@@ -243,6 +250,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     let ConvertOptions {
         input,
         schema_path,
+        strict_schema,
         optimize,
         output,
         catalog_dir,
@@ -302,52 +310,77 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     };
     schema.validate().context("--group")?;
 
-    write_output(output, |out| {
-        let mut writer = open_writer(out, &schema, catalog_dir, bloom)?;
-
-        let chunk_rows = stripe_rows.unwrap_or(0);
-        if chunk_rows == 0 {
-            // Single-stripe path (original behaviour): load all data then write.
-            let data =
-                super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
-                    .with_context(|| format!("loading data from '{}'", input.display()))?;
-            write_columns(&mut writer, data)?;
-        } else {
-            // Streaming path: read chunk_rows rows at a time, write each chunk as
-            // a separate stripe.  Peak memory is O(chunk_rows × column_count).
-            let mut first_chunk = true;
-            super::loader::load_data_chunked(
+    let import = |schema: &Schema| {
+        let mut left_out = Vec::new();
+        write_output(output, |out| {
+            let mut writer = open_writer(out, schema, catalog_dir, bloom)?;
+            left_out = import_rows(
+                &mut writer,
                 input,
                 loader_fmt,
-                &schema,
-                chunk_rows,
+                schema,
+                stripe_rows,
                 &load_opts,
-                &mut |chunk| {
-                    if !first_chunk {
-                        writer.finish_stripe().context("finishing stripe")?;
-                    }
-                    first_chunk = false;
-                    write_columns(&mut writer, chunk)
-                },
             )
-            .with_context(|| format!("streaming data from '{}'", input.display()))?;
-
-            // If no chunks were emitted (0-row input), write empty columns so the
-            // writer has data for every schema column.
-            if first_chunk {
-                let empty_data =
-                    super::loader::load_data_for_fmt(input, loader_fmt, Some(&schema), &load_opts)
-                        .with_context(|| {
-                            format!("loading empty data from '{}'", input.display())
-                        })?;
-                write_columns(&mut writer, empty_data)?;
+            .with_context(|| format!("loading data from '{}'", input.display()))?;
+            if strict_schema && !left_out.is_empty() {
+                bail!(
+                    "'{}' has columns that the schema does not have: {}",
+                    input.display(),
+                    left_out.join(", ")
+                );
             }
+            writer.finish().context("finalising .he file")?;
+            Ok(())
+        })?;
+        Ok(left_out)
+    };
+    // The types of BER records come from their ASN.1 modules, not from a sample.
+    let can_widen = schema_path.is_some() && !strict_schema && from_fmt != Fmt::Ber;
+    let widen = || super::widen::widen(input, loader_fmt, &load_opts, &schema);
+    let left_out = if can_widen && !Output::new(output).replaceable() {
+        // What is written to a pipe cannot be taken back.
+        import(&widen()?.unwrap_or(schema.clone()))?
+    } else {
+        match import(&schema) {
+            Err(e) if can_widen => match widen()? {
+                Some(wider) => import(&wider)?,
+                None => return Err(e),
+            },
+            result => result?,
         }
-        writer.finish().context("finalising .he file")?;
-        Ok(())
-    })?;
+    };
+    if !left_out.is_empty() {
+        eprintln!(
+            "warning: left out, because the schema does not have them: {}",
+            left_out.join(", ")
+        );
+    }
     print_written(output, None);
     Ok(())
+}
+
+/// Write all rows of `input`. Returns the columns that `schema` does not have.
+fn import_rows(
+    writer: &mut HeliumWriter<File>,
+    input: &Path,
+    fmt: super::loader::Format,
+    schema: &Schema,
+    stripe_rows: Option<usize>,
+    opts: &super::loader::LoadOptions<'_>,
+) -> anyhow::Result<Vec<String>> {
+    // One stripe of all rows by default. Otherwise, peak memory is
+    // O(chunk_rows × column_count).
+    let chunk_rows = stripe_rows.filter(|&n| n > 0).unwrap_or(usize::MAX);
+    let mut first_chunk = true;
+    let mut write = |chunk| {
+        if !first_chunk {
+            writer.finish_stripe().context("finishing stripe")?;
+        }
+        first_chunk = false;
+        write_columns(writer, chunk)
+    };
+    super::loader::load_data_chunked(input, fmt, schema, chunk_rows, opts, &mut write)
 }
 
 fn ber_decoder(opts: &ConvertOptions<'_>) -> anyhow::Result<BerDecoder> {
@@ -409,6 +442,11 @@ impl Output {
             target,
             temporary,
         }
+    }
+
+    /// Whether a failure leaves what was there before.
+    fn replaceable(&self) -> bool {
+        self.temporary.is_some()
     }
 
     /// Where to write.
@@ -570,5 +608,4 @@ fn load_schema_file(path: &Path) -> anyhow::Result<Schema> {
         std::fs::read(path).with_context(|| format!("reading schema file '{}'", path.display()))?;
     Schema::from_json(&bytes)
         .with_context(|| format!("parsing schema JSON from '{}'", path.display()))
-        .map_err(|e| anyhow::anyhow!("{e}"))
 }

@@ -39,6 +39,22 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   per variant, one of which is set in each row.
 - `helium infer-schema records.asn --import modules/` makes a schema from ASN.1 modules.
   Both are also in the library, as `helium::schema::asn1` (feature `schema-asn1`).
+- `helium convert --strict-schema` makes the schema of `--schema` a contract: values that
+  do not fit it, and columns that it does not have, are an error.
+- `read_avro_schema` reads only the header of an Avro file.
+
+### Changed
+- `helium convert --schema` no longer fails if a value does not fit the schema, such as a
+  null or text in a column that had only numbers in another file. The column gets a type
+  that all values fit, and a warning names it. Columns that the schema does not have are
+  left out as before, now with a warning.
+
+### Fixed
+- `helium convert --schema` changed values without a message: `007` became `7`, integers
+  beyond 2^53 were rounded in a column of floats, and `true` in JSON became `1`.
+- JSON fields with booleans and numbers became numbers, and large integers were rounded
+  if the field also had fractions. Both are now a `Union`. Fields with integers, fractions
+  and text, and integers beyond the range of `i64`, can be converted.
 
 ## [0.1.0] — 2026-12-22
 

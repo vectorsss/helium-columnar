@@ -21,11 +21,10 @@
 //!
 //! | Observed JSON value(s) | Inferred [`crate::LogicalType`] |
 //! |---|---|
-//! | Integer numbers only | `Primitive(I64)` |
+//! | Integer numbers only | `Primitive(I64)`; `Primitive(U64)` if one is too large |
 //! | Float numbers only | `Primitive(F64)` |
 //! | Boolean values only | `Bool` |
-//! | Integer + Boolean | `Primitive(I64)` (bool promotes to int) |
-//! | Integer + Float | `Primitive(F64)` (int promotes to float) |
+//! | Integer + Float | `Primitive(F64)` if it holds all the integers exactly, otherwise `Union` |
 //! | Strings only | `Utf8`; `Uuid` if all are UUIDs in lower case with hyphens |
 //! | Objects only | `Struct { fields }` (recursive) |
 //! | Arrays only | `List { inner }` (element type merged across all rows) |
@@ -60,6 +59,9 @@ use super::text::is_uuid;
 /// The value 16 limits recursion during type inference to avoid unbounded
 /// stack usage on pathologically nested input.
 const JSON_MAX_DEPTH: usize = 16;
+
+/// Integers up to here have an exact `f64`.
+const MAX_EXACT_F64: u64 = 1 << 53;
 
 /// Maximum number of distinct non-null variant types before a mixed-type
 /// field falls back from `Union` to `Utf8`.
@@ -198,6 +200,10 @@ fn for_each_json_record(
 struct FieldAcc {
     seen_bool: bool,
     seen_int: bool,
+    /// An integer that an `f64` may round.
+    seen_wide_int: bool,
+    /// An integer that is too large for an `i64`.
+    seen_u64: bool,
     seen_float: bool,
     seen_str: bool,
     /// A string that is not a UUID.
@@ -247,6 +253,15 @@ impl ObjAcc {
 }
 
 impl FieldAcc {
+    fn int_type(&self) -> LogicalType {
+        let data_type = if self.seen_u64 {
+            DataType::U64
+        } else {
+            DataType::I64
+        };
+        LogicalType::Primitive { data_type }
+    }
+
     fn observe(&mut self, v: &serde_json::Value, depth: usize) {
         match v {
             serde_json::Value::Null => self.seen_null = true,
@@ -254,6 +269,9 @@ impl FieldAcc {
             serde_json::Value::Number(n) => {
                 if n.is_i64() || n.is_u64() {
                     self.seen_int = true;
+                    let size = n.as_i64().map_or(u64::MAX, i64::unsigned_abs);
+                    self.seen_wide_int |= size > MAX_EXACT_F64;
+                    self.seen_u64 |= !n.is_i64();
                 } else {
                     self.seen_float = true;
                 }
@@ -319,39 +337,22 @@ impl FieldAcc {
                 }
             } else if self.seen_str && !self.seen_text {
                 LogicalType::Uuid
+            } else if self.seen_int {
+                self.int_type()
+            } else if self.seen_float {
+                LogicalType::Primitive {
+                    data_type: DataType::F64,
+                }
+            } else if self.seen_bool {
+                LogicalType::Bool
             } else {
-                single_scalar_type(
-                    self.seen_bool,
-                    self.seen_int,
-                    self.seen_float,
-                    self.seen_str,
-                )
+                LogicalType::Utf8
             }
         } else if total_kinds <= max_union_variants {
-            // 2–N compatible or union types.
-            // Try numeric promotions first.
-            let all_numeric = !self.seen_str && !has_obj && !has_arr;
-            if all_numeric {
-                // bool → int, int → float promotions.
-                if self.seen_float || (self.seen_bool && self.seen_int) {
-                    // bool+int+float, or just float, or bool+float: promote to F64.
-                    // If only bool+int (no float): promote to I64.
-                    if self.seen_float {
-                        LogicalType::Primitive {
-                            data_type: DataType::F64,
-                        }
-                    } else {
-                        // bool + int only
-                        LogicalType::Primitive {
-                            data_type: DataType::I64,
-                        }
-                    }
-                } else if self.seen_bool && !self.seen_int {
-                    LogicalType::Bool
-                } else {
-                    LogicalType::Primitive {
-                        data_type: DataType::I64,
-                    }
+            let numbers = self.seen_int && self.seen_float && total_kinds == 2;
+            if numbers && !self.seen_wide_int {
+                LogicalType::Primitive {
+                    data_type: DataType::F64,
                 }
             } else {
                 // Incompatible types → Union (variant count ≤ max).
@@ -369,29 +370,6 @@ impl FieldAcc {
         } else {
             leaf
         }
-    }
-}
-
-fn single_scalar_type(
-    seen_bool: bool,
-    seen_int: bool,
-    seen_float: bool,
-    seen_str: bool,
-) -> LogicalType {
-    if seen_str {
-        LogicalType::Utf8
-    } else if seen_float {
-        LogicalType::Primitive {
-            data_type: DataType::F64,
-        }
-    } else if seen_int {
-        LogicalType::Primitive {
-            data_type: DataType::I64,
-        }
-    } else if seen_bool {
-        LogicalType::Bool
-    } else {
-        LogicalType::Utf8
     }
 }
 
@@ -418,12 +396,7 @@ fn build_union(acc: &FieldAcc, max_union_variants: usize) -> LogicalType {
         variants.push(("bool".into(), LogicalType::Bool));
     }
     if acc.seen_int {
-        variants.push((
-            "int".into(),
-            LogicalType::Primitive {
-                data_type: DataType::I64,
-            },
-        ));
+        variants.push(("int".into(), acc.int_type()));
     }
     if acc.seen_float {
         variants.push((
