@@ -413,13 +413,89 @@ fn older_list_structures_are_lists() {
     }
 }
 
+/// Unions become structs with a nullable field per variant.
+#[test]
+fn unions_become_structs() {
+    let numbers = |values: LogicalType| LogicalType::Union {
+        variants: vec![("n".into(), I64), ("many".into(), values)],
+    };
+    let as_struct = |values| structure(vec![("n", nullable(I64)), ("many", nullable(values))]);
+    let variants = |tags, n: Vec<i64>, many| LogicalColumn::Union {
+        tags,
+        variants: vec![("n".into(), ints(n)), ("many".into(), many)],
+    };
+    let fields = |n, many| LogicalColumn::Struct {
+        fields: vec![("n".into(), n), ("many".into(), many)],
+    };
+    let lists = |offsets, values| LogicalColumn::List {
+        offsets,
+        values: Box::new(values),
+    };
+
+    // {n: 1}, null, {many: []}, {many: [{n: 2}, {many: [3, null]}]}
+    let inner = numbers(list(nullable(I64)));
+    let from = schema(vec![("u", nullable(numbers(list(inner))))]);
+    let to = schema(vec![(
+        "u",
+        nullable(as_struct(list(as_struct(list(nullable(I64)))))),
+    )]);
+    let last = || lists(vec![0, 2], some(vec![true, false], ints(vec![3])));
+    let present = vec![true, false, true, true];
+    let column = some(
+        present.clone(),
+        variants(
+            vec![0, 1, 1],
+            vec![1],
+            lists(vec![0, 0, 2], variants(vec![0, 1], vec![2], last())),
+        ),
+    );
+    let want = some(
+        present,
+        fields(
+            some(vec![true, false, false], ints(vec![1])),
+            some(
+                vec![false, true, true],
+                lists(
+                    vec![0, 0, 2],
+                    fields(
+                        some(vec![true, false], ints(vec![2])),
+                        some(vec![false, true], last()),
+                    ),
+                ),
+            ),
+        ),
+    );
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    write_parquet(
+        &from,
+        &HashMap::from([("u".to_owned(), column)]),
+        file.reopen().unwrap(),
+    )
+    .unwrap();
+    let mut reader = ParquetReader::open(file.path()).unwrap();
+    assert_eq!(
+        reader.schema().columns[0].logical_type,
+        to.columns[0].logical_type
+    );
+    let chunk = reader.next_chunk(usize::MAX).unwrap().unwrap();
+    assert_eq!(chunk.columns, [want]);
+
+    // A tag without a variant is an error, not a row without a value.
+    let bad = HashMap::from([(
+        "u".to_owned(),
+        some(vec![true], variants(vec![2], vec![], ints(vec![]))),
+    )]);
+    assert!(write_parquet(&from, &bad, std::io::sink()).is_err());
+}
+
 #[test]
 fn a_failed_conversion_leaves_the_output_alone() {
     let dir = tempfile::tempdir().unwrap();
     let schema = schema(vec![(
         "u",
         LogicalType::Union {
-            variants: vec![("i".into(), I64), ("s".into(), LogicalType::Utf8)],
+            variants: vec![("i".into(), nullable(I64)), ("s".into(), LogicalType::Utf8)],
         },
     )]);
     let columns = HashMap::from([(
@@ -427,7 +503,7 @@ fn a_failed_conversion_leaves_the_output_alone() {
         LogicalColumn::Union {
             tags: vec![0],
             variants: vec![
-                ("i".into(), ints(vec![1])),
+                ("i".into(), some(vec![true], ints(vec![1]))),
                 ("s".into(), LogicalColumn::Utf8(vec![])),
             ],
         },
