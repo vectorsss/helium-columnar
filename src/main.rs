@@ -101,6 +101,8 @@ enum Commands {
         /// for smaller files. Same as `optimize-schema` followed by `--schema`,
         /// but measures on one stripe (10,000 to 200,000 rows). To convert many
         /// files of the same kind, run `optimize-schema` once instead.
+        /// Also finds columns that repeat together, as if given with `--group`, if that
+        /// makes the sample at least 0.5 % smaller. Version 0.1.0 cannot read such files.
         /// Has no effect when exporting from .he.
         #[arg(long, conflicts_with = "schema")]
         optimize: bool,
@@ -134,7 +136,8 @@ enum Commands {
         /// Columns that repeat together, comma-separated, such as
         /// `operator,frequency,cell_id`. Their distinct combinations are stored once,
         /// with a number per row, in the stripes where that is smaller. Can be given
-        /// several times, for other columns. Reading one of the columns alone gets a
+        /// several times, for other columns. Replaces the groups that `--optimize`
+        /// or `--schema` has. Reading one of the columns alone gets a
         /// little slower, and version 0.1.0 cannot read the file. Only for converting
         /// TO .he.
         #[arg(long, value_name = "COLUMNS")]

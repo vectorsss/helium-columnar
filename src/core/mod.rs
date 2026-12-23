@@ -21,7 +21,7 @@ pub(crate) mod parallel;
 pub mod pipeline;
 /// [`CoderRegistry`] and [`CoderSpec`] — coder factory registry.
 pub mod registry;
-mod rows;
+pub(crate) mod rows;
 /// [`Schema`], [`LogicalType`], [`LogicalColumn`] and physical-field decomposition.
 pub mod schema;
 mod uuid;

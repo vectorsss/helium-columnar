@@ -103,11 +103,17 @@ That's the end-to-end path. A few things worth knowing:
   distinct values and `'foo'` is not among them. For columns with more values
   that you look up by value, such as subscriber IDs, ask for Bloom filters when
   writing: `helium convert … --stripe-rows 100000 --bloom imsi,cell_id`.
-- **Columns that repeat together can be stored as one table**: with `--group
-  operator,frequency,pci,cell_id`, every combination of the values is stored once per
-  stripe, with a number per row. This made two tables of a public 4G/5G scanner dataset
-  23 to 26 % smaller. It is used only in stripes where it saves space; `helium stats`
-  shows where.
+- **Columns that repeat together can be stored as one table**: every combination of
+  their values, such as operator, frequency and cell ID, is stored once per stripe, with
+  a number per row. `--optimize` finds such columns, which made two tables of a public
+  4G/5G scanner dataset 26 to 28 % smaller. `--group operator,frequency,cell_id` names
+  them by hand. It is used only in stripes where it saves space; `helium stats` shows
+  where.
+- **Choose once, use often**: for many files of the same kind, run `helium
+  optimize-schema typical.csv --out events.schema.json` once and then `helium convert
+  day1.csv -o day1.he --schema events.schema.json`. The schema has the encodings and the
+  columns that repeat together, so nothing is measured again. The types must fit all
+  files: a column that had only numbers in the typical file cannot take text later.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
   constant-fold (no scan; the cost is parsing the footer).
@@ -1134,7 +1140,8 @@ A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
 `has_non_finite`), the leaf's distinct values (`filter`), and the place of its
 Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
 
-A stripe can also have `groups` of columns that repeat together:
+The `column_groups` of the schema name columns that repeat together. A stripe where
+storing them as one table saves space has an entry in `groups`:
 
 ```
 "groups": [

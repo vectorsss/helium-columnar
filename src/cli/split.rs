@@ -123,9 +123,13 @@ fn create(
         .collect();
     let has_all = |group: &&Vec<String>| group.iter().all(|n| schema.column_index(n).is_some());
     let groups: Vec<_> = opts.groups.iter().filter(has_all).cloned().collect();
+    let schema = match opts.groups {
+        [] => schema,
+        _ => schema.with_column_groups(groups),
+    };
     let path = part_path(opts.output, kind);
     let output = Output::new(&path);
-    let writer = open_writer(&output, &schema, opts.catalog_dir, &bloom, &groups)?;
+    let writer = open_writer(&output, &schema, opts.catalog_dir, &bloom)?;
     Ok(Part {
         path,
         output,

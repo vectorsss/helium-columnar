@@ -172,19 +172,18 @@ fn row_numbers() -> (&'static str, LogicalType, LogicalColumn) {
     )
 }
 
-fn schema(columns: &Columns) -> Schema {
+fn schema(columns: &Columns, groups: &[Vec<&str>]) -> Schema {
     let spec = |(name, lt, _): &(&str, LogicalType, LogicalColumn)| {
         ColumnSpec::new(*name, lt.clone(), default_encodings(lt))
     };
+    let names = |group: &Vec<&str>| group.iter().map(|&name| name.to_owned()).collect();
     Schema::new(columns.iter().map(spec).collect())
+        .with_column_groups(groups.iter().map(names).collect())
 }
 
 fn writer(columns: &Columns, groups: &[Vec<&str>]) -> HeliumWriter<Cursor<Vec<u8>>> {
     let sink = Cursor::new(Vec::new());
-    HeliumWriter::new(sink, schema(columns), &CoderRegistry::default())
-        .unwrap()
-        .with_column_groups(groups)
-        .unwrap()
+    HeliumWriter::new(sink, schema(columns, groups), &CoderRegistry::default()).unwrap()
 }
 
 /// Write `columns` in stripes of `stripe` rows.
@@ -259,14 +258,11 @@ fn floats_keep_their_bits() {
         ),
         ("t", LogicalType::Utf8, text),
     ];
-    let mut encoded = schema(&columns);
+    let mut encoded = schema(&columns, &[vec!["f", "t"]]);
     // The default for floats may choose a layout by value; this one keeps all bits.
     encoded.columns[0].encodings = vec![vec![helium::CoderSpec::new("pcodec")]];
     let sink = Cursor::new(Vec::new());
-    let mut writer = HeliumWriter::new(sink, encoded, &CoderRegistry::default())
-        .unwrap()
-        .with_column_groups(&[vec!["f", "t"]])
-        .unwrap();
+    let mut writer = HeliumWriter::new(sink, encoded, &CoderRegistry::default()).unwrap();
     for (name, _, column) in &columns {
         writer.write_column(name, column.clone()).unwrap();
     }
@@ -325,7 +321,7 @@ fn the_way_of_writing_does_not_matter() {
     );
 }
 
-/// A group is left out where it does not help, and the file is then the same as without.
+/// A group is left out where it does not help, and the data is then the same as without.
 #[test]
 fn useless_groups_are_not_used() {
     let numbers = |f: fn(usize) -> i64, rows: usize| {
@@ -348,7 +344,14 @@ fn useless_groups_are_not_used() {
             }
             writer.finish().unwrap().into_inner()
         };
-        assert!(write(&[]) == write(&[vec!["a", "b"], vec!["c", "d"]]));
+        let (plain, grouped) = (write(&[]), write(&[vec!["a", "b"], vec!["c", "d"]]));
+        assert_eq!(grouped[7], 0);
+        // Only the schema has the names of the groups.
+        let body = |bytes: &[u8]| {
+            let (header, body, _) = open(bytes).region_sizes();
+            bytes[header as usize..][..body as usize].to_vec()
+        };
+        assert!(body(&plain) == body(&grouped));
     }
 
     // Used in the first stripe only.
@@ -425,14 +428,11 @@ fn slices_keep_groups() {
 #[test]
 fn groups_work_with_a_catalog() {
     let columns = all_types();
-    let schema = schema(&columns);
+    let schema = schema(&columns, &[vec!["utf8", "i8"]]);
     let registry = CoderRegistry::default();
     let hash = helium::schema_hash(&schema).unwrap();
     let sink = Cursor::new(Vec::new());
-    let mut writer = HeliumWriter::with_catalog_ref(sink, schema.clone(), hash, &registry)
-        .unwrap()
-        .with_column_groups(&[vec!["utf8", "i8"]])
-        .unwrap();
+    let mut writer = HeliumWriter::with_catalog_ref(sink, schema.clone(), hash, &registry).unwrap();
     for (name, _, column) in &columns {
         writer.write_column(name, column.clone()).unwrap();
     }
@@ -459,19 +459,14 @@ fn wrong_groups_are_errors() {
     };
     columns.push(("list", list, values));
     for (groups, column, reason) in [
-        (vec![vec!["i8", "nope"]], "nope", "not in schema"),
+        (vec![vec!["i8", "nope"]], "nope", "not in the schema"),
         (vec![vec!["i8", "i16"], vec!["i8", "u8"]], "i8", "twice"),
         (vec![vec!["i8", "i8"]], "i8", "twice"),
         (vec![vec!["i8", "list"]], "list", "nested"),
         (vec![vec!["i8"]], "i8", "at least two"),
         (vec![vec![]], "", "at least two"),
     ] {
-        let sink = Cursor::new(Vec::new());
-        let error = HeliumWriter::new(sink, schema(&columns), &CoderRegistry::default())
-            .unwrap()
-            .with_column_groups(&groups)
-            .err()
-            .unwrap();
+        let error = schema(&columns, &groups).validate().unwrap_err();
         match error {
             HeliumError::Schema {
                 column: c,
@@ -549,4 +544,64 @@ fn the_cli_writes_and_shows_groups() {
     let (ok, message) = run(&[&convert[..], &["--group", "operator,sell"]].concat());
     assert!(!ok && message.contains("'sell'"), "{message}");
     assert!(std::fs::read(dir.path().join("a.he")).unwrap() == before);
+}
+
+/// Choosing the groups once is enough: they are in the schema, which can be stored and
+/// used for other files.
+#[cfg(feature = "cli")]
+#[test]
+fn groups_are_reused_with_the_schema() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_helium"));
+        let output = command.current_dir(dir.path()).args(args).output().unwrap();
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{message}");
+    };
+    // Two files of the same kind with other values.
+    for (name, seed) in [("a.csv", 7919), ("b.csv", 104_729)] {
+        let mut random: u64 = seed;
+        let mut csv = String::from("operator,cell,power,constant\n");
+        for row in 0..ROWS {
+            random = random * 48_271 % 0x7fff_ffff;
+            let c = random % 40;
+            let (cell, power) = (c * seed % 100_003, row * row % 97);
+            csv += &format!("op{},{cell},{power},1\n", c % 4);
+        }
+        std::fs::write(dir.path().join(name), csv).unwrap();
+    }
+    run(&["optimize-schema", "a.csv", "--out", "s.json"]);
+    run(&["convert", "a.csv", "-o", "a.he", "--optimize"]);
+    run(&["convert", "b.csv", "-o", "b.he", "--schema", "s.json"]);
+    run(&["convert", "b.he", "-o", "back.csv"]);
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    assert!(read("back.csv") == read("b.csv"));
+    let schema = Schema::from_json(&read("s.json")).unwrap();
+    assert_eq!(schema.column_groups, [["operator", "cell"]]);
+    for name in ["a.he", "b.he"] {
+        let bytes = read(name);
+        let reader = open(&bytes);
+        assert_eq!(*reader.schema(), schema);
+        assert_eq!(
+            reader.stripe_column_groups(0),
+            [(vec!["operator", "cell"], 40)]
+        );
+    }
+
+    // Other groups, given by hand, replace them.
+    run(&[
+        "convert",
+        "b.csv",
+        "-o",
+        "c.he",
+        "--schema",
+        "s.json",
+        "--group",
+        "cell,constant",
+    ]);
+    assert_eq!(
+        open(&read("c.he")).schema().column_groups,
+        [["cell", "constant"]]
+    );
 }

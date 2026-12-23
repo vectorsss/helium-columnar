@@ -1,19 +1,24 @@
 //! Rows of several columns that repeat together.
 //!
-//! [`distinct_rows`] finds the distinct rows and numbers them, and [`take_rows`] picks
+//! [`distinct_rows`] finds and numbers the distinct rows, and [`take_rows`] picks
 //! rows by number: the distinct ones to store them, and all of them to read them back.
 
 use std::hash::Hash;
 
 use foldhash::HashMap;
 
-use super::coder::ColumnData;
+use super::coder::{ColumnData, DataType};
 use super::error::{HeliumError, Result};
 use super::parallel;
-use super::schema::{LogicalColumn, LogicalType};
+use super::registry::{CoderRegistry, CoderSpec};
+use super::schema::{LogicalColumn, LogicalType, build_single_pipeline};
+
+/// A group must save more than this many bytes in a stripe, which is about what its
+/// entry in the footer needs.
+pub(crate) const GROUP_OVERHEAD: u64 = 64;
 
 /// Whether columns of this type can be in a group: one value per row, or null.
-pub(super) fn can_group(lt: &LogicalType) -> bool {
+pub(crate) fn can_group(lt: &LogicalType) -> bool {
     match lt {
         LogicalType::Nullable { inner } => can_group(inner),
         LogicalType::Struct { .. }
@@ -25,37 +30,71 @@ pub(super) fn can_group(lt: &LogicalType) -> bool {
 }
 
 /// The distinct rows of some columns.
-pub(super) struct DistinctRows {
+pub(crate) struct DistinctRows {
     /// Where each distinct row is first, in order.
-    pub(super) first: Vec<u32>,
+    pub(crate) first: Vec<u32>,
     /// For every row, which of the distinct rows it is.
-    pub(super) ids: Vec<u32>,
+    pub(crate) ids: Vec<u32>,
 }
 
-/// Find the distinct rows of `columns`, which have the same number of rows. `None` if
-/// there are too many rows for the numbers, or a column has values that
-/// [`can_group`] does not allow.
+/// Find the distinct rows of columns whose values [`number_values`] has numbered. All
+/// must have the same number of rows.
 ///
-/// Floats are compared by their bits.
-pub(super) fn distinct_rows(columns: &[LogicalColumn], threads: usize) -> Option<DistinctRows> {
-    let rows = columns.first()?.row_count();
-    u32::try_from(rows).ok()?;
-    let numbered = parallel::map(columns.iter().collect(), threads, number_values);
-    let mut numbered = numbered
-        .into_iter()
-        .collect::<Option<Vec<_>>>()?
-        .into_iter();
-    let mut ids = numbered.next()?;
-    for other in numbered {
-        ids = number(ids.iter().zip(&other).map(|(&a, &b)| (a, b)));
+/// `None` if a table of the distinct rows is not worth it: it would have nearly as many
+/// rows as the columns do.
+pub(crate) fn distinct_rows(numbered: &[&[u32]]) -> Option<DistinctRows> {
+    let (first, others) = numbered.split_first()?;
+    let rows = u32::try_from(first.len()).ok()?;
+    let most = rows - rows / 10;
+    let mut ids = first.to_vec();
+    let mut distinct = count(&ids);
+    for other in others {
+        distinct = number_pairs(&mut ids, distinct, other, most)?;
     }
-    let mut first = Vec::new();
-    for (row, &id) in (0..).zip(&ids) {
+    if distinct >= most {
+        return None;
+    }
+    let mut first = Vec::with_capacity(distinct as usize);
+    for (row, &id) in (0..rows).zip(&ids) {
         if id as usize == first.len() {
             first.push(row);
         }
     }
     Some(DistinctRows { first, ids })
+}
+
+/// How many numbers there are. They start at 0 and have no gaps.
+fn count(numbers: &[u32]) -> u32 {
+    numbers.iter().max().map_or(0, |&max| max + 1)
+}
+
+/// Replace every number in `a`, which are below `distinct`, by the number of its pair
+/// with `b`. Returns how many pairs there are, or `None` if there are `most` or more.
+fn number_pairs(a: &mut [u32], distinct: u32, b: &[u32], most: u32) -> Option<u32> {
+    // Most numbers in `a` come with only one in `b`, which needs no hashing.
+    const NONE: (u32, u32) = (u32::MAX, 0);
+    let mut first = vec![NONE; distinct as usize];
+    let mut others: HashMap<(u32, u32), u32> = HashMap::default();
+    let mut next = 0;
+    for (a, &b) in a.iter_mut().zip(b) {
+        let known = &mut first[*a as usize];
+        let id = if known.0 == b {
+            known.1
+        } else if *known == NONE {
+            *known = (b, next);
+            next
+        } else {
+            *others.entry((*a, b)).or_insert(next)
+        };
+        if id == next {
+            next += 1;
+            if next >= most {
+                return None;
+            }
+        }
+        *a = id;
+    }
+    Some(next)
 }
 
 /// Number the distinct values of `values` in the order in which they appear.
@@ -78,8 +117,12 @@ fn number<K: Hash + Eq + Copy>(values: impl ExactSizeIterator<Item = K>) -> Vec<
     out
 }
 
-fn number_values(column: &LogicalColumn) -> Option<Vec<u32>> {
+/// Number the distinct values of a column in the order in which they appear. Floats are
+/// compared by their bits. `None` for columns that [`can_group`] does not allow, and if
+/// there are too many rows for the numbers.
+pub(crate) fn number_values(column: &LogicalColumn) -> Option<Vec<u32>> {
     use LogicalColumn as LC;
+    u32::try_from(column.row_count()).ok()?;
     Some(match column {
         LC::Nullable { present, value } => {
             let mut values = number_values(value)?.into_iter();
@@ -126,12 +169,52 @@ fn number_values(column: &LogicalColumn) -> Option<Vec<u32>> {
     })
 }
 
+/// Encodings to try for the row numbers of a group with `distinct` rows. pcodec is best
+/// for long runs, and zstd for patterns such as the same cells in every scan. zstd finds
+/// more of them in whole bytes, which are also fast to unpack.
+fn group_encodings(distinct: usize) -> [Vec<CoderSpec>; 2] {
+    let width = match distinct {
+        0..=0x100 => 8,
+        0x101..=0x1_0000 => 16,
+        0x1_0001..=0x100_0000 => 24,
+        _ => 32,
+    };
+    [
+        vec![CoderSpec::new("pcodec")],
+        vec![
+            CoderSpec::new("bitpack_fixed").with_param("width", width),
+            CoderSpec::new("zstd").with_param("level", 6),
+        ],
+    ]
+}
+
+/// Encode the row numbers of a group with the encoding that suits them best.
+pub(crate) fn encode_row_numbers(
+    rows: &DistinctRows,
+    threads: usize,
+) -> Result<(Vec<CoderSpec>, Vec<u8>)> {
+    let registry = CoderRegistry::default();
+    let encode = |coders: Vec<CoderSpec>| {
+        let pipeline = build_single_pipeline(DataType::U32, &coders, "<column group>", &registry)?;
+        match pipeline.encode(ColumnData::U32(rows.ids.clone()))? {
+            ColumnData::Bytes(bytes) => Ok((coders, bytes)),
+            _ => Err(HeliumError::Format("row numbers must become bytes".into())),
+        }
+    };
+    parallel::map(group_encodings(rows.first.len()).into(), threads, encode)
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .min_by_key(|(_, bytes)| bytes.len())
+        .ok_or_else(|| HeliumError::Format("no encoding for row numbers".into()))
+}
+
 /// The given rows of `column`, in the given order. A row can be there many times.
 ///
 /// # Errors
 ///
 /// Fails if a row does not exist, or if [`can_group`] does not allow the column.
-pub(super) fn take_rows(column: &LogicalColumn, rows: &[u32]) -> Result<LogicalColumn> {
+pub(crate) fn take_rows(column: &LogicalColumn, rows: &[u32]) -> Result<LogicalColumn> {
     use LogicalColumn as LC;
     // Checked once, because the reads below are the inner loop of the reader.
     let count = column.row_count();

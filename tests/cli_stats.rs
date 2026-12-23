@@ -26,6 +26,7 @@ fn helium() -> Command {
 /// Write a 3-column `.he` file: id (I64), name (Utf8), score (F64).
 fn write_3col_he(dir: &TempDir) -> PathBuf {
     let schema = Schema {
+        column_groups: vec![],
         version: 1,
         columns: vec![
             // I64 → leb128 (NonBlock, I64→I64) → zstd (Block, Bytes→Bytes):
@@ -84,6 +85,7 @@ fn write_3col_he(dir: &TempDir) -> PathBuf {
 /// Write a single-column `.he` file with known I64 values.
 fn write_known_i64(dir: &TempDir, name: &str, values: Vec<i64>) -> PathBuf {
     let schema = Schema {
+        column_groups: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "data",
@@ -104,6 +106,7 @@ fn write_known_i64(dir: &TempDir, name: &str, values: Vec<i64>) -> PathBuf {
 /// Write a single nullable-prim column file.
 fn write_nullable_i64(dir: &TempDir, values: Vec<Option<i64>>) -> PathBuf {
     let schema = Schema {
+        column_groups: vec![],
         version: 1,
         columns: vec![ColumnSpec::nullable(
             "val",
@@ -143,6 +146,7 @@ fn write_nullable_i64(dir: &TempDir, values: Vec<Option<i64>>) -> PathBuf {
 /// Write a 2-stripe `.he` file.
 fn write_two_stripe_he(dir: &TempDir) -> PathBuf {
     let schema = Schema {
+        column_groups: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "x",
@@ -408,6 +412,7 @@ fn stats_with_catalog() {
     std::fs::create_dir_all(&catalog_dir).unwrap();
 
     let schema = Schema {
+        column_groups: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "x",
