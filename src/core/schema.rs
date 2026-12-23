@@ -1296,7 +1296,7 @@ fn build_pipelines_for_type(
     }
 }
 
-fn build_single_pipeline(
+pub(super) fn build_single_pipeline(
     input_type: DataType,
     coders: &[CoderSpec],
     column_name: &str,

@@ -118,6 +118,11 @@ impl NonBlockCoder for BitpackFixed {
             });
         };
         let (count, rest) = read_count(bytes, self.id())?;
+        if self.data_type == DataType::U32
+            && let Some(values) = unpack_whole_bytes(rest, count, self.width)
+        {
+            return Ok(ColumnData::U32(values));
+        }
         let unpacked = unpack(rest, count, self.width, self.id())?;
         from_u64_vec(self.data_type, unpacked, self.id())
     }
@@ -320,6 +325,28 @@ fn read_count<'a>(bytes: &'a [u8], coder_id: &'static str) -> Result<(usize, &'a
     Ok((count, &bytes[8..]))
 }
 
+/// [`unpack`] for values of one to four whole bytes, which is several times faster.
+/// `None` for other widths and if there are too few bytes.
+fn unpack_whole_bytes(bytes: &[u8], count: usize, width: u32) -> Option<Vec<u32>> {
+    fn read<const N: usize>(bytes: &[u8], count: usize) -> Option<Vec<u32>> {
+        let bytes = bytes.get(..count.checked_mul(N)?)?;
+        let (values, _) = bytes.as_chunks::<N>();
+        let widen = |value: &[u8; N]| {
+            let mut wide = [0; 4];
+            wide[..N].copy_from_slice(value);
+            u32::from_le_bytes(wide)
+        };
+        Some(values.iter().map(widen).collect())
+    }
+    match width {
+        8 => read::<1>(bytes, count),
+        16 => read::<2>(bytes, count),
+        24 => read::<3>(bytes, count),
+        32 => read::<4>(bytes, count),
+        _ => None,
+    }
+}
+
 fn unpack(bytes: &[u8], count: usize, width: u32, coder_id: &'static str) -> Result<Vec<u64>> {
     if width == 0 {
         return Ok(vec![0; count]);
@@ -350,4 +377,26 @@ fn unpack(bytes: &[u8], count: usize, width: u32, coder_id: &'static str) -> Res
         bits -= width;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_bytes_unpack_like_bits() {
+        let numbers: Vec<u64> = (0..100u64).map(|x| x * 0x9E37_79B9 % 251).collect();
+        for width in [8, 16, 24, 32] {
+            let numbers: Vec<u64> = numbers.iter().map(|x| x << (width - 8)).collect();
+            let mut packed = Vec::new();
+            pack_into(&numbers, width, &mut packed);
+            let slow = unpack(&packed, 100, width, "test").unwrap();
+            let fast = unpack_whole_bytes(&packed, 100, width).unwrap();
+            assert_eq!(slow, numbers);
+            assert!(fast.iter().map(|&x| u64::from(x)).eq(numbers));
+            assert!(unpack_whole_bytes(&packed, 101, width).is_none());
+        }
+        assert!(unpack_whole_bytes(&[0; 8], 2, 12).is_none());
+        assert!(unpack_whole_bytes(&[0; 8], usize::MAX, 16).is_none());
+    }
 }

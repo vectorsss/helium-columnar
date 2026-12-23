@@ -237,7 +237,12 @@ impl HeliumTableProvider {
         // ----------------------------------------------------------------
         // Pre-compute file-wide DataFusion Statistics from footer metadata.
         // ----------------------------------------------------------------
-        let total_byte_size: u64 = reader.column_byte_sizes().iter().map(|(_, sz)| sz).sum();
+        let total_byte_size: u64 = reader.group_bytes()
+            + reader
+                .column_byte_sizes()
+                .iter()
+                .map(|(_, sz)| sz)
+                .sum::<u64>();
 
         let column_statistics: Vec<ColumnStatistics> = helium_schema
             .columns

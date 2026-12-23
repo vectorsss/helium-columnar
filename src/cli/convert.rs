@@ -115,6 +115,8 @@ pub struct ConvertOptions<'a> {
     pub stripe_rows: Option<usize>,
     /// Columns to write Bloom filters for (import only).
     pub bloom: &'a [String],
+    /// Groups of columns that repeat together (import only).
+    pub groups: &'a [Vec<String>],
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
     /// ASN.1 modules, as files and directories (BER import only).
@@ -157,6 +159,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         csv_strict,
         stripe_rows,
         bloom,
+        groups,
         delimiter,
         asn1,
         type_name,
@@ -218,6 +221,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
             if !bloom.is_empty() {
                 eprintln!("warning: --bloom has no effect when exporting from .he");
             }
+            if !groups.is_empty() {
+                eprintln!("warning: --group has no effect when exporting from .he");
+            }
             export_he(input, to_fmt, output, catalog_dir, csv_strict, delimiter)
         }
         (from_fmt, Fmt::He) => {
@@ -241,6 +247,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         catalog_dir,
         stripe_rows,
         bloom,
+        groups,
         delimiter,
         ..
     } = opts;
@@ -288,9 +295,13 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
     if let Some(name) = bloom.iter().find(|n| schema.column_index(n).is_none()) {
         bail!("convert: --bloom column '{name}' is not in the schema");
     }
+    let mut grouped = groups.iter().flatten();
+    if let Some(name) = grouped.find(|n| schema.column_index(n).is_none()) {
+        bail!("convert: --group column '{name}' is not in the schema");
+    }
 
     write_output(output, |out| {
-        let mut writer = open_writer(out, &schema, catalog_dir, bloom)?;
+        let mut writer = open_writer(out, &schema, catalog_dir, bloom, groups)?;
 
         let chunk_rows = stripe_rows.unwrap_or(0);
         if chunk_rows == 0 {
@@ -444,6 +455,7 @@ pub fn open_writer(
     schema: &Schema,
     catalog_dir: Option<&Path>,
     bloom: &[String],
+    groups: &[Vec<String>],
 ) -> anyhow::Result<HeliumWriter<File>> {
     let registry = CoderRegistry::default();
     let file = output.create()?;
@@ -455,7 +467,11 @@ pub fn open_writer(
     } else {
         HeliumWriter::new(file, schema.clone(), &registry).context("initialising HeliumWriter")?
     };
-    writer.with_bloom_filters(bloom).context("--bloom")
+    let writer = writer.with_bloom_filters(bloom).context("--bloom")?;
+    if groups.is_empty() {
+        return Ok(writer);
+    }
+    writer.with_column_groups(groups).context("--group")
 }
 
 pub fn write_columns(

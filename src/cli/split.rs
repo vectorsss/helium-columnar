@@ -37,6 +37,17 @@ pub fn run(opts: &ConvertOptions<'_>, decoder: &BerDecoder) -> anyhow::Result<()
     {
         bail!("convert: --bloom column '{name}' is not in the schema of any kind of record");
     }
+    let has_all = |schema: &Schema, group: &[String]| group.iter().all(|name| has(schema, name));
+    if let Some(group) = opts
+        .groups
+        .iter()
+        .find(|group| !types.iter().any(|(_, schema)| has_all(schema, group)))
+    {
+        bail!(
+            "convert: no kind of record has all columns of --group {}",
+            group.join(",")
+        );
+    }
 
     let file = File::open(opts.input)
         .with_context(|| format!("opening BER file '{}'", opts.input.display()))?;
@@ -110,9 +121,11 @@ fn create(
         .filter(|name| schema.column_index(name).is_some())
         .cloned()
         .collect();
+    let has_all = |group: &&Vec<String>| group.iter().all(|n| schema.column_index(n).is_some());
+    let groups: Vec<_> = opts.groups.iter().filter(has_all).cloned().collect();
     let path = part_path(opts.output, kind);
     let output = Output::new(&path);
-    let writer = open_writer(&output, &schema, opts.catalog_dir, &bloom)?;
+    let writer = open_writer(&output, &schema, opts.catalog_dir, &bloom, &groups)?;
     Ok(Part {
         path,
         output,

@@ -131,6 +131,14 @@ enum Commands {
         /// Only useful together with --stripe-rows, and only when converting TO .he.
         #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
         bloom: Vec<String>,
+        /// Columns that repeat together, comma-separated, such as
+        /// `operator,frequency,cell_id`. Their distinct combinations are stored once,
+        /// with a number per row, in the stripes where that is smaller. Can be given
+        /// several times, for other columns. Reading one of the columns alone gets a
+        /// little slower, and version 0.1.0 cannot read the file. Only for converting
+        /// TO .he.
+        #[arg(long, value_name = "COLUMNS")]
+        group: Vec<String>,
         /// CSV field delimiter (single ASCII character). Default: ','.
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
@@ -359,6 +367,7 @@ fn main() {
             csv_strict,
             stripe_rows,
             bloom,
+            group,
             delimiter,
             asn1,
             type_name,
@@ -377,6 +386,10 @@ fn main() {
                 csv_strict,
                 stripe_rows,
                 bloom: &bloom,
+                groups: &group
+                    .iter()
+                    .map(|names| names.split(',').map(str::to_owned).collect())
+                    .collect::<Vec<_>>(),
                 delimiter: delim,
                 asn1: &asn1,
                 type_name: type_name.as_deref(),

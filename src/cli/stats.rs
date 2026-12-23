@@ -55,6 +55,8 @@ pub fn run(
         region: reader.region_sizes(),
         bloom_filter_bytes: reader.bloom_filter_bytes(),
         shared_bytes: reader.shared_bytes(),
+        group_bytes: reader.group_bytes(),
+        groups: column_groups(&reader),
     };
     let col_byte_sizes = reader.column_byte_sizes();
     let schema = reader.schema().clone();
@@ -129,6 +131,30 @@ struct FileMeta {
     bloom_filter_bytes: u64,
     /// See [`HeliumReader::shared_bytes`].
     shared_bytes: u64,
+    /// See [`HeliumReader::group_bytes`].
+    group_bytes: u64,
+    /// The columns of every group, and in how many stripes it is used.
+    groups: Vec<(Vec<String>, usize)>,
+}
+
+fn column_groups(reader: &HeliumReader<File>) -> Vec<(Vec<String>, usize)> {
+    let mut out: Vec<(Vec<String>, usize)> = Vec::new();
+    for stripe in 0..reader.stripe_count() {
+        for (names, _) in reader.stripe_column_groups(stripe) {
+            match out.iter_mut().find(|(known, _)| *known == names) {
+                Some((_, stripes)) => *stripes += 1,
+                None => out.push((names.into_iter().map(str::to_owned).collect(), 1)),
+            }
+        }
+    }
+    out
+}
+
+fn groups_to_json(meta: &FileMeta) -> serde_json::Value {
+    let groups = meta.groups.iter();
+    groups
+        .map(|(columns, stripes)| serde_json::json!({ "columns": columns, "stripes": stripes }))
+        .collect()
 }
 
 impl FileMeta {
@@ -632,6 +658,8 @@ fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
             "body_bytes": meta.body_bytes(),
             "bloom_filter_bytes": meta.bloom_filter_bytes,
             "shared_bytes": meta.shared_bytes,
+            "group_bytes": meta.group_bytes,
+            "column_groups": groups_to_json(meta),
             "footer_bytes": meta.footer_bytes(),
             "stripes": meta.stripe_count,
             "rows": meta.row_count,
@@ -677,6 +705,19 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
     }
     println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
     println!("Stripes:  {}", meta.stripe_count);
+    for (columns, stripes) in &meta.groups {
+        println!(
+            "Group:    {} (in {stripes} of {} stripes)",
+            columns.join(", "),
+            meta.stripe_count
+        );
+    }
+    if !meta.groups.is_empty() {
+        println!(
+            "          {} for row numbers, not counted for any column below",
+            fmt_bytes(meta.group_bytes)
+        );
+    }
     println!("Rows:     {}", fmt_number(meta.row_count));
     println!();
     println!("Per-column statistics:");
@@ -803,6 +844,8 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
         "body_bytes": meta.body_bytes(),
         "bloom_filter_bytes": meta.bloom_filter_bytes,
         "shared_bytes": meta.shared_bytes,
+        "group_bytes": meta.group_bytes,
+        "column_groups": groups_to_json(meta),
         "footer_bytes": meta.footer_bytes(),
         "stripes": meta.stripe_count,
         "rows": meta.row_count,

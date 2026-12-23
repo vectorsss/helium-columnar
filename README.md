@@ -103,6 +103,11 @@ That's the end-to-end path. A few things worth knowing:
   distinct values and `'foo'` is not among them. For columns with more values
   that you look up by value, such as subscriber IDs, ask for Bloom filters when
   writing: `helium convert … --stripe-rows 100000 --bloom imsi,cell_id`.
+- **Columns that repeat together can be stored as one table**: with `--group
+  operator,frequency,pci,cell_id`, every combination of the values is stored once per
+  stripe, with a number per row. This made two tables of a public 4G/5G scanner dataset
+  23 to 26 % smaller. It is used only in stripes where it saves space; `helium stats`
+  shows where.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
   constant-fold (no scan; the cost is parsing the footer).
@@ -1077,6 +1082,8 @@ versions:
   `HeliumWriter::with_catalog_ref` (see the `catalog` module); read by
   `HeliumReader::new_with_resolver`.
 
+In both modes, bit 1 (`0x02`) is set if a stripe has a column group.
+
 The reader rejects any unknown or unsupported magic/version with
 `HeliumError::Format` — never silent corruption. (See the status note above:
 the `.he` format may change between 0.x minor versions; regenerate from
@@ -1092,7 +1099,7 @@ footer holds the CRC32C of the compressed schema.
 ```
 [0..6]          magic = b"HELIUM"
 [6]             version: u8
-[7]             flags: u8  (0x00 = self-contained)
+[7]             flags: u8  (0x00 = self-contained, 0x02 = with column groups)
 [8..12]         schema_len: u32 LE          (length of the COMPRESSED schema bytes)
 [12..12+S]      zstd-compressed schema JSON
 
@@ -1126,6 +1133,19 @@ body_start = 12 + S
 A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
 `has_non_finite`), the leaf's distinct values (`filter`), and the place of its
 Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
+
+A stripe can also have `groups` of columns that repeat together:
+
+```
+"groups": [
+  { "columns": [<position in the schema>, ...], "distinct": <u64>,
+    "offset": <u64>, "length": <u64>, "crc32c": <u32>, "encoding": [<coder>, ...] }
+]
+```
+
+The `physical` entries of these columns then hold only the `distinct` rows of the group,
+while their statistics and filters describe all rows. The bytes at `offset` decode to a
+`u32` per row of the stripe: which of the distinct rows it is.
 
 Footer-compression savings on a wide schema (50 columns × 3 stripes):
 9.6 KB raw → 0.7 KB on disk (~92%).
