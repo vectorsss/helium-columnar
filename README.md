@@ -206,8 +206,9 @@ records becomes one `Union` column. PER is not supported.
 With `--split`, every kind of record gets a file of its own, with a column per component:
 `-o cdr.he` gives `cdr.sGWRecord.he`, `cdr.pGWRecord.he` and so on. Such files are easier
 to query, but the order between records of different kinds is lost. Components that are a
-`CHOICE`, such as addresses, are still `Union` columns, which cannot be exported to
-Parquet.
+`CHOICE`, such as addresses, are still `Union` columns. In a Parquet file, which has no
+unions, a `Union` becomes a struct with a nullable field per alternative, one of which is
+set in each row.
 
 Times, IMSIs, IMEIs and phone numbers are bytes in the ASN.1 of 3GPP. They are recognized
 by the names of their types, such as `TimeStamp` and `MSISDN`, and become datetimes in UTC

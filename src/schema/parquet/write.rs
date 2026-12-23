@@ -29,13 +29,17 @@ use super::pq_error;
 /// written in days. Parquet has no durations: they are written as integers,
 /// without their unit.
 ///
+/// Parquet has no unions either: a union becomes a group with an optional field
+/// for every variant, of which one is there in each row. Reading the file gives
+/// a struct.
+///
 /// A single row group is written.
 ///
 /// # Errors
 ///
 /// - [`HeliumError::Schema`] for missing columns and for types that Parquet
-///   cannot hold: unions, structs without fields, and nullable values inside
-///   another `Nullable`.
+///   cannot hold: structs without fields, and nullable values inside another
+///   `Nullable` or as a variant of a union.
 /// - [`HeliumError::Io`] / [`HeliumError::Format`] for Parquet-level errors.
 pub fn write_parquet<W: std::io::Write + Send>(
     schema: &Schema,
@@ -144,7 +148,19 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
         LogicalType::Nullable { inner } => {
             return parquet_field(name, inner, Repetition::OPTIONAL);
         }
-        LogicalType::Union { .. } => return Err(unsupported("Union types")),
+        LogicalType::Union { variants } => {
+            let fields = variants
+                .iter()
+                .map(|(name, variant)| match variant {
+                    // A null here would look like a row of another variant.
+                    LogicalType::Nullable { .. } => {
+                        Err(unsupported("a Union with a nullable variant"))
+                    }
+                    _ => parquet_field(name, variant, Repetition::OPTIONAL),
+                })
+                .collect::<Result<_>>()?;
+            group(fields, None)
+        }
         LogicalType::Struct { fields } if fields.is_empty() => {
             return Err(unsupported("a Struct without fields"));
         }
@@ -344,6 +360,16 @@ fn write_column<W: std::io::Write + Send>(
         {
             for ((_, field), spec) in fields.iter().zip(specs) {
                 write_column(group, field, &spec.logical_type, levels.clone())?;
+            }
+            Ok(())
+        }
+        (LogicalColumn::Union { tags, variants }, LogicalType::Union { variants: types })
+            if variants.len() == types.len()
+                && tags.iter().all(|&tag| usize::from(tag) < types.len()) =>
+        {
+            for (i, ((_, variant), (_, lt))) in variants.iter().zip(types).enumerate() {
+                let present: Vec<bool> = tags.iter().map(|&tag| usize::from(tag) == i).collect();
+                write_column(group, variant, lt, levels.clone().nullable(&present)?)?;
             }
             Ok(())
         }
