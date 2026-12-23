@@ -81,5 +81,6 @@ pub mod parquet;
 // Convenience re-exports from the Avro adapter.
 #[cfg(feature = "schema-avro")]
 pub use avro::{
-    avsc_to_logical_type, avsc_to_schema, read_avro_data, read_avro_data_chunked, write_avro_data,
+    avsc_to_logical_type, avsc_to_schema, read_avro_data, read_avro_data_chunked, read_avro_schema,
+    write_avro_data,
 };

@@ -95,8 +95,16 @@ enum Commands {
         /// Input file
         input: PathBuf,
         /// JSON schema file to use for encoding (inferred if omitted; only applies when converting TO .he)
+        ///
+        /// If a value does not fit its type in the schema, the column gets a type that
+        /// all values fit, and a warning says so. Columns that the schema does not have
+        /// are left out, also with a warning.
         #[arg(long, value_name = "SCHEMA.json")]
         schema: Option<PathBuf>,
+        /// Treat the schema as a contract: fail if a value does not fit its type, or if
+        /// the input has columns that the schema does not have. No output is written then.
+        #[arg(long, requires = "schema")]
+        strict_schema: bool,
         /// Choose the encodings by measuring them on the first rows of the input,
         /// for smaller files. Same as `optimize-schema` followed by `--schema`,
         /// but measures on one stripe (10,000 to 200,000 rows). To convert many
@@ -362,6 +370,7 @@ fn main() {
         Commands::Convert {
             input,
             schema,
+            strict_schema,
             optimize,
             output,
             from,
@@ -381,6 +390,7 @@ fn main() {
             cli::convert::run(cli::convert::ConvertOptions {
                 input: &input,
                 schema_path: schema.as_deref(),
+                strict_schema,
                 optimize,
                 output: &output,
                 from_flag: from.as_deref(),

@@ -801,6 +801,21 @@ pub fn read_avro_data<P: AsRef<Path>>(path: P) -> Result<(Schema, HashMap<String
     Ok((helium_schema, columns))
 }
 
+/// The Helium schema of an Avro Object Container Format (`.avro`) file, from its header.
+///
+/// # Errors
+///
+/// Returns [`HeliumError::Format`] if the file cannot be read or has a type that Helium
+/// does not support.
+pub fn read_avro_schema<P: AsRef<Path>>(path: P) -> Result<Schema> {
+    let path = path.as_ref();
+    let error =
+        |e: &dyn std::fmt::Display| HeliumError::Format(format!("'{}': {e}", path.display()));
+    let file = std::fs::File::open(path).map_err(|e| error(&e))?;
+    let reader = apache_avro::Reader::new(file).map_err(|e| error(&e))?;
+    avsc_to_schema(&avro_schema_to_json(reader.writer_schema()))
+}
+
 /// Read an Avro Object Container Format (`.avro`) file in chunks.
 ///
 /// Invokes `on_chunk` once per chunk of up to `chunk_rows` records with a

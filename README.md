@@ -112,8 +112,12 @@ That's the end-to-end path. A few things worth knowing:
 - **Choose once, use often**: for many files of the same kind, run `helium
   optimize-schema typical.csv --out events.schema.json` once and then `helium convert
   day1.csv -o day1.he --schema events.schema.json`. The schema has the encodings and the
-  columns that repeat together, so nothing is measured again. The types must fit all
-  files: a column that had only numbers in the typical file cannot take text later.
+  columns that repeat together, so nothing is measured again. If a later file has values
+  that do not fit, such as text among numbers, the column gets a type that they fit, and
+  a warning says so.
+- **Data with a known format**: with `--schema format.json --strict-schema`, the schema is
+  a contract. A value that does not fit its type, or a column that the schema does not
+  have, stops the conversion with the column and row, and no file is written.
 - **`COUNT(*)` and `MIN` / `MAX` are metadata-only** — file-level
   `Statistics` is exposed to DataFusion's optimizer, so those queries
   constant-fold (no scan; the cost is parsing the footer).

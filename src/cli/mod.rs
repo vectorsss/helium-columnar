@@ -15,3 +15,4 @@ pub mod split;
 pub mod sql;
 pub mod stats;
 pub mod verify;
+pub mod widen;

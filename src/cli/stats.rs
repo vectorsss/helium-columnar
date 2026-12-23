@@ -946,7 +946,7 @@ fn fmt_number_f64(n: f64) -> String {
 }
 
 /// Produce a short display string for a `LogicalType`.
-fn fmt_logical_type(lt: &LogicalType) -> String {
+pub fn fmt_logical_type(lt: &LogicalType) -> String {
     match lt {
         LogicalType::Primitive { data_type } => format!("{data_type:?}"),
         LogicalType::Bool => "Bool".to_string(),
