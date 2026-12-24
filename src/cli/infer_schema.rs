@@ -35,7 +35,7 @@ pub fn run(
             null_values,
             ber: None,
         };
-        opts.check(fmt)?;
+        super::loader::check_null_values(null_values, fmt)?;
         super::loader::infer_schema_for_fmt(input, fmt, &opts)
     }
     .with_context(|| format!("inferring schema from '{}'", input.display()))?;

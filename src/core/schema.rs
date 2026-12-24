@@ -128,6 +128,9 @@ pub struct Schema {
     /// Names of columns that repeat together. See [`Schema::with_column_groups`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub column_groups: Vec<Vec<String>>,
+    /// Texts that mean null in CSV files. See [`Schema::with_null_values`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub null_values: Vec<String>,
 }
 
 /// A single top-level logical column in a [`Schema`].
@@ -1040,6 +1043,7 @@ impl Schema {
             version: CURRENT_SCHEMA_VERSION,
             columns,
             column_groups: Vec::new(),
+            null_values: Vec::new(),
         }
     }
 
@@ -1056,6 +1060,16 @@ impl Schema {
     /// columns. [`Optimizer`](crate::optimizer::Optimizer) chooses groups by itself.
     pub fn with_column_groups(mut self, groups: Vec<Vec<String>>) -> Self {
         self.column_groups = groups;
+        self
+    }
+
+    /// Name the texts that mean null in the CSV files that the schema is for, such as
+    /// `-`. The empty text always means null.
+    ///
+    /// `helium convert --schema` uses them. If there are none, `NULL`, `null` and `NA`
+    /// mean null. They say nothing about the data in a `.he` file, which has real nulls.
+    pub fn with_null_values(mut self, texts: Vec<String>) -> Self {
+        self.null_values = texts;
         self
     }
 
@@ -1136,8 +1150,8 @@ impl Schema {
     }
 
     /// Build a new schema containing only `names`, in the given order,
-    /// preserving each column's logical type and encodings, and the column groups that
-    /// still have at least two columns.
+    /// preserving each column's logical type and encodings, the texts that mean null, and
+    /// the column groups that still have at least two columns.
     ///
     /// This is the schema-level half of a column projection ("slice"): pair it
     /// with [`crate::HeliumReader::project_to`] to write a subset `.he` file.
@@ -1163,7 +1177,8 @@ impl Schema {
             group.retain(|name| seen.contains(name.as_str()));
         }
         groups.retain(|group| group.len() > 1);
-        Ok(Schema::new(columns).with_column_groups(groups))
+        let schema = Schema::new(columns).with_column_groups(groups);
+        Ok(schema.with_null_values(self.null_values.clone()))
     }
 
     /// Build the physical [`Pipeline`]s for a single column using `registry`.

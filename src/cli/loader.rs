@@ -89,14 +89,14 @@ impl LoadOptions<'_> {
         }
         options
     }
+}
 
-    /// Fail if there are options that `fmt` does not have.
-    pub fn check(&self, fmt: Format) -> anyhow::Result<()> {
-        if !self.null_values.is_empty() && fmt != Format::Csv {
-            bail!("--null-value is only for CSV inputs");
-        }
-        Ok(())
+/// Fail if `--null-value` was given for a format that it is not for.
+pub fn check_null_values(given: &[String], fmt: Format) -> anyhow::Result<()> {
+    if !given.is_empty() && fmt != Format::Csv {
+        bail!("--null-value is only for CSV inputs");
     }
+    Ok(())
 }
 
 /// For inputs that cannot be read without ASN.1 modules.
@@ -166,6 +166,7 @@ pub fn infer_schema_for_fmt(
 ) -> anyhow::Result<Schema> {
     match fmt {
         Format::Csv => helium::schema::csv::schema_from_csv_with_options(path, &opts.csv())
+            .map(|schema| schema.with_null_values(opts.null_values.to_vec()))
             .with_context(|| format!("inferring CSV schema from '{}'", path.display())),
         Format::Json => helium::schema::json::schema_from_json(path)
             .with_context(|| format!("inferring JSON schema from '{}'", path.display())),

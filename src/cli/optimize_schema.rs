@@ -6,7 +6,9 @@ use anyhow::{Context, bail};
 use helium::Schema;
 use helium::optimizer::Optimizer;
 
-use super::loader::{Format, LoadOptions, LoadedData, load_data_for_fmt, load_data_sample};
+use super::loader::{
+    Format, LoadOptions, LoadedData, check_null_values, load_data_for_fmt, load_data_sample,
+};
 
 /// Rows on which encodings are measured by default.
 pub const SAMPLE_ROWS: usize = 200_000;
@@ -44,7 +46,7 @@ pub fn run(
             );
         }
     }
-    opts.check(fmt)?;
+    check_null_values(opts.null_values, fmt)?;
     let schema = optimize(&inputs, fmt, opts, sample_rows, zstd_level)?;
 
     let json = serde_json::to_string_pretty(&schema).context("serialising schema to JSON")?;
@@ -74,9 +76,9 @@ pub fn optimize(
     if let Some(level) = zstd_level {
         optimizer = optimizer.with_zstd_level(level);
     }
-    optimizer
-        .optimize_files(samples)
-        .context("running optimizer")
+    let optimized = optimizer.optimize_files(samples);
+    let optimized = optimized.context("running optimizer")?;
+    Ok(optimized.with_null_values(schema.null_values))
 }
 
 /// The first rows of `inputs`, or of some of them if they are large. Up to `sample_rows`
