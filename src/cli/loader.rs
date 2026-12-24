@@ -209,7 +209,7 @@ pub fn load_data_for_fmt(
     Ok(accum.unwrap_or_default())
 }
 
-/// Load only the first `sample_rows` rows — a representative prefix used by
+/// Load only the first `sample_rows` rows with the types of `schema` — a prefix used by
 /// `optimize-schema` to pick per-column encodings without reading the whole
 /// file. Stops reading after the first chunk (does not scan the rest of a
 /// large file). `sample_rows` must be > 0; for the whole file use
@@ -217,18 +217,15 @@ pub fn load_data_for_fmt(
 pub fn load_data_sample(
     path: &Path,
     fmt: Format,
+    schema: &Schema,
     sample_rows: usize,
     opts: &LoadOptions<'_>,
 ) -> anyhow::Result<LoadedData> {
-    if matches!(fmt, Format::AvroSchema) {
-        bail!("Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input");
-    }
-    let schema = infer_schema_for_fmt(path, fmt, opts)?;
     // Read exactly one chunk of `sample_rows` rows, then stop via a sentinel
     // error so the rest of the file is never read.
     const STOP: &str = "::helium-sample-prefix-collected::";
     let mut first: Option<LoadedData> = None;
-    let res = load_data_chunked(path, fmt, &schema, sample_rows, opts, &mut |chunk| {
+    let res = load_data_chunked(path, fmt, schema, sample_rows, opts, &mut |chunk| {
         first = Some(chunk);
         bail!(STOP)
     });
@@ -619,6 +616,23 @@ fn convert_column(
         {
             column
         }
+        (
+            LogicalColumn::Datetime { values },
+            T::Datetime { unit: a, .. },
+            T::Datetime { unit: b, .. },
+        ) => LogicalColumn::Datetime {
+            values: change_unit(values, *a, *b)?,
+        },
+        (LogicalColumn::Time { values }, T::Time { unit: a }, T::Time { unit: b }) => {
+            LogicalColumn::Time {
+                values: change_unit(values, *a, *b)?,
+            }
+        }
+        (LogicalColumn::Duration { values }, T::Duration { unit: a }, T::Duration { unit: b }) => {
+            LogicalColumn::Duration {
+                values: change_unit(values, *a, *b)?,
+            }
+        }
         (column, T::Decimal256 { scale: a, .. }, T::Decimal256 { scale: b, .. }) if a == b => {
             column
         }
@@ -746,13 +760,26 @@ fn convert_column(
                                 | T::Duration { .. }
                         )
                     };
-                    // The numbers of other units mean something else.
-                    !(time(from) && time(to))
+                    // The numbers mean something else as another kind of time, and
+                    // nothing as text.
+                    !(time(from) && (time(to) || matches!(to, T::Utf8)))
                 })
                 .with_context(|| format!("cannot convert {from:?} to {to:?}"))?;
             strings_to_logical_column(&strings, to, &[])?
         }
     })
+}
+
+/// The same times in another unit. An error if they do not fit it.
+fn change_unit(values: Vec<i64>, from: TimeUnit, to: TimeUnit) -> anyhow::Result<Vec<i64>> {
+    let (from, to) = (unit_digits(from), unit_digits(to));
+    let factor = 10_i64.pow(u32::from(from.abs_diff(to)));
+    let values = values.into_iter().map(|value| match from <= to {
+        true => value.checked_mul(factor),
+        false => (value % factor == 0).then_some(value / factor),
+    });
+    let values: Option<_> = values.collect();
+    values.context("the unit cannot hold the time")
 }
 
 /// Whether `to` is `from`, or stores the same values with dictionaries.

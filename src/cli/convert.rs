@@ -294,7 +294,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         load_schema_file(sp)?
     } else if optimize {
         let rows = optimize_sample_rows(stripe_rows);
-        super::optimize_schema::optimize(input, loader_fmt, &load_opts, rows, None)?
+        super::optimize_schema::optimize(&[input], loader_fmt, &load_opts, rows, None)?
     } else {
         super::loader::infer_schema_for_fmt(input, loader_fmt, &load_opts)?
     };

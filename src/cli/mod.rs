@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod compare;
 pub mod convert;
 pub mod infer_schema;
+pub mod joint_schema;
 pub mod loader;
 pub mod optimize_schema;
 pub mod slice;

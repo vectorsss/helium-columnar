@@ -134,7 +134,7 @@ fn fitting<const N: usize>(
 }
 
 /// Describe how `to` differs from `from`.
-fn changed_types(from: &LogicalType, to: &LogicalType, path: &str, changes: &mut Vec<String>) {
+pub fn changed_types(from: &LogicalType, to: &LogicalType, path: &str, changes: &mut Vec<String>) {
     use LogicalType as T;
     match (from, to) {
         (from, to) if from == to => {}
@@ -161,7 +161,7 @@ fn changed_types(from: &LogicalType, to: &LogicalType, path: &str, changes: &mut
     }
 }
 
-fn nullable(lt: LogicalType) -> LogicalType {
+pub fn nullable(lt: LogicalType) -> LogicalType {
     match lt {
         LogicalType::Nullable { .. } => lt,
         lt => LogicalType::Nullable {
@@ -170,7 +170,7 @@ fn nullable(lt: LogicalType) -> LogicalType {
     }
 }
 
-fn is_flat(lt: &LogicalType) -> bool {
+pub fn is_flat(lt: &LogicalType) -> bool {
     match lt {
         LogicalType::Nullable { inner } => is_flat(inner),
         LogicalType::Struct { .. }

@@ -7,7 +7,9 @@
 //! - Semantic types: Decimal128, Date32 (Date{Days}), Date64 (Date{Millis}), Datetime
 //! - Edge cases: all-null Nullable, empty Struct, single-row List, all-same-value column
 
-use helium::optimizer::{Optimizer, data_candidates, measure_encoding, structural_candidates};
+use helium::optimizer::{
+    Optimizer, data_candidates, measure_encoding, reshape_to_schema_type, structural_candidates,
+};
 use helium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, HeliumReader,
     HeliumWriter, LogicalColumn, LogicalType, Pipeline, Schema, TimeUnit, f16,
@@ -1557,4 +1559,123 @@ fn datetimes_in_text_get_their_own_encoding() {
     assert!(choose((0..5_000).map(dotted).collect()).contains("datetime_text"));
     let names = choose((0..5_000).map(|i| format!("cell {}", i * 7919)).collect());
     assert!(!names.contains("datetime_text"));
+}
+
+// ---------------------------------------------------------------------------
+// Several files
+// ---------------------------------------------------------------------------
+
+type Columns = Vec<(String, LogicalType, LogicalColumn)>;
+
+/// The sizes of `files` together if each is stored with `schema`.
+fn stored_size(schema: &Schema, files: &[Columns]) -> usize {
+    let size = |file: &Columns| {
+        let registry = default_registry();
+        let buffer = std::io::Cursor::new(Vec::new());
+        let mut writer = HeliumWriter::new(buffer, schema.clone(), &registry).unwrap();
+        for ((name, _, column), spec) in file.iter().zip(&schema.columns) {
+            let column = reshape_to_schema_type(column.clone(), &spec.logical_type).unwrap();
+            writer.write_column(name, column).unwrap();
+        }
+        writer.finish().unwrap().into_inner().len()
+    };
+    files.iter().map(size).sum()
+}
+
+fn random_numbers(seed: u64) -> impl FnMut() -> u64 {
+    let mut state = seed;
+    move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state >> 33
+    }
+}
+
+/// A dictionary pays off once, but not in every file.
+#[test]
+fn files_are_measured_one_by_one() {
+    let mut random = random_numbers(1);
+    // 9 bits tell the numbers apart, and 12 bits store them without a dictionary.
+    let numbers: Vec<i64> = (0..300).map(|_| random() as i64 % 4096).collect();
+    let column = |rows: Vec<i64>| {
+        let data_type = DataType::I64;
+        let rows = LogicalColumn::Primitive(ColumnData::I64(rows));
+        vec![("n".to_owned(), LogicalType::Primitive { data_type }, rows)]
+    };
+    let mut rows = || -> Vec<i64> {
+        let rows = (0..700).map(|_| numbers[random() as usize % numbers.len()]);
+        rows.collect()
+    };
+    let rows: Vec<Vec<i64>> = (0..20).map(|_| rows()).collect();
+    let all = column(rows.concat());
+    let files: Vec<Columns> = rows.into_iter().map(column).collect();
+
+    let optimizer = Optimizer::new();
+    let together = optimizer.optimize(all).unwrap();
+    let one_by_one = optimizer.optimize_files(files.clone()).unwrap();
+    assert!(stored_size(&one_by_one, &files) < stored_size(&together, &files));
+    // No other choice for one of the files is better for all.
+    for file in &files {
+        let schema = optimizer.optimize(file.clone()).unwrap();
+        assert!(stored_size(&one_by_one, &files) <= stored_size(&schema, &files));
+    }
+}
+
+/// The first file does not show that the cell decides the operator.
+#[test]
+fn groups_are_chosen_for_all_files() {
+    let files: Vec<Columns> = (0..5)
+        .map(|file| {
+            let mut random = random_numbers(file + 1);
+            let cells = if file == 0 { 1 } else { 40 };
+            let cells: Vec<i64> = (0..2000)
+                .map(|_| (random() % cells) as i64 * 7919)
+                .collect();
+            let operators = cells.iter().map(|cell| format!("operator {}", cell % 4));
+            let operators = LogicalColumn::Utf8(operators.collect());
+            let power = (0..2000).map(|_| (random() % 97) as i64).collect();
+            let number = LogicalType::Primitive {
+                data_type: DataType::I64,
+            };
+            let numbers = |values| LogicalColumn::Primitive(ColumnData::I64(values));
+            vec![
+                ("operator".into(), LogicalType::Utf8, operators),
+                ("cell".into(), number.clone(), numbers(cells)),
+                ("power".into(), number, numbers(power)),
+            ]
+        })
+        .collect();
+    let optimizer = Optimizer::new();
+    let first = optimizer.optimize(files[0].clone()).unwrap();
+    assert!(first.column_groups.is_empty());
+    let all = optimizer.optimize_files(files.clone()).unwrap();
+    assert_eq!(all.column_groups, [["operator", "cell"]]);
+    assert!(stored_size(&all, &files) < stored_size(&first, &files));
+}
+
+#[test]
+fn files_must_have_the_same_columns() {
+    let column = |name: &str| {
+        let values = LogicalColumn::Utf8(vec!["x".into()]);
+        vec![(name.to_owned(), LogicalType::Utf8, values)]
+    };
+    let optimizer = Optimizer::new();
+    assert!(
+        optimizer
+            .optimize_files(vec![column("a"), column("a")])
+            .is_ok()
+    );
+    assert!(
+        optimizer
+            .optimize_files(vec![column("a"), column("b")])
+            .is_err()
+    );
+    assert!(
+        optimizer
+            .optimize_files(Vec::new())
+            .unwrap()
+            .columns
+            .is_empty()
+    );
 }

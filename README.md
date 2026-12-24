@@ -110,11 +110,12 @@ That's the end-to-end path. A few things worth knowing:
   them by hand. It is used only in stripes where it saves space; `helium stats` shows
   where.
 - **Choose once, use often**: for many files of the same kind, run `helium
-  optimize-schema typical.csv --out events.schema.json` once and then `helium convert
-  day1.csv -o day1.he --schema events.schema.json`. The schema has the encodings and the
-  columns that repeat together, so nothing is measured again. If a later file has values
-  that do not fit, such as text among numbers, the column gets a type that they fit, and
-  a warning says so.
+  optimize-schema day*.csv --out events.schema.json` once and then `helium convert
+  day1.csv -o day1.he --schema events.schema.json`. The types fit all values of all files
+  that you give, and a note names the file that made a column text or nullable. The
+  schema also has the encodings and the columns that repeat together, so nothing is
+  measured again. If a later file has values that do not fit, such as text among numbers,
+  the column gets a type that they fit, and a warning says so.
 - **Data with a known format**: with `--schema format.json --strict-schema`, the schema is
   a contract. A value that does not fit its type, or a column that the schema does not
   have, stops the conversion with the column and row, and no file is written.

@@ -213,10 +213,19 @@ enum Commands {
     /// `--sample-rows 0` to measure on the whole file (slow on large inputs:
     /// the picker is O(rows × candidate encodings)).
     /// Writes to `--out` file if specified, otherwise to stdout.
+    ///
+    /// With several files, the types fit all values of all of them, and the encodings
+    /// are those that make the files smallest together. Notes say which files made a
+    /// column text or nullable.
+    ///
+    /// Examples:
+    ///   helium optimize-schema events.csv --out events.schema.json
+    ///   helium optimize-schema day*.csv --out events.schema.json
     #[command(arg_required_else_help = true)]
     OptimizeSchema {
-        /// Input file (.csv / .json / .parquet / .avro)
-        input: PathBuf,
+        /// Input files (.csv / .json / .parquet / .avro), all in the same format
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
         /// Write schema JSON to this file (stdout if omitted)
         #[arg(long, value_name = "SCHEMA.json")]
         out: Option<PathBuf>,
@@ -224,7 +233,8 @@ enum Commands {
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
-        /// Rows to sample when measuring encodings. 0 = whole file.
+        /// Rows to sample when measuring encodings, in all files together. 0 = all rows.
+        /// The types always fit all rows.
         #[arg(long, value_name = "N", default_value_t = cli::optimize_schema::SAMPLE_ROWS)]
         sample_rows: usize,
         /// Global zstd compression level for the emitted schema (1–22).
@@ -427,13 +437,13 @@ fn main() {
             )
         }),
         Commands::OptimizeSchema {
-            input,
+            inputs,
             out,
             delimiter,
             sample_rows,
             zstd_level,
         } => parse_delimiter(&delimiter).and_then(|delim| {
-            cli::optimize_schema::run(&input, out.as_deref(), delim, sample_rows, zstd_level)
+            cli::optimize_schema::run(&inputs, out.as_deref(), delim, sample_rows, zstd_level)
         }),
         Commands::Compare {
             input,
