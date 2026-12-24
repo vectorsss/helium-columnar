@@ -119,9 +119,9 @@ That's the end-to-end path. A few things worth knowing:
 - **Texts that mean null**: some CSV files have a `-` or `-999` where there is no value,
   and a single `-` makes a column of numbers text. `--null-value -` for `convert`,
   `infer-schema` and `optimize-schema` stores it as null, so the column stays numbers. It
-  can be given several times, and replaces the default: `NULL`, `null` and `NA`. Nulls are
-  exported as the empty text. A schema does not say which texts mean null, so give the
-  same ones again with `--schema`.
+  can be given several times, and replaces the default: `NULL`, `null` and `NA`. The
+  schema keeps the texts, so `convert --schema` needs no option for them. Nulls are
+  exported as the empty text.
 - **Data with a known format**: with `--schema format.json --strict-schema`, the schema is
   a contract. A value that does not fit its type, or a column that the schema does not
   have, stops the conversion with the column and row, and no file is written.
@@ -1150,6 +1150,9 @@ body_start = 12 + S
 A `physical` entry can also hold statistics (`min`, `max`, `null_count`,
 `has_non_finite`), the leaf's distinct values (`filter`), and the place of its
 Bloom filter (`bloom`: offset, length, CRC32C, number of hash functions).
+
+The `null_values` of the schema, if any, are the texts that mean null in the CSV files
+that it is for. The data in the `.he` file has real nulls.
 
 The `column_groups` of the schema name columns that repeat together. A stripe where
 storing them as one table saves space has an entry in `groups`:

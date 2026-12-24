@@ -27,6 +27,7 @@ fn helium() -> Command {
 fn write_3col_he(dir: &TempDir) -> PathBuf {
     let schema = Schema {
         column_groups: vec![],
+        null_values: vec![],
         version: 1,
         columns: vec![
             // I64 → leb128 (NonBlock, I64→I64) → zstd (Block, Bytes→Bytes):
@@ -86,6 +87,7 @@ fn write_3col_he(dir: &TempDir) -> PathBuf {
 fn write_known_i64(dir: &TempDir, name: &str, values: Vec<i64>) -> PathBuf {
     let schema = Schema {
         column_groups: vec![],
+        null_values: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "data",
@@ -107,6 +109,7 @@ fn write_known_i64(dir: &TempDir, name: &str, values: Vec<i64>) -> PathBuf {
 fn write_nullable_i64(dir: &TempDir, values: Vec<Option<i64>>) -> PathBuf {
     let schema = Schema {
         column_groups: vec![],
+        null_values: vec![],
         version: 1,
         columns: vec![ColumnSpec::nullable(
             "val",
@@ -147,6 +150,7 @@ fn write_nullable_i64(dir: &TempDir, values: Vec<Option<i64>>) -> PathBuf {
 fn write_two_stripe_he(dir: &TempDir) -> PathBuf {
     let schema = Schema {
         column_groups: vec![],
+        null_values: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "x",
@@ -413,6 +417,7 @@ fn stats_with_catalog() {
 
     let schema = Schema {
         column_groups: vec![],
+        null_values: vec![],
         version: 1,
         columns: vec![ColumnSpec::primitive(
             "x",

@@ -288,19 +288,29 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         Fmt::Ber => Some(ber_decoder(&opts)?),
         _ => None,
     };
-    let load_opts = super::loader::LoadOptions {
-        delimiter,
-        null_values,
-        ber: decoder.as_ref(),
-    };
-    load_opts.check(loader_fmt)?;
+    super::loader::check_null_values(null_values, loader_fmt)?;
     if let (true, Some(decoder)) = (opts.split, &decoder) {
         return super::split::run(&opts, decoder);
     }
 
     // Resolve schema.
-    let schema = if let Some(sp) = schema_path {
-        load_schema_file(sp)?
+    let mut given = schema_path.map(load_schema_file).transpose()?;
+    // What is given with the command is used instead of what the schema says.
+    let null_values = match &mut given {
+        Some(schema) if null_values.is_empty() => schema.null_values.clone(),
+        Some(schema) => {
+            schema.null_values = null_values.to_vec();
+            null_values.to_vec()
+        }
+        None => null_values.to_vec(),
+    };
+    let load_opts = super::loader::LoadOptions {
+        delimiter,
+        null_values: &null_values,
+        ber: decoder.as_ref(),
+    };
+    let schema = if let Some(schema) = given {
+        schema
     } else if optimize {
         let rows = optimize_sample_rows(stripe_rows);
         super::optimize_schema::optimize(&[input], loader_fmt, &load_opts, rows, None)?

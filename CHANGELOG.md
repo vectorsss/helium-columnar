@@ -45,7 +45,9 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
   `Optimizer::optimize_files`.
 - `--null-value TEXT` for `convert`, `infer-schema` and `optimize-schema` names a text in
   CSV files that means null, such as `-`, so that a column of numbers stays one. It
-  replaces the default, which is `NULL`, `null` and `NA`.
+  replaces the default, which is `NULL`, `null` and `NA`. The schema keeps the texts as
+  `null_values`, so `convert --schema` needs no option for them. In the library:
+  `Schema::with_null_values`.
 - `helium convert --strict-schema` makes the schema of `--schema` a contract: values that
   do not fit it, and columns that it does not have, are an error.
 - `read_avro_schema` reads only the header of an Avro file.

@@ -23,10 +23,11 @@ pub fn infer(inputs: &[&Path], fmt: Format, opts: &LoadOptions<'_>) -> anyhow::R
     match fmt {
         Format::Csv => {
             let mut inferrer = CsvInferrer::new(opts.csv());
-            infer_text(inputs, |text| {
+            let schema = infer_text(inputs, |text| {
                 inferrer.add(text)?;
                 Ok(inferrer.schema())
-            })
+            })?;
+            Ok(schema.with_null_values(opts.null_values.to_vec()))
         }
         Format::Json => {
             let mut inferrer = JsonInferrer::new(JsonInferOptions::default());

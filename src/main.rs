@@ -156,8 +156,8 @@ enum Commands {
         delimiter: String,
         /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
         /// of numbers stays one. Can be given several times. Replaces the default, which
-        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
-        /// the empty text.
+        /// is NULL, null and NA, or the texts that `--schema` has. The empty text always
+        /// means null. Nulls are exported as the empty text.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         null_value: Vec<String>,
         /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
@@ -211,8 +211,8 @@ enum Commands {
         delimiter: String,
         /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
         /// of numbers stays one. Can be given several times. Replaces the default, which
-        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
-        /// the empty text.
+        /// is NULL, null and NA. The empty text always means null. The schema keeps the
+        /// texts, so `convert --schema` needs no option for them.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         null_value: Vec<String>,
     },
@@ -247,8 +247,8 @@ enum Commands {
         delimiter: String,
         /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
         /// of numbers stays one. Can be given several times. Replaces the default, which
-        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
-        /// the empty text.
+        /// is NULL, null and NA. The empty text always means null. The schema keeps the
+        /// texts, so `convert --schema` needs no option for them.
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         null_value: Vec<String>,
         /// Rows to sample when measuring encodings, in all files together. 0 = all rows.
