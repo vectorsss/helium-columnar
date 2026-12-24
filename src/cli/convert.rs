@@ -123,6 +123,8 @@ pub struct ConvertOptions<'a> {
     pub groups: &'a [Vec<String>],
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
+    /// Texts that mean null instead of the usual ones (CSV import only).
+    pub null_values: &'a [String],
     /// ASN.1 modules, as files and directories (BER import only).
     pub asn1: &'a [PathBuf],
     /// The ASN.1 type of the records (BER import only).
@@ -166,6 +168,7 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
         bloom,
         groups,
         delimiter,
+        null_values,
         asn1,
         type_name,
         skip_unknown,
@@ -232,6 +235,9 @@ pub fn run(opts: ConvertOptions<'_>) -> anyhow::Result<()> {
             if !groups.is_empty() {
                 eprintln!("warning: --group has no effect when exporting from .he");
             }
+            if !null_values.is_empty() {
+                eprintln!("warning: --null-value has no effect when exporting from .he");
+            }
             export_he(input, to_fmt, output, catalog_dir, csv_strict, delimiter)
         }
         (from_fmt, Fmt::He) => {
@@ -258,6 +264,7 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         bloom,
         groups,
         delimiter,
+        null_values,
         ..
     } = opts;
 
@@ -281,13 +288,15 @@ fn import_to_he(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<()> {
         Fmt::Ber => Some(ber_decoder(&opts)?),
         _ => None,
     };
+    let load_opts = super::loader::LoadOptions {
+        delimiter,
+        null_values,
+        ber: decoder.as_ref(),
+    };
+    load_opts.check(loader_fmt)?;
     if let (true, Some(decoder)) = (opts.split, &decoder) {
         return super::split::run(&opts, decoder);
     }
-    let load_opts = super::loader::LoadOptions {
-        delimiter,
-        ber: decoder.as_ref(),
-    };
 
     // Resolve schema.
     let schema = if let Some(sp) = schema_path {

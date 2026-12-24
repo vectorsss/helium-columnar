@@ -116,6 +116,12 @@ That's the end-to-end path. A few things worth knowing:
   schema also has the encodings and the columns that repeat together, so nothing is
   measured again. If a later file has values that do not fit, such as text among numbers,
   the column gets a type that they fit, and a warning says so.
+- **Texts that mean null**: some CSV files have a `-` or `-999` where there is no value,
+  and a single `-` makes a column of numbers text. `--null-value -` for `convert`,
+  `infer-schema` and `optimize-schema` stores it as null, so the column stays numbers. It
+  can be given several times, and replaces the default: `NULL`, `null` and `NA`. Nulls are
+  exported as the empty text. A schema does not say which texts mean null, so give the
+  same ones again with `--schema`.
 - **Data with a known format**: with `--schema format.json --strict-schema`, the schema is
   a contract. A value that does not fit its type, or a column that the schema does not
   have, stops the conversion with the column and row, and no file is written.

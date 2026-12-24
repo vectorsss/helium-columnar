@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use helium::schema::csv::{CsvInferOptions, CsvInferrer};
+use helium::schema::csv::CsvInferrer;
 use helium::schema::encodings::default_encodings;
 use helium::schema::json::{JsonInferOptions, JsonInferrer};
 use helium::{ColumnSpec, DataType, FieldSpec, LogicalType, Schema};
@@ -22,10 +22,7 @@ pub fn infer(inputs: &[&Path], fmt: Format, opts: &LoadOptions<'_>) -> anyhow::R
     }
     match fmt {
         Format::Csv => {
-            let mut inferrer = CsvInferrer::new(CsvInferOptions {
-                delimiter: opts.delimiter,
-                ..Default::default()
-            });
+            let mut inferrer = CsvInferrer::new(opts.csv());
             infer_text(inputs, |text| {
                 inferrer.add(text)?;
                 Ok(inferrer.schema())

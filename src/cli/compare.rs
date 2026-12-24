@@ -21,6 +21,7 @@ pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()>
     let fmt = super::loader::detect_format(input)?;
     let opts = super::loader::LoadOptions {
         delimiter,
+        null_values: &[],
         ber: None,
     };
     let data = super::loader::load_data_for_fmt(input, fmt, None, &opts)

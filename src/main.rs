@@ -154,6 +154,12 @@ enum Commands {
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
+        /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
+        /// of numbers stays one. Can be given several times. Replaces the default, which
+        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
+        /// the empty text.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        null_value: Vec<String>,
         /// ASN.1 modules that describe a BER input: a file, or a directory of .asn /
         /// .asn1 files. Can be given several times; start with the module that defines
         /// the records.
@@ -203,6 +209,12 @@ enum Commands {
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
+        /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
+        /// of numbers stays one. Can be given several times. Replaces the default, which
+        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
+        /// the empty text.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        null_value: Vec<String>,
     },
 
     /// Produce a measured-optimal schema by running the optimizer.
@@ -233,6 +245,12 @@ enum Commands {
         /// Use ';' for European-style CSV. Ignored for non-CSV inputs.
         #[arg(long, value_name = "CHAR", default_value = ",")]
         delimiter: String,
+        /// A text in CSV inputs that means null, such as `-` or `-999`, so that a column
+        /// of numbers stays one. Can be given several times. Replaces the default, which
+        /// is NULL, null and NA. The empty text always means null. Nulls are exported as
+        /// the empty text.
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        null_value: Vec<String>,
         /// Rows to sample when measuring encodings, in all files together. 0 = all rows.
         /// The types always fit all rows.
         #[arg(long, value_name = "N", default_value_t = cli::optimize_schema::SAMPLE_ROWS)]
@@ -391,6 +409,7 @@ fn main() {
             bloom,
             group,
             delimiter,
+            null_value,
             asn1,
             type_name,
             skip_unknown,
@@ -414,6 +433,7 @@ fn main() {
                     .map(|names| names.split(',').map(str::to_owned).collect())
                     .collect::<Vec<_>>(),
                 delimiter: delim,
+                null_values: &null_value,
                 asn1: &asn1,
                 type_name: type_name.as_deref(),
                 skip_unknown,
@@ -427,6 +447,7 @@ fn main() {
             imports,
             out,
             delimiter,
+            null_value,
         } => parse_delimiter(&delimiter).and_then(|delim| {
             cli::infer_schema::run(
                 &input,
@@ -434,16 +455,23 @@ fn main() {
                 &imports,
                 out.as_deref(),
                 delim,
+                &null_value,
             )
         }),
         Commands::OptimizeSchema {
             inputs,
             out,
             delimiter,
+            null_value,
             sample_rows,
             zstd_level,
         } => parse_delimiter(&delimiter).and_then(|delim| {
-            cli::optimize_schema::run(&inputs, out.as_deref(), delim, sample_rows, zstd_level)
+            let opts = cli::loader::LoadOptions {
+                delimiter: delim,
+                null_values: &null_value,
+                ber: None,
+            };
+            cli::optimize_schema::run(&inputs, out.as_deref(), &opts, sample_rows, zstd_level)
         }),
         Commands::Compare {
             input,
