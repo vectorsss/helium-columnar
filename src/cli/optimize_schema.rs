@@ -22,11 +22,11 @@ const LEAST_ROWS: usize = 10_000;
 /// `sample_rows` rows; 0 means all rows. The emitted schema then applies to all inputs
 /// via `helium convert --schema`.
 ///
-/// `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs).
+/// `opts` says how to read the inputs.
 pub fn run(
     inputs: &[PathBuf],
     out_path: Option<&Path>,
-    delimiter: u8,
+    opts: &LoadOptions<'_>,
     sample_rows: usize,
     zstd_level: Option<i32>,
 ) -> anyhow::Result<()> {
@@ -44,11 +44,8 @@ pub fn run(
             );
         }
     }
-    let opts = LoadOptions {
-        delimiter,
-        ber: None,
-    };
-    let schema = optimize(&inputs, fmt, &opts, sample_rows, zstd_level)?;
+    opts.check(fmt)?;
+    let schema = optimize(&inputs, fmt, opts, sample_rows, zstd_level)?;
 
     let json = serde_json::to_string_pretty(&schema).context("serialising schema to JSON")?;
 

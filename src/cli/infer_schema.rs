@@ -10,15 +10,20 @@ use anyhow::{Context, bail};
 /// schema to JSON, and writes it to `out_path` (or stdout if `None`).
 ///
 /// `type_name` and `imports` are for ASN.1 inputs: the type to convert, and more
-/// modules. `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs).
+/// modules. `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs), and
+/// `null_values` are the texts in CSV files that mean null, instead of the usual ones.
 pub fn run(
     input: &Path,
     type_name: Option<&str>,
     imports: &[PathBuf],
     out_path: Option<&Path>,
     delimiter: u8,
+    null_values: &[String],
 ) -> anyhow::Result<()> {
     let schema = if super::asn1::is_asn1(input) {
+        if !null_values.is_empty() {
+            bail!("--null-value is only for CSV inputs");
+        }
         let paths = std::iter::once(input).chain(imports.iter().map(PathBuf::as_path));
         super::asn1::load(paths, type_name).and_then(|(modules, name)| Ok(modules.schema(&name)?))
     } else if type_name.is_some() || !imports.is_empty() {
@@ -27,8 +32,10 @@ pub fn run(
         let fmt = super::loader::detect_format(input)?;
         let opts = super::loader::LoadOptions {
             delimiter,
+            null_values,
             ber: None,
         };
+        opts.check(fmt)?;
         super::loader::infer_schema_for_fmt(input, fmt, &opts)
     }
     .with_context(|| format!("inferring schema from '{}'", input.display()))?;

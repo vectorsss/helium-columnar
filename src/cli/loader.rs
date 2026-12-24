@@ -41,10 +41,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{Context, anyhow, bail};
 use helium::optimizer::reshape_to_schema_type;
 use helium::schema::asn1::{BerDecoder, BerReader};
+use helium::schema::csv::CsvInferOptions;
 use helium::{
     ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, TimeUnit, f16,
 };
@@ -63,6 +65,9 @@ pub type LoadedData = Vec<(String, LogicalType, LogicalColumn)>;
 pub struct LoadOptions<'a> {
     /// CSV field delimiter byte. Default: `b','`. Ignored for non-CSV inputs.
     pub delimiter: u8,
+    /// Texts in CSV files that mean null, besides the empty text. If there are none,
+    /// those of [`CsvInferOptions::default`].
+    pub null_values: &'a [String],
     /// Reads BER inputs, which do not say what they contain.
     pub ber: Option<&'a BerDecoder>,
 }
@@ -70,6 +75,27 @@ pub struct LoadOptions<'a> {
 impl LoadOptions<'_> {
     fn ber(&self) -> anyhow::Result<&BerDecoder> {
         self.ber.context(BER_NEEDS_MODULES)
+    }
+
+    /// The options for CSV files.
+    pub fn csv(&self) -> CsvInferOptions {
+        let mut options = CsvInferOptions {
+            delimiter: self.delimiter,
+            ..Default::default()
+        };
+        if !self.null_values.is_empty() {
+            options.null_values = vec![String::new()];
+            options.null_values.extend_from_slice(self.null_values);
+        }
+        options
+    }
+
+    /// Fail if there are options that `fmt` does not have.
+    pub fn check(&self, fmt: Format) -> anyhow::Result<()> {
+        if !self.null_values.is_empty() && fmt != Format::Csv {
+            bail!("--null-value is only for CSV inputs");
+        }
+        Ok(())
     }
 }
 
@@ -81,6 +107,7 @@ impl Default for LoadOptions<'_> {
     fn default() -> Self {
         Self {
             delimiter: b',',
+            null_values: &[],
             ber: None,
         }
     }
@@ -138,14 +165,8 @@ pub fn infer_schema_for_fmt(
     opts: &LoadOptions<'_>,
 ) -> anyhow::Result<Schema> {
     match fmt {
-        Format::Csv => {
-            let csv_opts = helium::schema::csv::CsvInferOptions {
-                delimiter: opts.delimiter,
-                ..Default::default()
-            };
-            helium::schema::csv::schema_from_csv_with_options(path, &csv_opts)
-                .with_context(|| format!("inferring CSV schema from '{}'", path.display()))
-        }
+        Format::Csv => helium::schema::csv::schema_from_csv_with_options(path, &opts.csv())
+            .with_context(|| format!("inferring CSV schema from '{}'", path.display())),
         Format::Json => helium::schema::json::schema_from_json(path)
             .with_context(|| format!("inferring JSON schema from '{}'", path.display())),
         Format::Parquet => helium::schema::parquet::schema_from_parquet(path)
@@ -302,7 +323,8 @@ pub struct RawChunk {
 
 /// The values of a column as the input has them.
 pub enum Values {
-    Text(Vec<String>),
+    /// Text, and the texts that mean null.
+    Text(Vec<String>, Rc<[String]>),
     Json(Vec<serde_json::Value>),
     Typed(LogicalType, LogicalColumn),
     /// The input does not have the column. It has this many rows.
@@ -318,7 +340,7 @@ impl Values {
     /// not an integer, for example.
     pub fn read(&self, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
         match self {
-            Self::Text(values) => strings_to_logical_column(values, lt, CSV_NULLS),
+            Self::Text(values, nulls) => strings_to_logical_column(values, lt, nulls),
             Self::Json(values) => json_values_to_logical_column(values, lt),
             Self::Typed(from, column) => convert_column(column.clone(), from, lt),
             Self::Missing(rows) => missing_column(*rows, lt),
@@ -338,7 +360,7 @@ impl Values {
 
     fn rows(&self) -> usize {
         match self {
-            Self::Text(values) => values.len(),
+            Self::Text(values, _) => values.len(),
             Self::Json(values) => values.len(),
             Self::Typed(_, column) => column.row_count(),
             Self::Missing(rows) => *rows,
@@ -348,7 +370,7 @@ impl Values {
     fn slice(&self, start: usize, rows: usize) -> Option<Self> {
         let range = start..start + rows;
         Some(match self {
-            Self::Text(values) => Self::Text(values.get(range)?.to_vec()),
+            Self::Text(values, nulls) => Self::Text(values.get(range)?.to_vec(), Rc::clone(nulls)),
             Self::Json(values) => Self::Json(values.get(range)?.to_vec()),
             Self::Typed(lt, column) => Self::Typed(lt.clone(), column.slice(start, rows).ok()?),
             Self::Missing(_) => Self::Missing(rows),
@@ -376,7 +398,7 @@ impl Values {
             return None;
         }
         let text = match value {
-            Self::Text(values) => values.first().map(|v| format!("{v:?}")),
+            Self::Text(values, _) => values.first().map(|v| format!("{v:?}")),
             Self::Json(values) => values.first().map(ToString::to_string),
             Self::Typed(_, LogicalColumn::Nullable { present, .. }) if present == [false] => {
                 Some("null".into())
@@ -414,7 +436,7 @@ pub fn read_chunks(
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
     match fmt {
-        Format::Csv => read_csv_chunks(input, schema, chunk_rows, opts.delimiter, on_chunk),
+        Format::Csv => read_csv_chunks(input, schema, chunk_rows, &opts.csv(), on_chunk),
         Format::Parquet => read_parquet_chunks(input, schema, chunk_rows, on_chunk),
         Format::Json => read_json_chunks(input, schema, chunk_rows, on_chunk),
         Format::Avro => read_avro_chunks(input, schema, chunk_rows, on_chunk),
@@ -433,13 +455,13 @@ fn read_csv_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
-    delimiter: u8,
+    opts: &CsvInferOptions,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
     let mut rdr = csv::ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
-        .delimiter(delimiter)
+        .delimiter(opts.delimiter)
         .from_path(path)
         .with_context(|| format!("opening CSV file '{}'", path.display()))?;
 
@@ -462,9 +484,10 @@ fn read_csv_chunks(
     let mut raw: Vec<Vec<String>> = empty();
     let mut rows = 0;
     let mut first_row = 0;
+    let nulls: Rc<[String]> = opts.null_values.as_slice().into();
     let mut emit = |raw: Vec<Vec<String>>, first_row, rows| {
         let columns = places.iter().zip(raw).map(|(place, values)| match place {
-            Some(_) => Values::Text(values),
+            Some(_) => Values::Text(values, Rc::clone(&nulls)),
             None => Values::Missing(rows),
         });
         on_chunk(RawChunk {
@@ -1139,9 +1162,6 @@ pub fn print_ber_warnings<R: std::io::Read>(reader: &BerReader<'_, R>) {
 // CSV data loader helpers
 // ---------------------------------------------------------------------------
 
-/// Null sentinels recognised in CSV fields.
-const CSV_NULLS: &[&str] = &["", "NULL", "null", "NA"];
-
 /// Build a recursive-shaped [`LogicalColumn`] directly from a slice of
 /// [`serde_json::Value`]s — one per row — matching `lt` recursively.
 ///
@@ -1433,11 +1453,7 @@ pub fn json_values_to_logical_column(
         | LogicalType::Time { .. }
         | LogicalType::Duration { .. }
         | LogicalType::Decimal256 { .. }
-        | LogicalType::Uuid => {
-            let strs = json_values_to_strings(values);
-            let nulls = json_null_sentinels();
-            strings_to_logical_column(&strs, lt, &nulls)
-        }
+        | LogicalType::Uuid => strings_to_logical_column(&json_values_to_strings(values), lt, &[]),
     }
 }
 
@@ -1511,13 +1527,6 @@ fn pick_union_variant(
                 }
             )
         })
-}
-
-/// Null sentinels used when falling back to string-based loading for legacy flat types.
-fn json_null_sentinels() -> Vec<&'static str> {
-    let mut nulls: Vec<&str> = CSV_NULLS.to_vec();
-    nulls.push("null");
-    nulls
 }
 
 /// Flatten JSON values to strings for legacy flat type back-compat paths.
@@ -1604,7 +1613,7 @@ fn parse_json_records(
 pub fn strings_to_logical_column(
     values: &[String],
     lt: &LogicalType,
-    nulls: &[&str],
+    nulls: &[String],
 ) -> anyhow::Result<LogicalColumn> {
     match lt {
         LogicalType::Primitive { data_type } => {
@@ -1775,11 +1784,11 @@ fn parse_bools(values: &[String]) -> anyhow::Result<LogicalColumn> {
 /// `present[i] = true` means row `i` is not null; the non-null values are
 /// collected in order into `non_null_values` (same contract as `LogicalColumn`
 /// nullable variants).
-fn split_nullable(values: &[String], nulls: &[&str]) -> (Vec<bool>, Vec<String>) {
+fn split_nullable(values: &[String], nulls: &[String]) -> (Vec<bool>, Vec<String>) {
     let mut present = Vec::with_capacity(values.len());
     let mut non_null = Vec::new();
     for v in values {
-        if nulls.contains(&v.as_str()) {
+        if nulls.contains(v) {
             present.push(false);
         } else {
             present.push(true);
