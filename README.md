@@ -1,5 +1,9 @@
 # Helium
 
+> **Renamed to Protium.** Development continues at
+> [protium-data/protium](https://github.com/protium-data/protium), and the crate is now
+> [`protium`](https://crates.io/crates/protium). This repository is no longer updated.
+
 [![CI](https://github.com/vectorsss/helium-columnar/actions/workflows/ci.yml/badge.svg)](https://github.com/vectorsss/helium-columnar/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/helium-columnar.svg)](https://crates.io/crates/helium-columnar)
 [![docs.rs](https://img.shields.io/docsrs/helium-columnar)](https://docs.rs/helium-columnar)
